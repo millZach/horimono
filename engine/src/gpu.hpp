@@ -36,7 +36,9 @@ public:
     Gpu& operator=(const Gpu&) = delete;
     void open(SDL_Window* window, bool validate, Validation& validation);
     VkCommandBuffer begin();
-    void finish(VkSemaphore wait = {}, VkSemaphore signal = {});
+    void submit(VkSemaphore wait = {}, VkSemaphore signal = {});
+    void wait();
+    void finish() { submit(); wait(); }
     VkSemaphore semaphore() const;
     uint64_t localMemory() const;
 
@@ -50,6 +52,7 @@ public:
     VkSurfaceKHR surface{};
     VmaAllocator allocator{};
     bool anisotropy{};
+    uint64_t peakLocalBytes{};
 
 private:
     void createDevice();

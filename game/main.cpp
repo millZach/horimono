@@ -20,13 +20,22 @@ template<class T> T number(std::string_view input, T low, T high) {
 
 int main(int argc, char** argv) try {
     tatara::Options options{"Horimono"};
-    std::string camera = "wide";
+    options.camera = "wide";
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         auto value = [&]() -> std::string_view {
             if (++i == argc) throw std::runtime_error("Missing value for " + std::string(arg));
             return argv[i];
         };
+        if (arg == "--help") {
+            std::cout << "Horimono [--validate] [--selftest window] [--dump-graph FILE]\n"
+                      << "  [--capture PNG --frames N --size WIDTHxHEIGHT --timings JSON --warmup N]\n"
+                      << "  [--time HOURS] [--camera wide|spheres|gate|basin|blade|drum|path]\n"
+                      << "  [--view lit|base|normals|roughness|shadow|ambient|reflection|motion]\n"
+                      << "Fly with mouse, WASD, Q/E and Shift. [/] moves the sun.\n"
+                      << "F1 inspector and pointer, F11 fullscreen, Esc quit.\n";
+            return 0;
+        }
         if (arg == "--version") {
             std::cout << "Horimono " << PROJECT_VERSION << " / Tatara\n";
             return 0;
@@ -34,7 +43,9 @@ int main(int argc, char** argv) try {
         if (arg == "--validate") options.validate = true;
         else if (arg == "--dump-graph") options.dumpGraph = value();
         else if (arg == "--capture") options.capture = value();
-        else if (arg == "--camera") camera = value();
+        else if (arg == "--timings") options.timings = value();
+        else if (arg == "--camera") options.camera = value();
+        else if (arg == "--warmup") options.warmup = number(value(), 0u, 1'000'000u);
         else if (arg == "--time") options.settings.hours = number(value(), 0.f, 24.f);
         else if (arg == "--frames") options.frames = number(value(), 1u, 1'000'000u);
         else if (arg == "--size") {
@@ -54,7 +65,9 @@ int main(int argc, char** argv) try {
     }
     if (!options.capture.empty() && options.testWindow)
         throw std::runtime_error("--capture and --selftest window are mutually exclusive");
-    tatara::run(options, yard::create(camera));
+    if (options.capture.empty() && (!options.timings.empty() || options.warmup))
+        throw std::runtime_error("--timings and --warmup need --capture");
+    tatara::run(options, yard::create(options.camera));
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "Horimono: " << e.what() << '\n';

@@ -1,5 +1,6 @@
 #include "renderer.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <glm/gtc/constants.hpp>
 
@@ -229,6 +230,8 @@ void Renderer::readback(VkCommandBuffer cmd) {
 }
 
 void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels) {
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
     VkExtent2D size = target ? target->extent : VkExtent2D{options_.width, options_.height};
     VkFormat format = target ? target->format : rgba;
     if (!graph || graph->size().width != size.width || graph->size().height != size.height || format != displayFormat)
@@ -247,9 +250,13 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     parameters(camera);
     world.update(scene_, seconds);
     graph->record(gpu_.begin());
-    if (target) gpu_.finish(target->acquired, target->rendered());
-    else gpu_.finish();
+    if (target) gpu_.submit(target->acquired, target->rendered());
+    else gpu_.submit();
+    timing.cpuMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    gpu_.wait();
     graph->collect();
+    timing.gpuMs = graph->gpuMs;
+    timing.passes = graph->timings;
     ++frameNumber;
 }
 } // namespace tatara

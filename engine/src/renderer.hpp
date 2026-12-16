@@ -1,6 +1,6 @@
 #pragma once
 #include "acceleration.hpp"
-#include "frame_graph.hpp"
+#include "timings.hpp"
 #include "programs.hpp"
 #include <tatara/application.hpp>
 
@@ -12,6 +12,7 @@ public:
     void save(const std::string& path);
 
     Settings settings;
+    FrameTime timing;
 private:
     void resize(VkExtent2D size, VkFormat format, bool windowed);
     void parameters(const Camera& camera);

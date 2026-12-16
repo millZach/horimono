@@ -128,6 +128,8 @@ void Gpu::open(SDL_Window* window, bool validate, Validation& validation) {
     info.ppEnabledExtensionNames = extensions.data();
     auto status = vkCreateInstance(&info, nullptr, &instance);
     if (status == VK_ERROR_LAYER_NOT_PRESENT) throw std::runtime_error("Install VK_LAYER_KHRONOS_validation");
+    if (status == VK_ERROR_INCOMPATIBLE_DRIVER)
+        throw std::runtime_error("No Vulkan 1.3 driver with VK_KHR_acceleration_structure and VK_KHR_ray_query");
     check(status, "vkCreateInstance");
     volkLoadInstance(instance);
     if (validate) VK_CHECK(vkCreateDebugUtilsMessengerEXT(instance, &debug, nullptr, &messenger));
@@ -240,7 +242,8 @@ VkCommandBuffer Gpu::begin() {
     return commands;
 }
 
-void Gpu::finish(VkSemaphore wait, VkSemaphore signal) {
+void Gpu::submit(VkSemaphore wait, VkSemaphore signal) {
+    peakLocalBytes = std::max(peakLocalBytes, localMemory());
     VK_CHECK(vkEndCommandBuffer(commands));
     auto submission = vkInfo<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
     auto cmd = vkInfo<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
@@ -262,6 +265,9 @@ void Gpu::finish(VkSemaphore wait, VkSemaphore signal) {
     }
     VK_CHECK(vkResetFences(device, 1, &done));
     VK_CHECK(vkQueueSubmit2(queue, 1, &submission, done));
+}
+
+void Gpu::wait() {
     VK_CHECK(vkWaitForFences(device, 1, &done, true, UINT64_MAX));
 }
 

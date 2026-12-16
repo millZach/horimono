@@ -2,6 +2,7 @@
 #include "renderer.hpp"
 #include "flight.hpp"
 #include <SDL3/SDL.h>
+#include <chrono>
 #include <iostream>
 #include <memory>
 
@@ -100,11 +101,22 @@ void capture(const Options& options, const Scene& scene, Validation& validation)
     Gpu gpu;
     gpu.open(nullptr, options.validate, validation);
     Renderer renderer(gpu, scene, options);
-    for (uint32_t i = 0; i < options.frames; ++i) {
-        const float seconds = static_cast<float>(i) / 60.f;
-        renderer.draw(scene.camera(seconds), seconds, nullptr, i + 1 == options.frames);
+    std::vector<FrameTime> samples;
+    if (!options.timings.empty()) samples.reserve(options.frames);
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
+    for (uint32_t i = 0; i < options.warmup + options.frames; ++i) {
+        const float seconds = (static_cast<float>(i) - static_cast<float>(options.warmup)) / 60.f;
+        renderer.draw(scene.camera(seconds), seconds, nullptr, i + 1 == options.warmup + options.frames);
         validation.check();
+        if (!options.timings.empty() && i >= options.warmup) {
+            samples.push_back(renderer.timing);
+            const auto end = Clock::now();
+            samples.back().frameMs = std::chrono::duration<double, std::milli>(end - start).count();
+            start = end;
+        } else if (i + 1 == options.warmup) start = Clock::now();
     }
+    if (!samples.empty()) saveTimings(options, gpu, samples);
     renderer.save(options.capture);
     std::cout << "Captured " << options.frames << " frames at " << options.width << 'x' << options.height
               << " -> " << options.capture << '\n';

@@ -15,8 +15,8 @@ struct Options {
     std::string title;
     bool validate = false;
     bool testWindow = false;
-    std::string dumpGraph{}, capture{};
-    uint32_t width = 1920, height = 1080, frames = 64;
+    std::string dumpGraph{}, capture{}, timings{}, camera{};
+    uint32_t width = 1920, height = 1080, frames = 64, warmup = 0;
     Settings settings{};
 };
 void run(const Options& options, const Scene& scene);

@@ -17,9 +17,10 @@ enum Finish : uint32_t {
     gold, steel, silver, water, paper, leather, rope, green, pine, maple, sand,
     ball0, ball1, ball2, ball3, ball4, ball5, ball6, hillside, bark, linen, pigment, chestnut, finishCount
 };
-inline constexpr std::array<vec3,8> lanterns{{
+inline constexpr std::array<vec3,10> lanterns{{
     {-2.74f,.617f,-3.86f}, {2.74f,.617f,-3.86f}, {-8.98f,0,4.84f}, {6.4f,0,5.22f},
-    {-3.22f,0,-11.06f}, {3.22f,0,-11.06f}, {-9.14f,0,-7.4f}, {10.61f,0,-7.12f}
+    {-3.22f,0,-11.06f}, {3.22f,0,-11.06f}, {-9.14f,0,-7.4f}, {10.61f,0,-7.12f},
+    {-4.32f,0,10.13f}, {5.24f,0,10.13f}
 }};
 void paint(tatara::Scene& scene);
 

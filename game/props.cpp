@@ -115,7 +115,7 @@ void crest(Geometry& g, vec3 center, vec3 axis) {
 void ornaments(Geometry& g, tatara::Scene& scene) {
     for (auto p : lanterns) {
         lantern(g,p);
-        scene.lights.push_back({p + 1.56f*Y, 7.3f, {11.4f,4.06f,.92f}});
+        scene.lights.push_back({p + 1.56f*Y, 8.4f, {15.8f,5.86f,1.63f}, .66f});
     }
     stand(g);
     g.column(drumCenter,drumCenter+.105f*Y,1.294f,1.255f,granite,80);

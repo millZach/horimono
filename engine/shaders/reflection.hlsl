@@ -1,4 +1,4 @@
-#include "ray.hlsli"
+#include "light.hlsli"
 [[vk::binding(18)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> reflectionOut;
 
 Surface hitSurface(uint instance, uint primitive, float2 bary, float lod) {
@@ -21,7 +21,7 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod) {
         maps.SampleLevel(repeatSampler, float3(uv, mat.surfaceMap), lod).rg);
 }
 
-float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, out float distance) {
+float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pixel, out float distance) {
     RayDesc ray;
     ray.Origin = p + n * offsetFor(p);
     ray.Direction = dir;
@@ -44,7 +44,7 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, out floa
     float3 toward = s.normal;
     if (s.transmission > 0 && dot(toward,frame.sun.xyz) < 0) toward = -toward;
     float sun = visibility(hit, toward, frame.sun.xyz);
-    return haze(illuminate(s, hit, -dir, sun, .85), dir, t);
+    return haze(illuminate(s, hit, -dir, sun, .85, pixel), dir, t);
 }
 
 [numthreads(8,8,1)]
@@ -63,6 +63,6 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     float spread = max(0,n.w*n.w - .0025) * .54;
     float3 direction = normalize(dir + spread * disk(dir, sample2D(pixel, 3)));
     float distance;
-    float3 color = traceReflection(p, normal, direction, n.w, distance);
+    float3 color = traceReflection(p, normal, direction, n.w, pixel, distance);
     reflectionOut[pixel] = float4(min(color, 8), distance);
 }

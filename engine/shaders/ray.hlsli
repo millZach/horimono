@@ -1,4 +1,4 @@
-#include "light.hlsli"
+#include "scene.hlsli"
 [[vk::binding(13)]] RaytracingAccelerationStructure scene;
 
 // A per-pixel rotation of a low-discrepancy sequence distributes directions

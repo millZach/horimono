@@ -1,4 +1,4 @@
-#include "scene.hlsli"
+#include "ray.hlsli"
 
 float3 fresnel(float3 f0, float cosine) {
     float k = 1 - saturate(cosine);
@@ -28,31 +28,44 @@ float3 brdf(Surface s, float3 v, float3 l) {
 
 #include "sky.hlsli"
 
-float3 localLights(float3 p, Surface s, float3 v) {
+float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
     float3 sum = 0;
-    [loop] for (uint i = 0; i < 8; ++i) {
+    [loop] for (uint i = 0; i < 12; ++i) {
         if (frame.lights[i].w <= 0) break;
         float3 delta = frame.lights[i].xyz - p;
         float r2 = dot(delta, delta);
         float cutoff = saturate(1 - r2 * frame.lights[i].w);
         if (cutoff > 0) {
-            float3 l = delta * rsqrt(max(r2, 1e-6));
-            sum += frame.intensity[i].rgb * (cutoff * cutoff / (.16 + r2)) * brdf(s, v, l);
+            float distance = sqrt(max(r2, 1e-6));
+            float3 l = delta / distance;
+            if (dot(s.normal,l) < 0 && s.transmission == 0) continue;
+            // Stop at the emitter's surface. Its housing and any geometry
+            // between the emitter and this point remain shadow casters.
+            float reach = distance - frame.intensity[i].w;
+            float visible = 1;
+            if ((frame.controls.y & 1) && reach > .002) {
+                float3 n = dot(s.normal,l) < 0 ? -s.normal : s.normal;
+                float3 origin = p + (n + .15*l)*offsetFor(p);
+                float3 span = .4 * frame.intensity[i].w * disk(l, sample2D(pixel, 4+i));
+                if (occluded(origin, normalize(delta + span), reach)) visible -= .5;
+                if (occluded(origin, normalize(delta - span), reach)) visible -= .5;
+            }
+            sum += frame.intensity[i].rgb * (visible * cutoff * cutoff / (.16 + r2)) * brdf(s, v, l);
         }
     }
     return sum;
 }
 
-float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient) {
+float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient, uint2 pixel) {
     float day = frame.sunTint.w;
     float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
     float up = saturate(.5 + .5 * s.normal.y);
-    float3 irradiance = lerp(float3(.089, .149, .282), float3(.38, .55, .83), day);
+    float3 irradiance = lerp(float3(.115, .179, .328), float3(.38, .55, .83), day);
     float3 bounce = lerp(float3(.071, .078, .106), float3(.31, .24, .15), day);
     float3 indirect = lerp(bounce, irradiance, up) * s.albedo * (1 - s.metallic) * ambient;
     if ((frame.controls.y & 2) == 0) indirect = 0;
     float3 emission = s.albedo * s.emission * (1 - day);
-    float3 local = day < .99 ? localLights(p, s, v) : 0;
+    float3 local = day < .99 ? localLights(p, s, v, pixel) : 0;
     return direct + indirect + emission + local;
 }
 

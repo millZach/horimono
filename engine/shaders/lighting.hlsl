@@ -14,7 +14,7 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
         return;
     }
     Surface s = loadSurface(pixel);
-    float3 color = illuminate(s, p, v, shadowMap[pixel], ambientAt(pixel));
+    float3 color = illuminate(s, p, v, shadowMap[pixel], ambientAt(pixel), pixel);
     float3 reflected = filteredReflection(pixel, normalMap[pixel]);
     float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(s.normal, v));
     color += F * reflected * (1 - smoothstep(.32, .65, s.roughness));

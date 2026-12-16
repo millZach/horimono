@@ -15,7 +15,7 @@ struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
     glm::vec4 eyeHours, sun, sunTint, size, jitter, orbitalBand;
     glm::uvec4 controls;
-    glm::vec4 lights[8], intensity[8];
+    glm::vec4 lights[12], intensity[12];
 };
 
 float halton(uint32_t index, uint32_t base) {
@@ -130,7 +130,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         [this](auto cmd) { dispatch(cmd, temporalPass); });
     graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
-        {"Optics", Access::sample}, {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"HDR", Access::storage}},
+        {"Optics", Access::sample}, {"Ambient", Access::sample}, {"Reflection", Access::sample},
+        {"Scene", Access::query}, {"HDR", Access::storage}},
         [this](auto cmd) { dispatch(cmd, lightPass); });
     graph->add("Sun shadows", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Optics", Access::sample}, {"Scene", Access::query}, {"Shadow", Access::storage}},
@@ -193,7 +194,7 @@ void Renderer::parameters(const Camera& camera) {
     if (altitude < 0) direction = -direction;
     float sun = glm::smoothstep(-.015f, .25f, altitude);
     float moon = glm::smoothstep(.0f, .24f, -altitude);
-    data.sun = {direction, 4.55f * sun + .94f * moon};
+    data.sun = {direction, 4.55f * sun + 1.14f * moon};
     glm::vec3 warm = glm::mix(glm::vec3(1, .29f, .072f), glm::vec3(1, .91f, .775f),
                               glm::smoothstep(0.f, .75f, altitude));
     data.sunTint = {glm::mix(warm, glm::vec3(.48f, .69f, 1), moon), day};
@@ -206,7 +207,7 @@ void Renderer::parameters(const Camera& camera) {
     for (size_t i = 0; i < std::min(scene_.lights.size(), std::size(data.lights)); ++i) {
         auto& light = scene_.lights[i];
         data.lights[i] = {light.position, 1.f / (light.range * light.range)};
-        data.intensity[i] = {light.intensity * (1 - day), 0};
+        data.intensity[i] = {light.intensity * (1 - day), light.radius};
     }
     frame.write(&data, sizeof(data));
 }

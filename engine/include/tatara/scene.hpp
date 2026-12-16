@@ -38,6 +38,7 @@ struct Light {
     glm::vec3 position;
     float range;
     glm::vec3 intensity;
+    float radius{};
 };
 
 struct Scene {

@@ -11,8 +11,8 @@ struct Frame {
     float4 jitter;    // Current subpixel offset in UV space
     float4 orbitalBand;
     uint4 controls;   // Frame number, enabled effects, debug view, valid history
-    float4 lights[8];
-    float4 intensity[8];
+    float4 lights[12];    // position, inverse squared range
+    float4 intensity[12]; // radiant intensity, emitter radius
 };
 struct Vertex {
     float3 position;

@@ -20,21 +20,7 @@ float3 brdf(Surface s, float3 v, float3 l) {
     return ((1 - F) * s.albedo * (1 - s.metallic) / PI + F * distribution * visibility) * nl;
 }
 
-float twilight() {
-    return 1 - smoothstep(.0, 1.1, abs(abs(frame.eyeHours.w - 12) - 6));
-}
-
-float3 sky(float3 ray) {
-    float day = frame.sunTint.w;
-    float alignment = saturate(dot(ray, frame.sun.xyz));
-    float3 zenith = lerp(float3(.007, .021, .063), float3(.065, .26, .66), day);
-    float3 horizon = lerp(float3(.13, .22, .4), float3(1.02, 1.46, 2.04), day);
-    horizon = lerp(horizon, float3(1.55, .41, .155) * (.4 + alignment), twilight());
-    float3 color = lerp(horizon, zenith, pow(saturate(ray.y + .01), .43));
-    color += frame.sunTint.rgb * frame.sun.w *
-             (.16 * pow(alignment, 14) + .8 * pow(alignment, 512) + 16 * smoothstep(.99994, .99999, alignment));
-    return color;
-}
+#include "sky.hlsli"
 
 float3 localLights(float3 p, Surface s, float3 v) {
     float3 sum = 0;
@@ -67,5 +53,5 @@ float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient) {
 float3 haze(float3 color, float3 d, float distance) {
     float density = lerp(.006, .0038, frame.sunTint.w);
     float amount = 1 - exp(-density * max(0, distance - 14));
-    return lerp(color, sky(normalize(float3(d.x, .19, d.z))) * .7, amount);
+    return lerp(color, atmosphere(normalize(float3(d.x, .16, d.z))) * .69, amount);
 }

@@ -176,6 +176,7 @@ tatara::Scene create(const std::string& name) {
     camera(name, 0);
     scene.camera = [name](float t) { return camera(name, t); };
     paint(scene);
+    scene.orbitalBand = {glm::normalize(vec3(.31f,.417f,.85f)), .013f};
     scene.meshes.resize(3);
     Geometry g(scene.meshes[0]);
     pavingStones(g);

@@ -125,7 +125,7 @@ void paint(tatara::Scene& scene) {
     add(granite,   0x72777b, .62f, 0, stone, 1.3f);
     add(paleStone, 0xc6bb9f, .76f, 0, stone, 1.8f);
     add(rock,      0x625f59, .83f, 0, stone, 2.7f);
-    add(moss,      0x839a34, .92f, 0, foliage, 1.6f);
+    add(moss,      0x4a6d2f, .92f, 0, foliage, 1.6f);
     add(plaster,   0xf2e7d1, .86f, 0, stucco);
     add(tile,      0x323b48, .34f, .06f, stucco, .25f);
     add(red,       0xc42c11, .235f, .02f, stucco, .075f);
@@ -138,9 +138,9 @@ void paint(tatara::Scene& scene) {
     add(paper,     0xffae58, .65f, 0, fiber, .08f, 4.2f);
     add(leather,   0xe8c287, .54f, 0, fiber, .65f);
     add(rope,      0xd6994b, .8f, 0, fiber, 1.2f);
-    add(green,     0x649d32, .88f, 0, foliage);
-    add(pine,      0x21532e, .83f, 0, foliage);
-    add(maple,     0xe23212, .66f, 0, foliage);
+    add(green,     0x709e3b, .88f, 0, foliage);
+    add(pine,      0x3c692e, .83f, 0, foliage, 1.33f);
+    add(maple,     0xe96218, .72f, 0, foliage);
     add(sand,      0xb99f77, .92f, 0, stone);
     add(ball0, 0xe9eff9, .04f, 1, plain);
     add(ball1, 0xf9bc5d, .13f, .98f, plain);

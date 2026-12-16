@@ -45,6 +45,8 @@ struct Scene {
     uint32_t textureSize{};
     std::vector<uint32_t> texturePixels;
     std::vector<Light> lights;
+    // XYZ is the plane normal on a sky shell. W is its half width, zero disables it.
+    glm::vec4 orbitalBand{};
     std::function<Camera(float)> camera;
 };
 } // namespace tatara

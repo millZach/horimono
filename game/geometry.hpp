@@ -49,6 +49,7 @@ private:
     tatara::Mesh& mesh_;
 };
 void garden(Geometry& g);
+void planting(Geometry& g);
 void horizon(Geometry& g);
 void ornaments(Geometry& g, tatara::Scene& scene);
 void drum(Geometry& g);

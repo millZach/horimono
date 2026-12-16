@@ -21,48 +21,70 @@ float elevation(float x, float z) {
     float distance = std::hypot(x, z);
     float roll = noise(x*.034f, z*.034f) * 12 + noise(x*.085f, z*.085f) * 5.4f
                + noise(x*.21f, z*.21f) * 2.1f + noise(x*.54f, z*.54f) * .85f;
-    float east = x + 47, north = z + 182;
+    float east = x + 54, north = z + 182;
     float ridge = std::atan2(north, east) * 13;
     float d = std::hypot(east, north);
-    float summit = 78 - d*(.71f + .075f*std::sin(ridge) + .032f*std::cos(ridge*2)) + roll*.38f;
+    float flutes = .095f*std::sin(ridge) + .042f*std::cos(ridge*2) + .02f*std::sin(ridge*5);
+    float summit = 83 - d*(.78f + flutes) + roll*.45f + 1.7f*noise(x*.42f, z*.42f);
     float foothills = glm::smoothstep(21.f, 83.f, distance) * 12 + roll*.66f;
     float valley = glm::smoothstep(.18f, .84f, std::abs(x) / distance);
     foothills += valley * (7 + .075f * distance);
+    if (z < -16) {
+        // The stairs face a saddle, flanked by successively higher ridges.
+        float opening = std::abs(x + 5 + 9*std::sin(z*.065f)) / distance;
+        foothills += glm::smoothstep(19.f, 55.f, distance) *
+                     (-7 + 15*glm::smoothstep(.1f,.58f,opening));
+    }
     float perimeter = std::max(std::abs(x), std::abs(z));
     return -2 + glm::smoothstep(17.f, 34.f, perimeter) * std::max({1.4f, foothills, summit});
 }
 
-void cedar(Geometry& g, Random& random, vec3 base, float h, int layers) {
-    g.object();
-    float width = h * random.range(.17f, .28f);
-    float twist = random.next() * 6;
-    if (layers > 4) g.column(base, base + h*Y, .034f*h, .008f*h, bark, 9);
-    int sides = layers > 4 ? 16 : 7;
-    for (int j = 0; j < layers; ++j) {
-        float f = static_cast<float>(j) / static_cast<float>(layers);
-        float height = layers > 4 ? .24f + f*.68f : f*.80f;
-        float length = std::min(1 - height, (.24f + .13f * (1 - f)) * (layers > 4 ? .64f : 1.f));
-        float r = width * (1 - .79f * f) * random.range(.85f, 1.12f);
-        vec3 origin = base + Y * height * h;
-        vec3 peak = origin + Y * (h * length);
-        vec3 shade = glm::mix(vec3(.4f,.52f,.68f), vec3(1,.98f,.7f), f) * random.range(.65f, 1.14f);
-        vec3 previous{};
-        for (int i = 0; i <= sides; ++i) {
-            float a = twist + 2*pi*static_cast<float>(i) / static_cast<float>(sides);
-            vec3 out = {std::cos(a), 0, std::sin(a)};
-            vec3 point = origin + out*r*random.range(.7f,1.15f) - Y*r*random.range(0, .53f);
-            if (i) {
-                g.color = tint(shade * random.range(.7f,1));
-                vec3 n = glm::normalize(out + .4f*Y);
-                vec3 t = glm::cross(Y, out);
-                auto index = g.vertex(previous, n, t, 1, {0,0}, pine);
-                g.vertex(point, n, t, 1, {1,0}, pine);
-                g.vertex(peak, n, t, 1, {.5f,2}, pine);
-                g.triangle(index, index+1, index+2);
+// A cedar's crown is a spiral of drooping sprays around a leaning trunk.
+// The coarse distant trees use the same silhouette as the near ones.
+void cedar(Geometry& g, Random& random, vec3 base, float h, bool nearTree) {
+    float spread = random.range(.116f, .198f);
+    float start = random.range(.14f, .36f);
+    vec3 axis = Y + random.range(-.08f,.08f)*X + random.range(-.06f,.06f)*Z;
+    g.column(base, base + axis*h, .017f*h, .002f*h, bark, nearTree ? 9 : 4, false);
+    int count = nearTree ? 116 : 47;
+    float angle = random.next() * 2*pi;
+    vec3 hue = glm::mix(vec3(.49f,.67f,.92f), vec3(.98f,1,.47f), random.next());
+    hue *= random.range(.47f,1.08f);
+    for (int i = 0; i < count; ++i) {
+        float f = static_cast<float>(i) / count;
+        float level = start + f*(1 - start);
+        float radius = h*spread*(1 - .91f*std::pow(f,1.36f)) * random.range(.68f,1.23f);
+        angle += random.range(2.22f,2.58f);
+        vec3 out{std::cos(angle),0,std::sin(angle)};
+        vec3 side = glm::cross(Y, out);
+        vec3 root = base + axis*(h*level);
+        vec3 tip = root + out * radius - Y * radius * random.range(.1f,.68f);
+        float width = random.range(.32f,.62f) * radius;
+        auto spray = [&](vec3 a, vec3 b, float w) {
+            vec3 center = glm::mix(a,b,.58f);
+            vec3 n = glm::normalize(out*.8f + Y);
+            vec3 shade = hue * (.5f + .5f*f);
+            g.color = tint(shade * .52f);
+            auto j = g.vertex(a + Y*w*.82f,n,side,1,{.5f,0},pine);
+            g.color = tint(shade);
+            g.vertex(center - side*w - Y*w*.76f, glm::normalize(n-side),side,1,{0,.6f},pine);
+            g.vertex(center + side*w - Y*w*.8f, glm::normalize(n+side),side,1,{1,.6f},pine);
+            g.color = tint(shade * 1.42f);
+            g.vertex(b, n,side,1,{.5f,1},pine);
+            g.vertex(center + Y*w*.32f, n,side,1,{.5f,.54f},pine);
+            g.triangle(j,j+1,j+4);
+            g.triangle(j,j+4,j+2);
+            g.triangle(j+4,j+1,j+3);
+            g.triangle(j+4,j+3,j+2);
+        };
+        spray(root, tip, width);
+        if (nearTree) {
+            vec3 p = glm::mix(root, tip, .56f);
+            for (float sign : {-1.f, 1.f}) {
+                vec3 end = tip + width * (side*sign*random.range(.62f,1.35f) - Y*.39f - out*.4f);
+                spray(p, end, width*.51f);
             }
-            previous = point;
         }
-        twist += 1.2f;
     }
     g.color = tint(1);
 }
@@ -96,65 +118,12 @@ void wall(Geometry& g, float length) {
     }
 }
 
-// Branches carry small irregular leaf sprays. Their silhouettes and gaps
-// participate in both the raster pass and the ray queries.
-void leaves(Geometry& g, Random& random, vec3 center, vec3 radius, Finish material, int count) {
-    g.object();
-    for (int i = 0; i < count; ++i) {
-        vec3 v{random.range(-1,1),random.range(-1,1),random.range(-1,1)};
-        if (glm::dot(v,v) > 1) continue;
-        vec3 p = center + radius * v;
-        float angle = random.next()*2*pi;
-        vec3 outward{std::cos(angle),0,std::sin(angle)};
-        float width = random.range(.056f,.149f);
-        vec3 side = glm::cross(Y, outward) * width;
-        vec3 edge = outward * (width*1.48f) + Y * random.range(-.12f,.045f);
-        vec3 n = glm::normalize(Y + .55f * outward + .23f*v);
-        vec3 t = glm::normalize(side);
-        float brightness = random.range(.42f,1.03f) * (.86f + .37f*v.y);
-        vec3 color = material == maple ? vec3(1.12f,random.range(.37f,1.8f),.43f) :
-                                         vec3(random.range(.65f,1.25f),1,random.range(.48f,1));
-        g.color = tint(brightness*color);
-        auto a = g.vertex(p - side, n, t, 1, {0,.5f},material);
-        g.vertex(p + edge, n, t, 1, {.5f,1},material);
-        g.vertex(p + side, n, t, 1, {1,.5f},material);
-        g.vertex(p - edge, n, t, 1, {.5f,0},material);
-        g.triangle(a,a+1,a+2);
-        g.triangle(a,a+2,a+3);
-    }
-    g.color = tint(1);
-}
 
-void tree(Geometry& g, Random& random, vec3 base, float scale, Finish leaf) {
-    vec3 lean = base.x < 0 ? X : -X;
-    auto p = base;
-    for (int i = 0; i < 6; ++i) {
-        vec3 q = p + scale * (Y * 1.03f + lean*random.range(-.53f,.86f) + Z * random.range(-.43f,.54f));
-        float thick = (.41f - .055f * static_cast<float>(i)) * scale;
-        g.column(p, q, thick, thick - .041f*scale, bark, 13);
-        if (i >= 1) {
-            for (int j = 0; j < 4; ++j) {
-                float a = .83f * i + .5f*pi*j;
-                vec3 dir{std::cos(a),0,std::sin(a)};
-                float reach = scale * random.range(2.2f, 3.8f) * (1 - .075f * i);
-                vec3 elbow = q + .55f*dir*reach + Y*scale*random.range(.1f,1.35f);
-                g.column(q, elbow, .47f*thick, .24f*thick, bark, 9);
-                for (int k = -1; k <= 1; ++k) {
-                    vec3 tip = elbow + reach * (.48f*dir + .305f*static_cast<float>(k)*glm::cross(Y,dir))
-                                       + Y * scale * random.range(.18f,.97f);
-                    g.column(elbow, tip, .21f*thick, .014f, bark, 6);
-                    leaves(g,random,tip,vec3(1.48f,.71f,1.4f)*scale,leaf,980);
-                }
-            }
-        }
-        p = q;
-    }
-}
 } // namespace
 
 void horizon(Geometry& g) {
     Random random{362};
-    constexpr int rings = 122, sides = 512;
+    constexpr int rings = 173, sides = 602;
     g.object();
     for (int j = 0; j <= rings; ++j) {
         float t = static_cast<float>(j) / rings;
@@ -169,20 +138,20 @@ void horizon(Geometry& g) {
             auto n = noise(x*.22f,z*.22f) * .43f + .55f;
             vec3 base = glm::mix(vec3(.021f,.08f,.03f),vec3(.19f,.42f,.055f),n);
             base = glm::mix(base, vec3(.22f,.192f,.172f), glm::smoothstep(.34f,.83f,1 - normal.y));
-            float snow = glm::smoothstep(41.f, 57.f, y + noise(x*.13f,z*.13f)*12 + 14*(normal.y - .45f));
+            float snow = glm::smoothstep(47.f, 61.f, y + noise(x*.13f,z*.13f)*11 + 24*(normal.y - .58f));
             g.color = tint(glm::mix(base, vec3(1,.996f,.98f), snow));
             auto id = g.vertex({x,y,z},normal,tangent,-1,vec2(x,z)*.095f,hillside);
             if (i && j) g.cell(id - sides - 2, sides+1);
         }
     }
     g.color = tint(1);
-    for (int i = 0; i < 1700; ++i) {
+    for (int i = 0; i < 3200; ++i) {
         float angle = random.range(-pi, pi), distance = random.range(27,112);
         float x = std::cos(angle) * distance, z = std::sin(angle)*distance;
         float y = elevation(x,z);
-        if (y > 42) continue;
-        auto h = random.range(2.7f, 7.3f);
-        cedar(g,random,{x,y-1,z},h,4);
+        if (y > 39 || noise(x*.049f,z*.049f) < -.49f) continue;
+        float h = random.range(4.7f, 12.5f);
+        cedar(g,random,{x,y-1.2f,z},h,false);
     }
 }
 
@@ -208,22 +177,8 @@ void garden(Geometry& g) {
         }
         if (std::abs(x) < 4) continue;
         float h = random.range(4,10);
-        cedar(g,random,{x,-1,z},h,9);
+        cedar(g,random,{x,elevation(x,z)-.65f,z},h,true);
     }
-    for (float side : {-1.f, 1.f}) {
-        for (int j = 0; j < 55; ++j) {
-            vec3 p{side * random.range(7.5f,16),0,random.range(-14,11)};
-            float h = random.range(.22f,1.44f);
-            g.color = tint(random.range(.53f,1));
-            g.sphere(p, {1.32f*h,h,1.1f*h}, rock, 18, 10, .22f);
-            g.sphere(p - Y*.34f, {1.92f*h,.58f*h,1.66f*h}, moss, 14, 8, .15f);
-            if (j % 2 == 0) leaves(g,random,p + h*.57f*Y, vec3(1.4f,.77f,1.36f)*h, green, 392);
-        }
-    }
-    g.color = tint(1);
-    tree(g,random,{-12.1f,0,-4.6f},1.24f,green);
-    tree(g,random,{10.68f,0,-2.6f},1.07f,maple);
-    tree(g,random,{-10.f,0,12.2f},1.31f,maple);
-    tree(g,random,{12.f,0,15.f},1.42f,green);
+    planting(g);
 }
 } // namespace yard

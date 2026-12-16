@@ -13,7 +13,7 @@ constexpr std::array surfaceFormats{rgba, half4, half4};
 
 struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
-    glm::vec4 eyeHours, sun, sunTint, size, jitter;
+    glm::vec4 eyeHours, sun, sunTint, size, jitter, orbitalBand;
     glm::uvec4 controls;
     glm::vec4 lights[8], intensity[8];
 };
@@ -173,16 +173,18 @@ void Renderer::parameters(const Camera& camera) {
     data.vp = shift * projection;
     data.inverseVP = glm::inverse(data.vp);
     data.eyeHours = {camera.eye, settings.hours};
+    data.orbitalBand = scene_.orbitalBand;
     float angle = (settings.hours - 12) * glm::pi<float>() / 12;
     float altitude = std::cos(angle);
-    float day = glm::smoothstep(-.1f, .32f, altitude);
-    glm::vec3 direction = glm::normalize(glm::vec3(.82f * std::sin(angle) - .56f * altitude,
-                                                 .86f * altitude, .45f * altitude - .63f * std::sin(angle)));
+    float day = glm::smoothstep(-.106f, .31f, altitude);
+    float east = std::sin(angle);
+    glm::vec3 direction = glm::normalize(glm::vec3(.46f * east - .73f * altitude,
+                                                 .78f * altitude, .32f * altitude - .91f * east));
     if (altitude < 0) direction = -direction;
     float sun = glm::smoothstep(-.015f, .25f, altitude);
     float moon = glm::smoothstep(.0f, .24f, -altitude);
-    data.sun = {direction, 4.2f * sun + .89f * moon};
-    glm::vec3 warm = glm::mix(glm::vec3(1, .32f, .09f), glm::vec3(1, .91f, .775f),
+    data.sun = {direction, 4.55f * sun + .94f * moon};
+    glm::vec3 warm = glm::mix(glm::vec3(1, .29f, .072f), glm::vec3(1, .91f, .775f),
                               glm::smoothstep(0.f, .75f, altitude));
     data.sunTint = {glm::mix(warm, glm::vec3(.48f, .69f, 1), moon), day};
     data.size = {w, h, 1 / w, 1 / h};

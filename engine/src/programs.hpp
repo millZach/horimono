@@ -8,7 +8,8 @@ namespace tatara {
 enum class Binding : uint32_t {
     frame, vertices, indices, objects, materials, textures, sampler,
     depth, albedo, normal, motion, hdrWrite, hdr,
-    scene, shadowWrite, shadow, ambientWrite, ambient, reflectionWrite, reflection, count
+    scene, shadowWrite, shadow, ambientWrite, ambient, reflectionWrite, reflection,
+    history, resolvedWrite, resolved, count
 };
 
 class Programs {

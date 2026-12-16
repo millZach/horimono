@@ -52,8 +52,9 @@ void FrameGraph::transient(std::string name, VkFormat format) {
 void FrameGraph::input(std::string name, Access initial) {
     graph.input(std::move(name), initial);
 }
-void FrameGraph::bind(const std::string& name, ImageView value) {
+void FrameGraph::bind(const std::string& name, ImageView value, Access initial) {
     images.insert_or_assign(name, value);
+    initialStates.insert_or_assign(name, initial);
 }
 ImageView FrameGraph::image(const std::string& name) const {
     auto it = images.find(name);
@@ -96,7 +97,11 @@ void FrameGraph::transition(VkCommandBuffer cmd, const Step& step) {
     barriers.clear();
     auto memory = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
     for (const auto& change : step.transitions) {
-        auto src = state(change.before);
+        auto before = change.before;
+        if (before == Access::undefined && initialStates.contains(change.resource))
+            before = initialStates.at(change.resource);
+        if (before == change.after) continue;
+        auto src = state(before);
         auto dst = state(change.after);
         if (dst.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             if (src.access) {

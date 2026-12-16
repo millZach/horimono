@@ -8,6 +8,7 @@ struct Frame {
     float4 sun;       // Direction, irradiance
     float4 sunTint;   // RGB, daylight
     float4 size;      // Dimensions and reciprocals
+    float4 jitter;    // Current subpixel offset in UV space
     uint4 controls;   // Frame number, enabled effects, debug view, valid history
     float4 lights[8];
     float4 intensity[8];

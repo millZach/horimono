@@ -43,6 +43,6 @@ GBuffer surfacePS(Varyings v) {
     o.base = float4(s.albedo, s.metallic);
     o.normal = float4(s.normal, s.roughness);
     float2 prevUV = .5 * v.previous.xy / max(.001, v.previous.w) + .5;
-    o.motion = float4(prevUV - v.position.xy * frame.size.zw, v.previous.w, s.emission);
+    o.motion = float4(prevUV - (v.position.xy * frame.size.zw - frame.jitter.xy), v.previous.w, s.emission);
     return o;
 }

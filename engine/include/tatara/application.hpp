@@ -8,6 +8,7 @@ struct Settings {
     float hours = 12;
     View view = View::lit;
     bool shadows = true, ambient = true, reflections = true, filter = true;
+    bool operator==(const Settings&) const = default;
 };
 
 struct Options {

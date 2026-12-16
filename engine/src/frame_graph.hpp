@@ -20,7 +20,7 @@ public:
 
     void transient(std::string name, VkFormat format);
     void input(std::string name, Access state);
-    void bind(const std::string& name, ImageView image);
+    void bind(const std::string& name, ImageView image, Access initial = Access::undefined);
     ImageView image(const std::string& name) const;
     void add(std::string name, std::vector<Use> uses, std::function<void(VkCommandBuffer)> record);
     void compile(const std::string& outputPass, VkExtent2D size);
@@ -40,6 +40,7 @@ private:
     std::vector<std::function<void(VkCommandBuffer)>> callbacks;
     std::map<std::string, VkFormat> formats;
     std::map<std::string, ImageView> images;
+    std::map<std::string, Access> initialStates;
     std::vector<std::unique_ptr<Image>> owned;
     std::vector<VkImageMemoryBarrier2> barriers;
     VkQueryPool timestamps{};

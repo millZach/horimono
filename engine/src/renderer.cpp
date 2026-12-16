@@ -12,10 +12,20 @@ constexpr std::array surfaceFormats{rgba, half4, half4};
 
 struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
-    glm::vec4 eyeHours, sun, sunTint, size;
+    glm::vec4 eyeHours, sun, sunTint, size, jitter;
     glm::uvec4 controls;
     glm::vec4 lights[8], intensity[8];
 };
+
+float halton(uint32_t index, uint32_t base) {
+    float value = 0, weight = 1;
+    while (index) {
+        weight /= static_cast<float>(base);
+        value += static_cast<float>(index % base) * weight;
+        index /= base;
+    }
+    return value;
+}
 
 VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
     auto a = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -61,6 +71,7 @@ Renderer::Renderer(Gpu& gpu, const Scene& scene, const Options& options)
     reflectionPass = programs.compute("reflectionCS");
     surfacePass = programs.graphics("surfaceVS", "surfacePS", surfaceFormats, depthFormat);
     lightPass = programs.compute("lightingCS");
+    temporalPass = programs.compute("temporalCS");
 }
 
 void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
@@ -69,6 +80,11 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         displayFormat = format;
     }
     graph = std::make_unique<FrameGraph>(gpu_);
+    for (auto& image : history) {
+        image = std::make_unique<Image>(gpu_);
+        image->create(size, half4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    }
+    graph->input("History", Access::undefined);
     graph->input("Camera", Access::buffer);
     graph->input("Geometry", Access::buffer);
     graph->input("Objects", Access::buffer);
@@ -90,10 +106,13 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         graph->add("Readback", {{"Display", Access::copyFrom}, {"Pixels", Access::readback}},
                    [this](auto cmd) { readback(cmd); });
     }
-    graph->add("Display", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Base", Access::sample},
+    graph->add("Display", {{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
         {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Display", Access::color}},
         [this](auto cmd) { display(cmd); });
+    graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
+        {"Normal", Access::sample}, {"History", Access::sample}, {"Resolved", Access::storage}},
+        [this](auto cmd) { dispatch(cmd, temporalPass); });
     graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
         {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"HDR", Access::storage}},
@@ -132,10 +151,18 @@ void Renderer::parameters(const Camera& camera) {
     auto size = graph->size();
     float w = static_cast<float>(size.width), h = static_cast<float>(size.height);
     FrameData data{};
-    data.vp = camera.viewProjection(w / h);
+    auto projection = camera.viewProjection(w / h);
+    data.previousVP = frameNumber ? previousVP : projection;
+    previousVP = projection;
+    glm::mat4 shift{1};
+    if (settings.filter && settings.view == View::lit) {
+        const uint32_t index = frameNumber % 32 + 1;
+        data.jitter = {(halton(index, 2) - .5f) / w, (halton(index, 3) - .5f) / h, 0, 0};
+        shift[3][0] = 2 * data.jitter.x;
+        shift[3][1] = 2 * data.jitter.y;
+    }
+    data.vp = shift * projection;
     data.inverseVP = glm::inverse(data.vp);
-    data.previousVP = frameNumber ? previousVP : data.vp;
-    previousVP = data.vp;
     data.eyeHours = {camera.eye, settings.hours};
     float angle = (settings.hours - 12) * glm::pi<float>() / 12;
     float altitude = std::cos(angle);
@@ -145,14 +172,16 @@ void Renderer::parameters(const Camera& camera) {
     if (altitude < 0) direction = -direction;
     float sun = glm::smoothstep(-.015f, .25f, altitude);
     float moon = glm::smoothstep(.0f, .24f, -altitude);
-    data.sun = {direction, 4.2f * sun + .53f * moon};
+    data.sun = {direction, 4.2f * sun + .89f * moon};
     glm::vec3 warm = glm::mix(glm::vec3(1, .32f, .09f), glm::vec3(1, .91f, .775f),
                               glm::smoothstep(0.f, .75f, altitude));
     data.sunTint = {glm::mix(warm, glm::vec3(.48f, .69f, 1), moon), day};
     data.size = {w, h, 1 / w, 1 / h};
     uint32_t effects = (settings.shadows ? 1u : 0u) | (settings.ambient ? 2u : 0u) |
                        (settings.reflections ? 4u : 0u) | (settings.filter ? 8u : 0u);
-    data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), 0};
+    bool valid = frameNumber && previousSettings == settings;
+    data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
+    previousSettings = settings;
     for (size_t i = 0; i < std::min(scene_.lights.size(), std::size(data.lights)); ++i) {
         auto& light = scene_.lights[i];
         data.lights[i] = {light.position, 1.f / (light.range * light.range)};
@@ -205,6 +234,15 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     if (!graph || graph->size().width != size.width || graph->size().height != size.height || format != displayFormat)
         resize(size, format, target != nullptr);
     if (target) graph->bind("Display", {target->image(), target->view(), target->format});
+    // A completed frame leaves its result sampled by the display pass.
+    // Swap the physical images without copying or reading uninitialised data.
+    auto& current = *history[frameNumber & 1];
+    auto& last = *history[1 - (frameNumber & 1)];
+    graph->bind("History", last, frameNumber ? Access::sample : Access::undefined);
+    graph->bind("Resolved", current);
+    programs.image(Binding::history, last);
+    programs.image(Binding::resolved, current);
+    programs.image(Binding::resolvedWrite, current);
     copying = readPixels;
     parameters(camera);
     world.update(scene_, seconds);

@@ -29,6 +29,7 @@ shader(shadow shadowCS cs shaders/scene.hlsli shaders/light.hlsli shaders/ray.hl
 shader(ambient ambientCS cs shaders/scene.hlsli shaders/light.hlsli shaders/ray.hlsli)
 shader(reflection reflectionCS cs shaders/scene.hlsli shaders/light.hlsli shaders/ray.hlsli)
 shader(lighting lightingCS cs shaders/scene.hlsli shaders/light.hlsli shaders/filter.hlsli)
+shader(temporal temporalCS cs shaders/scene.hlsli)
 shader(display displayVS vs shaders/scene.hlsli shaders/filter.hlsli)
 shader(display displayPS ps shaders/scene.hlsli shaders/filter.hlsli)
 add_custom_target(shaders DEPENDS ${outputs})

@@ -25,10 +25,12 @@ private:
     World world;
     Acceleration acceleration;
     Programs programs;
-    VkPipeline surfacePass{}, shadowPass{}, ambientPass{}, reflectionPass{}, lightPass{}, displayPass{};
+    VkPipeline surfacePass{}, shadowPass{}, ambientPass{}, reflectionPass{}, lightPass{}, temporalPass{}, displayPass{};
     VkFormat displayFormat{};
     Buffer frame, pixels;
     std::unique_ptr<FrameGraph> graph;
+    std::array<std::unique_ptr<Image>, 2> history;
+    Settings previousSettings{};
     glm::mat4 previousVP{1};
     uint32_t frameNumber{};
     bool copying = false;

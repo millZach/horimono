@@ -19,5 +19,5 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
     float3 F = fresnel(lerp(.04, s.albedo, s.metallic), dot(s.normal, v));
     color += F * reflected.rgb * reflected.a;
     float distance = length(frame.eyeHours.xyz - p);
-    hdrOut[pixel] = float4(haze(color, -v, distance), distance);
+    hdrOut[pixel] = float4(haze(color, -v, distance), mul(frame.vp, float4(p, 1)).w);
 }

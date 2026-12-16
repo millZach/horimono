@@ -55,8 +55,8 @@ float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient) {
     float day = frame.sunTint.w;
     float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
     float up = saturate(.5 + .5 * s.normal.y);
-    float3 irradiance = lerp(float3(.05, .072, .14), float3(.38, .55, .83), day);
-    float3 bounce = lerp(float3(.045, .045, .058), float3(.31, .24, .15), day);
+    float3 irradiance = lerp(float3(.089, .149, .282), float3(.38, .55, .83), day);
+    float3 bounce = lerp(float3(.071, .078, .106), float3(.31, .24, .15), day);
     float3 indirect = lerp(bounce, irradiance, up) * s.albedo * (1 - s.metallic) * ambient;
     float3 emission = s.albedo * s.emission * (1 - day);
     float3 local = day < .99 ? localLights(p, s, v) : 0;

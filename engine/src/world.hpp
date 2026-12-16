@@ -16,7 +16,7 @@ public:
     ~World();
     World(const World&) = delete;
     World& operator=(const World&) = delete;
-    void load(const Scene& scene);
+    void load(Scene& scene);
     void update(const Scene& scene, float seconds);
 
     Buffer vertices, indices, materials, instances;

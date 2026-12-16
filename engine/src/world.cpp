@@ -13,34 +13,42 @@ World::~World() {
     vkDestroySampler(gpu_.device, sampler, nullptr);
 }
 
-void World::load(const Scene& scene) {
+void World::load(Scene& scene) {
     uploadTextures(scene);
-    std::vector<Vertex> points;
-    std::vector<uint32_t> elements;
-    size_t pointCount = 0, indexCount = 0;
-    for (const auto& mesh : scene.meshes) {
-        pointCount += mesh.vertices.size();
-        indexCount += mesh.indices.size();
-    }
-    points.reserve(pointCount);
-    elements.reserve(indexCount);
+    scene.texturePixels = std::vector<uint32_t>{};
+    uint32_t pointCount = 0, indexCount = 0;
     for (const auto& mesh : scene.meshes) {
         ObjectData part;
         part.transform = mesh.transform;
-        part.firstIndex = static_cast<uint32_t>(elements.size());
+        part.firstIndex = indexCount;
+        part.firstVertex = pointCount;
         part.indexCount = static_cast<uint32_t>(mesh.indices.size());
-        part.firstVertex = static_cast<uint32_t>(points.size());
         part.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
         draws.push_back(part);
-        points.insert(points.end(), mesh.vertices.begin(), mesh.vertices.end());
-        for (auto index : mesh.indices) elements.push_back(index + part.firstVertex);
+        pointCount += part.vertexCount;
+        indexCount += part.indexCount;
         objects += mesh.objectCount;
         triangles += part.indexCount / 3;
     }
+
+    // Pack straight into mapped staging memory. Only the transforms and
+    // animation parameters of the original meshes are needed after upload.
+    Buffer points, elements;
+    points.create(gpu_, pointCount * sizeof(Vertex), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    elements.create(gpu_, indexCount * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    for (size_t i = 0; i < draws.size(); ++i) {
+        auto& mesh = scene.meshes[i];
+        auto& part = draws[i];
+        for (auto& index : mesh.indices) index += part.firstVertex;
+        points.write(mesh.vertices.data(), part.vertexCount * sizeof(Vertex), part.firstVertex * sizeof(Vertex));
+        elements.write(mesh.indices.data(), part.indexCount * sizeof(uint32_t), part.firstIndex * sizeof(uint32_t));
+        mesh.vertices = std::vector<Vertex>{};
+        mesh.indices = std::vector<uint32_t>{};
+    }
     const VkBufferUsageFlags geometry = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
-    vertices.upload(gpu_, std::as_bytes(std::span(points)), geometry);
-    indices.upload(gpu_, std::as_bytes(std::span(elements)), geometry | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    vertices.upload(gpu_, points, geometry);
+    indices.upload(gpu_, elements, geometry | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     materials.upload(gpu_, std::as_bytes(std::span(scene.materials)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     instances.create(gpu_, sizeof(ObjectData) * draws.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
     std::cout << "Scene: " << objects << " objects, " << triangles << " triangles, "

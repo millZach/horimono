@@ -45,10 +45,14 @@ VkDeviceAddress Buffer::address() const {
 }
 
 void Buffer::upload(Gpu& gpu, std::span<const std::byte> data, VkBufferUsageFlags usage) {
-    create(gpu, data.size(), usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     Buffer staging;
-    staging.create(gpu, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    staging.create(gpu, data.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
     staging.write(data.data(), data.size());
+    upload(gpu, staging, usage);
+}
+
+void Buffer::upload(Gpu& gpu, const Buffer& staging, VkBufferUsageFlags usage) {
+    create(gpu, staging.bytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     auto cmd = gpu.begin();
     VkBufferCopy region{0, 0, bytes};
     vkCmdCopyBuffer(cmd, staging.handle, handle, 1, &region);

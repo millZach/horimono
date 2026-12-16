@@ -53,7 +53,7 @@ void beginRendering(VkCommandBuffer cmd, VkExtent2D size, std::span<const VkRend
 }
 } // namespace
 
-Renderer::Renderer(Gpu& gpu, const Scene& scene, const Options& options)
+Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     : settings(options.settings), gpu_(gpu), scene_(scene), options_(options), world(gpu), acceleration(gpu), programs(gpu) {
     world.load(scene);
     acceleration.create(world);

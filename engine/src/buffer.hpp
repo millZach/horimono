@@ -15,6 +15,7 @@ public:
     void write(const void* data, size_t size, size_t offset = 0);
     void* read();
     void upload(Gpu& gpu, std::span<const std::byte> data, VkBufferUsageFlags usage);
+    void upload(Gpu& gpu, const Buffer& staging, VkBufferUsageFlags usage);
     VkDeviceAddress address() const;
 
     VkBuffer handle{};

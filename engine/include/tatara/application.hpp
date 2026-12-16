@@ -19,5 +19,6 @@ struct Options {
     uint32_t width = 1920, height = 1080, frames = 64, warmup = 0;
     Settings settings{};
 };
-void run(const Options& options, const Scene& scene);
+// The renderer takes ownership so it can release geometry as it uploads.
+void run(const Options& options, Scene scene);
 } // namespace tatara

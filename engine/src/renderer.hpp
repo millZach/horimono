@@ -6,7 +6,7 @@
 namespace tatara {
 class Renderer {
 public:
-    Renderer(Gpu& gpu, const Scene& scene, const Options& options);
+    Renderer(Gpu& gpu, Scene& scene, const Options& options);
     void draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels, float dt = 0);
     Overlay& overlay() { return *inspector; }
     void save(const std::string& path);

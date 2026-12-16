@@ -97,7 +97,7 @@ public:
     }
 };
 
-void capture(const Options& options, const Scene& scene, Validation& validation) {
+void capture(const Options& options, Scene& scene, Validation& validation) {
     Gpu gpu;
     gpu.open(nullptr, options.validate, validation);
     Renderer renderer(gpu, scene, options);
@@ -122,7 +122,7 @@ void capture(const Options& options, const Scene& scene, Validation& validation)
               << " -> " << options.capture << '\n';
 }
 
-void desktop(const Options& options, const Scene& scene, Validation& validation) {
+void desktop(const Options& options, Scene& scene, Validation& validation) {
     require(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD));
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (!options.testWindow) flags |= SDL_WINDOW_RESIZABLE;
@@ -177,7 +177,7 @@ void desktop(const Options& options, const Scene& scene, Validation& validation)
 }
 } // namespace
 
-void run(const Options& options, const Scene& scene) {
+void run(const Options& options, Scene scene) {
     Validation validation;
     struct Shutdown {
         ~Shutdown() { SDL_Quit(); }

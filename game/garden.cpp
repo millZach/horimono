@@ -33,7 +33,7 @@ float elevation(float x, float z) {
         // The stairs face a saddle, flanked by successively higher ridges.
         float opening = std::abs(x + 5 + 9*std::sin(z*.065f)) / distance;
         foothills += glm::smoothstep(19.f, 55.f, distance) *
-                     (-7 + 15*glm::smoothstep(.1f,.58f,opening));
+                     (-6.7f + 9*glm::smoothstep(.1f,.58f,opening));
     }
     float perimeter = std::max(std::abs(x), std::abs(z));
     return -2 + glm::smoothstep(17.f, 34.f, perimeter) * std::max({1.4f, foothills, summit});
@@ -46,10 +46,13 @@ void cedar(Geometry& g, Random& random, vec3 base, float h, bool nearTree) {
     float start = random.range(.14f, .36f);
     vec3 axis = Y + random.range(-.08f,.08f)*X + random.range(-.06f,.06f)*Z;
     g.column(base, base + axis*h, .017f*h, .002f*h, bark, nearTree ? 9 : 4, false);
-    int count = nearTree ? 116 : 47;
+    float distance = glm::length(base);
+    int count = nearTree ? 88 : 40;
+    int fronds = nearTree ? 6 : distance < 62 ? 4 : 2;
+    Random needles{random.state};
     float angle = random.next() * 2*pi;
     vec3 hue = glm::mix(vec3(.49f,.67f,.92f), vec3(.98f,1,.47f), random.next());
-    hue *= random.range(.47f,1.08f);
+    hue *= random.range(.46f,.94f);
     for (int i = 0; i < count; ++i) {
         float f = static_cast<float>(i) / count;
         float level = start + f*(1 - start);
@@ -61,21 +64,31 @@ void cedar(Geometry& g, Random& random, vec3 base, float h, bool nearTree) {
         vec3 tip = root + out * radius - Y * radius * random.range(.1f,.68f);
         float width = random.range(.32f,.62f) * radius;
         auto spray = [&](vec3 a, vec3 b, float w) {
-            vec3 center = glm::mix(a,b,.58f);
-            vec3 n = glm::normalize(out*.8f + Y);
-            vec3 shade = hue * (.5f + .5f*f);
-            g.color = tint(shade * .52f);
-            auto j = g.vertex(a + Y*w*.82f,n,side,1,{.5f,0},pine);
-            g.color = tint(shade);
-            g.vertex(center - side*w - Y*w*.76f, glm::normalize(n-side),side,1,{0,.6f},pine);
-            g.vertex(center + side*w - Y*w*.8f, glm::normalize(n+side),side,1,{1,.6f},pine);
-            g.color = tint(shade * 1.42f);
-            g.vertex(b, n,side,1,{.5f,1},pine);
-            g.vertex(center + Y*w*.32f, n,side,1,{.5f,.54f},pine);
-            g.triangle(j,j+1,j+4);
-            g.triangle(j,j+4,j+2);
-            g.triangle(j+4,j+1,j+3);
-            g.triangle(j+4,j+3,j+2);
+            vec3 center = glm::mix(a,b,.46f);
+            vec3 n = glm::normalize(out*.63f + Y);
+            vec3 shade = hue * (.46f + .54f*f);
+            g.color = tint(shade * .45f);
+            auto hub = g.vertex(center + Y*w*.12f,n,side,1,{.5f,.47f},pine);
+            auto stem = g.vertex(a + Y*w*.73f,n,side,1,{.5f,0},pine);
+            g.color = tint(shade * 1.2f);
+            auto end = g.vertex(b,n,side,1,{.5f,1},pine);
+            for (float sign : {-1.f,1.f}) {
+                auto last = stem;
+                for (int j=0; j<fronds; ++j) {
+                    float u = (j + needles.range(.3f,.69f)) / fronds;
+                    float width = std::sin(pi*(u*.8f+.09f))*needles.range(.76f,1.19f);
+                    for (float lobe : {1.f,.44f}) {
+                        vec3 v = glm::mix(a,b,u) + sign*side*w*width*lobe;
+                        v += w*(out*.37f - Y*needles.range(.65f,1.14f))*lobe;
+                        auto normal = glm::normalize(n + (sign*.46f*side - .49f*Y)*lobe);
+                        g.color = tint(shade * needles.range(.58f,1.23f));
+                        auto index = g.vertex(v,normal,side,1,{.5f+sign*.5f*lobe,u},pine);
+                        g.triangle(hub,last,index);
+                        last = index;
+                    }
+                }
+                g.triangle(hub,last,end);
+            }
         };
         spray(root, tip, width);
         if (nearTree) {
@@ -145,12 +158,13 @@ void horizon(Geometry& g) {
         }
     }
     g.color = tint(1);
-    for (int i = 0; i < 3200; ++i) {
+    for (int i = 0; i < 2380; ++i) {
         float angle = random.range(-pi, pi), distance = random.range(27,112);
         float x = std::cos(angle) * distance, z = std::sin(angle)*distance;
         float y = elevation(x,z);
         if (y > 39 || noise(x*.049f,z*.049f) < -.49f) continue;
-        float h = random.range(4.7f, 12.5f);
+        float h = random.range(4.f, 10.4f);
+        if (z < 0 && z > -59 && std::abs(x - 3*std::cos(z*.28f)) < 6) h *= .43f;
         cedar(g,random,{x,y-1.2f,z},h,false);
     }
 }

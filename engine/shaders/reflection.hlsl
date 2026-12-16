@@ -34,7 +34,9 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness) {
 
     float t = q.CommittedRayT();
     float3 hit = ray.Origin + t * dir;
-    float lod = log2(max(1, 256 * t * (.002 + roughness*roughness*.18)));
+    uint w, h, layers;
+    maps.GetDimensions(w,h,layers);
+    float lod = log2(max(1, w * t * (.002 + roughness*roughness*.18)));
     Surface s = hitSurface(q.CommittedInstanceID(), q.CommittedPrimitiveIndex(),
                            q.CommittedTriangleBarycentrics(), lod);
     float sun = visibility(hit, s.normal, frame.sun.xyz);

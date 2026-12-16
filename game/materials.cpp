@@ -6,8 +6,8 @@
 
 namespace yard {
 namespace {
-enum Pattern : uint32_t { plain, stone, stucco, timber, metal, pool, fiber, foliage, patternCount };
-constexpr int size = 256;
+enum Pattern : uint32_t { plain, stone, stucco, timber, metal, pool, fiber, foliage, lacquer, patternCount };
+constexpr int size = 512;
 
 float hash(int x, int y, int periodX, int periodY) {
     uint32_t h = (static_cast<uint32_t>(x) & (periodX - 1u)) * 0xb5297a4du
@@ -46,20 +46,34 @@ void pattern(tatara::Scene& scene, Pattern kind) {
             vec3 cast{1};
             switch (kind) {
             case stone: {
-                float seams = std::abs(noise(u + .095f * strata, v + .06f * medium, 4, 2));
-                float vein = 1 - glm::smoothstep(.0f, .035f, seams);
-                float pits = glm::smoothstep(.74f, .95f, speckle * .8f + grain * .4f);
-                base += .41f * strata + .095f * grain - .27f * pits + .11f * vein;
-                height[i] = .55f * strata + .06f * grain - .31f * pits + .03f * vein;
-                rough += .35f * strata + .14f * grain;
-                cast = {1 + broad*.05f, 1, 1 - broad*.075f};
+                float chips = noise(u,v,128,128);
+                float fine = noise(u,v,256,256);
+                float seams = std::abs(noise(u+.12f*strata, v+.07f*medium, 4, 4));
+                float vein = 1 - glm::smoothstep(.0f, .04f, seams);
+                float pits = glm::smoothstep(.48f, .83f, speckle*.32f + chips*.43f + fine*.45f);
+                float rift = std::abs(noise(u+.045f*strata, v+.02f*medium, 4, 8));
+                float line = (1-glm::smoothstep(.0f,.025f,rift))*glm::smoothstep(-.4f,.4f,broad);
+                float aggregate = .13f*chips + .18f*fine + .12f*grain;
+                base += .49f*strata + aggregate - .42f*pits + .28f*vein - .47f*line;
+                height[i] = .9f*strata + .41f*aggregate - .23f*pits + .065f*vein - .23f*line;
+                rough += .41f*strata + .12f*medium + aggregate*.27f + .24f*pits;
+                cast = {1 + broad*.115f, 1, 1 - broad*.16f};
                 break;
             }
             case stucco:
-                base += .13f * strata + .05f * grain;
-                height[i] = .45f * strata + .045f * grain;
-                rough += .1f * medium;
+                base += .25f*strata + .11f*grain - .15f*std::abs(noise(u,v,64,4));
+                height[i] = .65f*strata + .09f*grain;
+                rough += .18f*medium;
                 break;
+            case lacquer: {
+                float flow = noise(u,v,16,2);
+                float line = noise(u + flow*.011f,v,128,4);
+                base += .12f*strata + .067f*flow + .054f*line + .021f*grain;
+                height[i] = .21f*strata + .12f*flow + .013f*line + .004f*grain;
+                cast = {1,1 + .33f*flow,1};
+                rough += .23f*strata + .16f*line;
+                break;
+            }
             case timber: {
                 float s = u + .02f * noise(u,v,4,2) + .006f * medium;
                 float rings = std::sin(2 * pi * (s * 25 + noise(u,v,4,2)));
@@ -121,14 +135,14 @@ void paint(tatara::Scene& scene) {
         m.normalMap = map * 3 + 1;
         m.surfaceMap = map * 3 + 2;
     };
-    add(paving,    0xaba9a2, .55f, 0, stone, 1.4f);
-    add(granite,   0x72777b, .62f, 0, stone, 1.3f);
+    add(paving,    0x999892, .536f, 0, stone, 1.26f);
+    add(granite,   0x656e74, .625f, 0, stone, 1.43f);
     add(paleStone, 0xc6bb9f, .76f, 0, stone, 1.8f);
-    add(rock,      0x625f59, .83f, 0, stone, 2.7f);
+    add(rock,      0x888780, .83f, 0, stone, 2.04f);
     add(moss,      0x4a6d2f, .92f, 0, foliage, 1.6f);
     add(plaster,   0xf2e7d1, .86f, 0, stucco);
     add(tile,      0x323b48, .34f, .06f, stucco, .25f);
-    add(red,       0xc42c11, .235f, .02f, stucco, .075f);
+    add(red,       0xc63210, .226f, .02f, lacquer, .55f);
     add(ebony,     0x34201d, .31f, 0, timber, .25f);
     add(wood,      0x8d4826, .52f, 0, timber, .55f);
     add(gold,      0xf4b954, .22f, .94f, metal, .32f);

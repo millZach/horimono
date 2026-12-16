@@ -13,8 +13,8 @@ float skyAccess(float3 p, float3 n, float2 xi) {
     // A blocked direction cannot see the sky. Retain a low diffuse floor
     // and soften contact occlusion with distance to the closest blocker.
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-        return .075 + .625 * (1 - exp(-.68 * q.CommittedRayT()));
-    return .79 + .32 * saturate(ray.Direction.y);
+        return .044 + .55 * (1 - exp(-.44 * q.CommittedRayT()));
+    return .69 + .43 * saturate(ray.Direction.y);
 }
 
 [numthreads(8, 8, 1)]

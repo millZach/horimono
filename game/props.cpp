@@ -94,10 +94,7 @@ void stand(Geometry& g) {
 } // namespace
 
 void ornaments(Geometry& g, tatara::Scene& scene) {
-    for (auto p : std::array<vec3,8>{{
-        {-2.74f,.617f,-3.86f}, {2.74f,.617f,-3.86f}, {-8.41f,0,4.3f}, {6.4f,0,5.22f},
-        {-3.22f,0,-11.06f}, {3.22f,0,-11.06f}, {-9.14f,0,-7.4f}, {10.61f,0,-7.12f}
-    }}) {
+    for (auto p : lanterns) {
         lantern(g,p);
         scene.lights.push_back({p + 1.56f*Y, 7.3f, {11.4f,4.06f,.92f}});
     }

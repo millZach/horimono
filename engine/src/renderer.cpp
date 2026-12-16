@@ -9,7 +9,7 @@ namespace {
 constexpr VkFormat half4 = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
-constexpr std::array surfaceFormats{rgba, half4, half4};
+constexpr std::array surfaceFormats{VK_FORMAT_R8G8B8A8_SRGB, half4, half4};
 
 struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
@@ -93,7 +93,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->input("Objects", Access::buffer);
     graph->input("Materials", Access::buffer);
     graph->input("Textures", Access::sample);
-    graph->transient("Base", rgba);
+    graph->transient("Base", surfaceFormats[0]);
     graph->transient("Normal", half4);
     graph->transient("Motion", half4);
     graph->transient("Depth", depthFormat);

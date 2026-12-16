@@ -43,6 +43,7 @@ void Geometry::quad(vec3 a, vec3 b, vec3 c, vec3 d, Finish material, float repea
 void Geometry::box(vec3 center, vec3 size, Finish material, float bevel, float repeat) {
     object();
     auto half = size * .5f;
+    vec2 phase{glm::dot(center,vec3(.47f,1.23f,.96f)),glm::dot(center,vec3(1.86f,.392f,.615f))};
     float r = std::min(bevel, .95f * std::min({half.x, half.y, half.z}));
     auto face = [&](vec3 u, vec3 v) {
         vec3 n = glm::cross(u, v);
@@ -64,7 +65,7 @@ void Geometry::box(vec3 center, vec3 size, Finish material, float bevel, float r
                 vec3 p = origin + x*u + y*v;
                 vec3 nearest = glm::clamp(p, -inner, inner);
                 vec3 normal = glm::normalize(p - nearest);
-                id = vertex(center + nearest + normal*r, normal, u, 1, vec2(x, y) * repeat, material);
+                id = vertex(center + nearest + normal*r, normal, u, 1, phase + vec2(x, y) * repeat, material);
                 if (i && j) cell(id - 5, 4);
                 ++i;
             }
@@ -114,7 +115,7 @@ void Geometry::column(vec3 from, vec3 to, float r0, float r1, Finish material, i
     }
 }
 
-void Geometry::sphere(vec3 center, vec3 radii, Finish material, int sides, int rings, float lumps) {
+void Geometry::sphere(vec3 center, vec3 radii, Finish material, int sides, int rings) {
     object();
     for (int j = 0; j <= rings; ++j) {
         float v = static_cast<float>(j) / static_cast<float>(rings);
@@ -124,8 +125,7 @@ void Geometry::sphere(vec3 center, vec3 radii, Finish material, int sides, int r
             float angle = 2 * pi * u;
             vec3 radial{std::cos(angle), 0, -std::sin(angle)};
             vec3 p = std::cos(elevation) * radial + std::sin(elevation) * Y;
-            float shape = 1 + lumps * (.53f * std::sin(p.x*5 + p.y*7) + .47f * std::sin(p.z*7 - p.x*4));
-            auto index = vertex(center + radii * p * shape, glm::normalize(p / radii), glm::cross(Y, radial), 1,
+            auto index = vertex(center + radii * p, glm::normalize(p / radii), glm::cross(Y, radial), 1,
                                 {u * radii.x * 2 * pi, v * radii.y * pi}, material);
             if (i && j) {
                 auto stride = static_cast<uint32_t>(sides + 1);

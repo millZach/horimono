@@ -27,8 +27,54 @@ tatara::Camera camera(const std::string& name, float t) {
     throw std::runtime_error("Unknown camera: " + name);
 }
 
+// Cut each flagstone from a different part of the rock. The inset, worn
+// bevel and darker bed form a continuous seam even at a grazing angle.
+void slab(Geometry& g, Random& random, vec3 center, float width, float length, vec3 color) {
+    g.object();
+    float angle = random.range(-pi,pi);
+    vec3 tangent = std::cos(angle)*X + std::sin(angle)*Z;
+    vec3 across = glm::cross(Y,tangent);
+    vec2 offset{random.next(),random.next()};
+    float repeat = random.range(.45f,.83f);
+    auto emit = [&](vec3 p, vec3 n, float brightness) {
+        g.color = tint(color*brightness);
+        vec2 uv = offset + repeat*vec2(glm::dot(p,tangent),glm::dot(p,across));
+        return g.vertex(center + p,n,tangent,1,uv,paving);
+    };
+    auto hub = emit({},Y,1);
+    uint32_t previous{}, first{};
+    for (vec3 normal : {Z,X,-Z,-X}) {
+        vec3 side = glm::cross(Y,normal);
+        vec3 half = vec3(width,0,length)*.5f;
+        float extent = glm::length(side*half);
+        for (float f : {-.985f,-.81f,-.26f,.14f,.52f,.978f}) {
+            float chip = std::pow(random.next(), 7.f);
+            float bevel = .009f + chip*.032f;
+            vec3 bottom = normal*half + f*extent*side - normal*random.range(.001f,.006f);
+            vec3 p = bottom - bevel*(normal + side*(f*.6f));
+            float height = random.range(-.004f,.002f) - chip*.006f;
+            auto next = emit(p + Y*height,Y,random.range(.76f,1.03f));
+            emit(bottom - Y*bevel,glm::normalize(normal+.38f*Y),.56f);
+            emit(bottom - Y*.08f,normal,.21f);
+            if (!previous) first = next;
+            else {
+                g.triangle(hub,previous,next);
+                g.cell(previous,3);
+                g.cell(previous+1,3);
+            }
+            previous = next;
+        }
+    }
+    g.triangle(hub,previous,first);
+    for (uint32_t i = 0; i < 2; ++i) {
+        g.triangle(previous+i,previous+i+1,first+i+1);
+        g.triangle(previous+i,first+i+1,first+i);
+    }
+}
+
 void pavingStones(Geometry& g) {
     Random random{7532};
+    g.color = tint(.24f);
     g.box({0,-.185f,0}, {40,.25f,40}, rock);
     for (int row = 0; row < 44; ++row) {
         float z = -19.565f + .91f * static_cast<float>(row);
@@ -36,10 +82,9 @@ void pavingStones(Geometry& g) {
         while (x < 19.98f) {
             float w = random.range(1.02f, 1.83f);
             if (20.f - x < w + .5f) w = 20 - x;
-            float value = random.range(.62f, 1);
-            g.color = tint(vec3(value, value * random.range(.92f, 1), value * random.range(.83f, 1.04f)));
-            g.box({x + .5f*w, random.range(-.078f, -.066f), z}, {w - .014f, .14f, .896f}, paving,
-                  random.range(.009f, .023f), .57f);
+            float value = random.range(.56f, 1);
+            auto color = vec3(value, value * random.range(.89f, 1.04f), value * random.range(.81f, 1.11f));
+            slab(g,random,{x + .5f*w, random.range(-.004f, .006f), z},w-.008f,.902f,color);
             x += w;
         }
     }

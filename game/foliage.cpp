@@ -126,25 +126,129 @@ void tree(Geometry& g, Random& random, vec3 base, float scale, Finish material) 
         }
     }
 }
+float border(float side, float z) {
+    float rackSpace = side < 0 ? 2.26f*(1-glm::smoothstep(4.f,8.f,std::abs(z-1))) : 0;
+    return 7.4f + rackSpace + .35f*std::sin(z*.71f) + .38f*std::sin(z*.35f);
+}
+
+void ground(Geometry& g, Random& random, float side) {
+    g.object();
+    constexpr int rows = 136, cols = 32;
+    for (int j = 0; j <= rows; ++j) {
+        float z = -15.7f + static_cast<float>(j)*.25f;
+        float inner = border(side,z);
+        for (int i = 0; i <= cols; ++i) {
+            float f = static_cast<float>(i)/cols;
+            float x = std::lerp(inner-.45f,18.74f,f);
+            float y = (.13f + .042f*std::sin(2*x+z) + random.range(-.056f,.056f))
+                      * glm::smoothstep(.0f,.074f,f) - .035f;
+            if (i == cols || j == rows || j == 0) y = -.1f;
+            g.color = tint(vec3(random.range(.44f,1),random.range(.56f,1),.81f));
+            auto k = g.vertex({side*x,y,z}, Y,X,-1,{.73f*x,.73f*z},moss);
+            if (i && j) g.cell(k-cols-2,cols+1);
+        }
+    }
+    g.color = tint(1);
+}
+
+void grass(Geometry& g, Random& random, vec3 p) {
+    g.object();
+    float height = random.range(.16f,.44f);
+    vec3 hue = glm::mix(vec3(.38f,.65f,.55f),vec3(1,.89f,.23f),random.next());
+    for (int k=0; k<23; ++k) {
+        vec3 dir = radial(random.next()*2*pi);
+        vec3 tangent = glm::cross(Y,dir);
+        vec3 width = tangent*random.range(.008f,.025f);
+        vec3 root = p + dir*random.range(.02f,.18f);
+        float h = height*random.range(.46f,1.26f);
+        vec3 mid = root + (dir*.26f + Y*.74f)*h;
+        vec3 tip = root + (dir*random.range(.47f,1.24f) + Y)*h;
+        auto normal = glm::normalize(Y + dir);
+        g.color = tint(hue*.28f);
+        auto a = g.vertex(root-width,normal,tangent,1,{0,0},green);
+        g.vertex(root+width,normal,tangent,1,{1,0},green);
+        g.color = tint(hue*.8f);
+        g.vertex(mid-width,normal,tangent,1,{0,.5f},green);
+        g.vertex(mid+width,normal,tangent,1,{1,.5f},green);
+        g.color = tint(hue);
+        g.vertex(tip,Y,tangent,1,{.5f,1},green);
+        g.cell(a,2);
+        g.triangle(a+2,a+3,a+4);
+    }
+    g.color = tint(1);
+}
+
+void boulder(Geometry& g, Random& random, vec3 p, float h) {
+    g.object();
+    vec3 scale{h*random.range(.73f,1.36f),h,h*random.range(.77f,1.25f)};
+    float seed = random.next()*14;
+    float shade = random.range(.48f,1.04f);
+    auto shape = [&](vec3 d) {
+        float layers = std::sin(9*d.y + 4*d.x + seed);
+        float cut = std::cos(4*d.x - 7*d.z + seed);
+        float ridge = 1 + .05f*layers + .07f*cut - .09f*std::abs(std::sin(5*d.z+seed+3*d.y));
+        vec3 sq = d*d;
+        return d * (ridge/std::sqrt(std::sqrt(glm::dot(sq,sq)))) * scale;
+    };
+    constexpr int count = 26, rings = 17;
+    for (int j = 0; j <= rings; ++j) {
+        float v = static_cast<float>(j) / rings;
+        float a = (v-.5f)*pi;
+        for (int i = 0; i <= count; ++i) {
+            float u = static_cast<float>(i) / count;
+            auto out = radial(-u*2*pi);
+            auto d = std::cos(a)*out + std::sin(a)*Y;
+            auto side = glm::cross(Y,out);
+            auto up = glm::cross(d,side);
+            auto tangent = glm::normalize(shape(d+.025f*side)-shape(d-.025f*side));
+            auto normal = glm::normalize(glm::cross(tangent,shape(d+.025f*up)-shape(d-.025f*up)));
+            float lichen = glm::smoothstep(.19f,.87f,normal.y + .31f*std::sin(seed+d.x*8+d.z*11));
+            vec3 stone = glm::mix(vec3(.82f,.85f,.9f), vec3(.36f,.69f,.094f),lichen);
+            g.color = tint(stone*shade*glm::smoothstep(-.42f,.48f,d.y));
+            auto k = g.vertex(p+shape(d),normal,tangent,1,{4*h*u+seed,2*h*v},rock);
+            if (i && j) {
+                if (j>1) g.triangle(k-count-2,k-count-1,k);
+                if (j<rings) g.triangle(k-count-2,k,k-1);
+            }
+        }
+    }
+    g.color = tint(1);
+}
+
+bool enoughRoom(vec3 p, float radius) {
+    for (auto base : lanterns)
+        if (glm::length(p-base) < radius+.77f) return false;
+    return true;
+}
 } // namespace
 
 void planting(Geometry& g) {
     Random random{15689};
-    for (float side : {-1.f, 1.f}) {
-        for (int j = 0; j < 53; ++j) {
-            vec3 p{side * random.range(7.9f,16),-.13f,random.range(-14,11)};
-            float h = random.range(.38f,1.63f);
-            g.color = tint(random.range(.53f,1));
-            g.sphere(p, {1.32f*h,h,1.1f*h}, rock, 24, 14, .27f);
-            g.sphere(p - Y*.32f, {1.78f*h,.5f*h,1.57f*h}, moss, 18, 10, .21f);
-            g.color = tint(1);
-            vec3 shrub = p + Z*h*.77f;
-            for (int k = 0; k < 10; ++k) {
-                vec3 tip = shrub + radial(k*2.4f)*random.range(.24f,.7f) + Y*random.range(.38f,.97f);
-                shoot(g,random,shrub,tip,green,{.75f,.9f,.5f});
+    for (float side : {-1.f,1.f}) {
+        ground(g,random,side);
+        for (int i = 0; i < 72; ++i) {
+            float z = random.range(-13.8f,15.8f);
+            float h = random.range(.24f,1.38f);
+            float inner = border(side,z);
+            vec3 p{side*random.range(inner+1.52f*h,16.3f),0,z};
+            if (!enoughRoom(p,1.75f*h)) continue;
+            boulder(g,random,p,h);
+            auto start = p - X*side*h;
+            if (!enoughRoom(start,.66f)) continue;
+            for (int k = 0; k < 6; ++k) {
+                vec3 tip = start + radial(k*2.4f)*random.range(.1f,.43f) + Y*random.range(.19f,.61f);
+                spray(g,random,start,tip,green);
             }
         }
+        for (int i = 0; i < 740; ++i) {
+            float z = random.range(-15.42f,17.78f);
+            vec3 p{side*(border(side,z) + random.range(-.05f,3.5f)),0,z};
+            if (!enoughRoom(p,.29f)) continue;
+            grass(g,random,p);
+            if (i%6 == 0) boulder(g,random,p,random.range(.086f,.245f));
+        }
     }
+    random = Random{576};
     tree(g,random,{-12.6f,-.05f,-4.3f},1.2f,green);
     tree(g,random,{11.74f,-.05f,-2.6f},1.1f,maple);
     tree(g,random,{-10.f,-.05f,12.2f},1.28f,maple);

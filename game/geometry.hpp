@@ -1,5 +1,6 @@
 #pragma once
 #include "yard.hpp"
+#include <array>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/constants.hpp>
 
@@ -16,6 +17,10 @@ enum Finish : uint32_t {
     gold, steel, silver, water, paper, leather, rope, green, pine, maple, sand,
     ball0, ball1, ball2, ball3, ball4, ball5, ball6, hillside, bark, linen, finishCount
 };
+inline constexpr std::array<vec3,8> lanterns{{
+    {-2.74f,.617f,-3.86f}, {2.74f,.617f,-3.86f}, {-8.41f,0,4.3f}, {6.4f,0,5.22f},
+    {-3.22f,0,-11.06f}, {3.22f,0,-11.06f}, {-9.14f,0,-7.4f}, {10.61f,0,-7.12f}
+}};
 void paint(tatara::Scene& scene);
 
 struct Random {
@@ -43,7 +48,7 @@ public:
     void quad(vec3 a, vec3 b, vec3 c, vec3 d, Finish material, float repeat = 1);
     void box(vec3 center, vec3 size, Finish material, float bevel = 0, float repeat = 1);
     void column(vec3 from, vec3 to, float r0, float r1, Finish material, int sides = 24, bool caps = true);
-    void sphere(vec3 center, vec3 radii, Finish material, int sides = 32, int rings = 16, float lumps = 0);
+    void sphere(vec3 center, vec3 radii, Finish material, int sides = 32, int rings = 16);
     void object() { ++mesh_.objectCount; }
 private:
     tatara::Mesh& mesh_;

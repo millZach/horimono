@@ -57,6 +57,8 @@ Renderer::Renderer(Gpu& gpu, const Scene& scene, const Options& options)
     programs.sampler(Binding::sampler, world.sampler);
     programs.acceleration(acceleration.handle());
     shadowPass = programs.compute("shadowCS");
+    ambientPass = programs.compute("ambientCS");
+    reflectionPass = programs.compute("reflectionCS");
     surfacePass = programs.graphics("surfaceVS", "surfacePS", surfaceFormats, depthFormat);
     lightPass = programs.compute("lightingCS");
 }
@@ -77,6 +79,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Motion", half4);
     graph->transient("Depth", depthFormat);
     graph->transient("Shadow", VK_FORMAT_R32_SFLOAT);
+    graph->transient("Ambient", VK_FORMAT_R32_SFLOAT);
+    graph->transient("Reflection", half4);
     graph->transient("HDR", half4);
     if (windowed) {
         graph->add("Present", {{"Display", Access::present}}, {});
@@ -87,13 +91,21 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
                    [this](auto cmd) { readback(cmd); });
     }
     graph->add("Display", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Base", Access::sample},
-        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Display", Access::color}},
+        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
+        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Display", Access::color}},
         [this](auto cmd) { display(cmd); });
     graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
-        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"HDR", Access::storage}},
+        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
+        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"HDR", Access::storage}},
         [this](auto cmd) { dispatch(cmd, lightPass); });
     graph->add("Sun shadows", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Scene", Access::query}, {"Shadow", Access::storage}}, [this](auto cmd) { dispatch(cmd, shadowPass); });
+    graph->add("Sky light", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
+        {"Scene", Access::query}, {"Ambient", Access::storage}}, [this](auto cmd) { dispatch(cmd, ambientPass); });
+    graph->add("Reflections", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
+        {"Geometry", Access::buffer}, {"Objects", Access::buffer}, {"Materials", Access::buffer},
+        {"Textures", Access::sample}, {"Scene", Access::query}, {"Reflection", Access::storage}},
+        [this](auto cmd) { dispatch(cmd, reflectionPass); });
     graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
         [this](auto cmd) { acceleration.update(cmd, world); });
     graph->add("Surfaces", {{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
@@ -107,6 +119,10 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::depth, graph->image("Depth"));
     programs.image(Binding::shadowWrite, graph->image("Shadow"));
     programs.image(Binding::shadow, graph->image("Shadow"));
+    programs.image(Binding::ambientWrite, graph->image("Ambient"));
+    programs.image(Binding::ambient, graph->image("Ambient"));
+    programs.image(Binding::reflectionWrite, graph->image("Reflection"));
+    programs.image(Binding::reflection, graph->image("Reflection"));
     programs.image(Binding::hdrWrite, graph->image("HDR"));
     programs.image(Binding::hdr, graph->image("HDR"));
     frameNumber = 0;

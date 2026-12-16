@@ -1,4 +1,5 @@
 #include "light.hlsli"
+#include "filter.hlsli"
 [[vk::binding(11)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> hdrOut;
 
 [numthreads(8, 8, 1)]
@@ -13,7 +14,10 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
         return;
     }
     Surface s = loadSurface(pixel);
-    float3 color = illuminate(s, p, v, shadowMap[pixel], 1);
+    float3 color = illuminate(s, p, v, shadowMap[pixel], ambientAt(pixel));
+    float4 reflected = reflectionMap[pixel];
+    float3 F = fresnel(lerp(.04, s.albedo, s.metallic), dot(s.normal, v));
+    color += F * reflected.rgb * reflected.a;
     float distance = length(frame.eyeHours.xyz - p);
     hdrOut[pixel] = float4(haze(color, -v, distance), distance);
 }

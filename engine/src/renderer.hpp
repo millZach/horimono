@@ -25,7 +25,7 @@ private:
     World world;
     Acceleration acceleration;
     Programs programs;
-    VkPipeline surfacePass{}, shadowPass{}, lightPass{}, displayPass{};
+    VkPipeline surfacePass{}, shadowPass{}, ambientPass{}, reflectionPass{}, lightPass{}, displayPass{};
     VkFormat displayFormat{};
     Buffer frame, pixels;
     std::unique_ptr<FrameGraph> graph;

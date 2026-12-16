@@ -1,4 +1,5 @@
 #include "scene.hlsli"
+#include "filter.hlsli"
 [[vk::binding(12)]] Texture2D<float4> hdr;
 
 float3 tonemap(float3 x) {
@@ -17,6 +18,8 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     if (view == 2) c = .5 + .5 * normalMap[p].xyz;
     if (view == 3) c = normalMap[p].www;
     if (view == 4) c = shadowMap[p];
+    if (view == 5) c = ambientAt(p);
+    if (view == 6) c = tonemap(reflectionMap[p].rgb);
     if (view == 7) c = float3(.18 + motionMap[p].xy * 18, .18);
     return float4(pow(saturate(c), 1.0 / 2.2), 1);
 }

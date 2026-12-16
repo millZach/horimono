@@ -17,7 +17,7 @@ tatara::Camera camera(const std::string& name, float t) {
     if (name == "gate") return shot({.38f, 1.75f, 3.31f}, {0, 3.91f, -5}, 59);
     if (name == "spheres") return shot({-4.53f, 1.98f, 7.41f}, {-5.47f, 1.30f, 1.7f}, 39);
     if (name == "basin") return shot({3.55f, 1.64f, 8.55f}, {2.12f, .42f, 3.9f}, 47);
-    if (name == "blade") return shot({-1.9f, 1.36f, 8.1f}, {-2.2f, .91f, 5.7f}, 36);
+    if (name == "blade") return shot({-1.83f, 1.13f, 8.81f}, {-2.16f, .87f, 5.72f}, 36);
     if (name == "drum") return shot({6.7f, 1.85f, 3.1f}, {4.45f, 1.55f, -.4f}, 47);
     if (name == "path") {
         float phase = t * 2.f * pi / 10;

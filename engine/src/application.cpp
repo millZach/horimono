@@ -1,5 +1,5 @@
 #include <tatara/application.hpp>
-#include "frame_graph.hpp"
+#include "renderer.hpp"
 #include <SDL3/SDL.h>
 #include <iostream>
 #include <memory>
@@ -95,32 +95,21 @@ public:
     }
 };
 
-std::unique_ptr<FrameGraph> makeGraph(Gpu& gpu, Swapchain& target, const Options& options) {
-    auto graph = std::make_unique<FrameGraph>(gpu);
-    graph->transient("background", target.format);
-    graph->add("Present", {{"screen", Access::present}}, {});
-    graph->add("Display", {{"background", Access::copyFrom}, {"screen", Access::copyTo}},
-        [frame = graph.get()](VkCommandBuffer cmd) {
-            auto source = frame->image("background");
-            auto dest = frame->image("screen");
-            VkImageCopy copy{};
-            copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.extent = {frame->size().width, frame->size().height, 1};
-            vkCmdCopyImage(cmd, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dest.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        });
-    graph->add("Clear", {{"background", Access::copyTo}}, [frame = graph.get()](VkCommandBuffer cmd) {
-        VkClearColorValue color{{0.04f, 0.12f, 0.2f, 1.f}};
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cmd, frame->image("background").image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             &color, 1, &range);
-    });
-    graph->compile("Present", target.extent);
-    if (!options.dumpGraph.empty()) graph->dump(options.dumpGraph);
-    return graph;
+void capture(const Options& options, const Scene& scene, Validation& validation) {
+    Gpu gpu;
+    gpu.open(nullptr, options.validate, validation);
+    Renderer renderer(gpu, scene, options);
+    for (uint32_t i = 0; i < options.frames; ++i) {
+        const float seconds = static_cast<float>(i) / 60.f;
+        renderer.draw(scene.camera(seconds), seconds, nullptr, i + 1 == options.frames);
+        validation.check();
+    }
+    renderer.save(options.capture);
+    std::cout << "Captured " << options.frames << " frames at " << options.width << 'x' << options.height
+              << " -> " << options.capture << '\n';
 }
 
-void desktop(const Options& options, Validation& validation) {
+void desktop(const Options& options, const Scene& scene, Validation& validation) {
     require(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD));
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (!options.testWindow) flags |= SDL_WINDOW_RESIZABLE;
@@ -131,7 +120,8 @@ void desktop(const Options& options, Validation& validation) {
     Gpu gpu;
     gpu.open(window, options.validate || options.testWindow, validation);
     Swapchain target(gpu);
-    std::unique_ptr<FrameGraph> graph;
+    Renderer renderer(gpu, scene, options);
+    auto start = SDL_GetTicks();
     WindowTest test;
     bool running = true;
     while (running) {
@@ -154,12 +144,8 @@ void desktop(const Options& options, Validation& validation) {
             continue;
         }
         if (!target.acquire()) continue;
-        if (!graph || graph->size().width != target.extent.width || graph->size().height != target.extent.height)
-            graph = makeGraph(gpu, target, options);
-        graph->bind("screen", {target.image(), target.view(), target.format});
-        graph->record(gpu.begin());
-        gpu.finish(target.acquired, target.rendered());
-        graph->collect();
+        auto seconds = static_cast<float>(SDL_GetTicks() - start) / 1000.f;
+        renderer.draw(scene.camera(seconds), seconds, &target, false);
         target.present();
         validation.check();
         if (options.testWindow) test.presented(window, target);
@@ -168,12 +154,13 @@ void desktop(const Options& options, Validation& validation) {
 }
 } // namespace
 
-void run(const Options& options) {
+void run(const Options& options, const Scene& scene) {
     Validation validation;
     struct Shutdown {
         ~Shutdown() { SDL_Quit(); }
     } shutdown;
-    desktop(options, validation);
+    if (options.capture.empty()) desktop(options, scene, validation);
+    else capture(options, scene, validation);
     validation.check();
     if (options.testWindow) std::cout << "Window self-test passed" << std::endl;
 }

@@ -1,14 +1,21 @@
-[[vk::binding(0)]] Texture2D<float4> hdr;
-[[vk::binding(1)]] RWTexture2D<float4> outputImage;
+#include "scene.hlsli"
+[[vk::binding(12)]] Texture2D<float4> hdr;
 
 float3 tonemap(float3 x) {
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 
-[numthreads(8, 8, 1)]
-void displayCS(uint3 id : SV_DispatchThreadID) {
-    uint w, h;
-    outputImage.GetDimensions(w, h);
-    if (id.x >= w || id.y >= h) return;
-    outputImage[id.xy] = float4(pow(tonemap(hdr[id.xy].rgb), 1.0 / 2.2), 1);
+float4 displayVS(uint id : SV_VertexID) : SV_Position {
+    return float4(float2((id << 1) & 2, id & 2) * 2 - 1, 0, 1);
+}
+
+float4 displayPS(float4 position : SV_Position) : SV_Target {
+    int2 p = int2(position.xy);
+    uint view = frame.controls.z;
+    float3 c = tonemap(hdr[p].rgb);
+    if (view == 1) c = baseMap[p].rgb;
+    if (view == 2) c = .5 + .5 * normalMap[p].xyz;
+    if (view == 3) c = normalMap[p].www;
+    if (view == 7) c = float3(.18 + motionMap[p].xy * 18, .18);
+    return float4(pow(saturate(c), 1.0 / 2.2), 1);
 }

@@ -1,0 +1,84 @@
+static const float PI = 3.14159265;
+
+struct Frame {
+    float4x4 vp;
+    float4x4 inverseVP;
+    float4x4 previousVP;
+    float4 eyeHours;
+    float4 sun;       // Direction, irradiance
+    float4 sunTint;   // RGB, daylight
+    float4 size;      // Dimensions and reciprocals
+    uint4 controls;   // Frame number, enabled effects, debug view, valid history
+    float4 lights[8];
+    float4 intensity[8];
+};
+struct Vertex {
+    float3 position;
+    uint material;
+    float3 normal;
+    uint tint;
+    float4 tangent;
+    float2 uv;
+    float2 padding;
+};
+struct Object {
+    float4x4 transform;
+    float4x4 previous;
+    uint4 range;
+};
+struct Material {
+    float4 color;
+    float roughness, metallic, normalScale, emission;
+    uint albedoMap, normalMap, surfaceMap;
+    float reflectance;
+};
+struct Surface {
+    float3 albedo;
+    float3 normal;
+    float roughness, metallic, emission;
+};
+[[vk::binding(0)]] ConstantBuffer<Frame> frame;
+[[vk::binding(1)]] StructuredBuffer<Vertex> vertices;
+[[vk::binding(2)]] StructuredBuffer<uint> indices;
+[[vk::binding(3)]] StructuredBuffer<Object> objects;
+[[vk::binding(4)]] StructuredBuffer<Material> materials;
+[[vk::binding(5)]] Texture2DArray<float4> maps;
+[[vk::binding(6)]] SamplerState repeatSampler;
+[[vk::binding(7)]] Texture2D<float> depthMap;
+[[vk::binding(8)]] Texture2D<float4> baseMap;
+[[vk::binding(9)]] Texture2D<float4> normalMap;
+[[vk::binding(10)]] Texture2D<float4> motionMap;
+
+float3 unpackTint(uint v) {
+    return float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0;
+}
+
+float3 worldPoint(float2 uv, float depth) {
+    float4 p = mul(frame.inverseVP, float4(uv * 2 - 1, depth, 1));
+    return p.xyz / p.w;
+}
+
+Surface loadSurface(int2 pixel) {
+    float4 base = baseMap[pixel], normal = normalMap[pixel];
+    Surface s;
+    s.albedo = base.rgb;
+    s.metallic = base.a;
+    s.normal = normalize(normal.xyz);
+    s.roughness = normal.w;
+    s.emission = motionMap[pixel].w;
+    return s;
+}
+
+Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, float3 bump, float2 rm) {
+    float3 normal = normalize(n);
+    float3 tangent = normalize(t.xyz - normal * dot(normal, t.xyz));
+    float3 bitangent = cross(normal, tangent) * t.w;
+    float3 v = bump * 2 - 1;
+    Surface s;
+    s.normal = normalize(normal * v.z + (tangent * v.x + bitangent * v.y) * mat.normalScale);
+    s.albedo = saturate(mat.color.rgb * tint * (2 * base));
+    s.roughness = clamp(mat.roughness * (2 * rm.x), 0.036, 1.0);
+    s.metallic = saturate(mat.metallic * rm.y);
+    s.emission = mat.emission;
+    return s;
+}

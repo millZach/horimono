@@ -1,0 +1,189 @@
+#include "renderer.hpp"
+#include <algorithm>
+#include <cmath>
+#include <glm/gtc/constants.hpp>
+
+namespace tatara {
+namespace {
+constexpr VkFormat half4 = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
+constexpr std::array surfaceFormats{rgba, half4, half4};
+
+struct FrameData {
+    glm::mat4 vp, inverseVP, previousVP;
+    glm::vec4 eyeHours, sun, sunTint, size;
+    glm::uvec4 controls;
+    glm::vec4 lights[8], intensity[8];
+};
+
+VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
+    auto a = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    a.imageView = image.view;
+    a.imageLayout = depth ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    if (depth) a.clearValue.depthStencil.depth = 1;
+    return a;
+}
+
+void beginRendering(VkCommandBuffer cmd, VkExtent2D size, std::span<const VkRenderingAttachmentInfo> colors,
+                    const VkRenderingAttachmentInfo* depth = nullptr) {
+    auto info = vkInfo<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    info.renderArea.extent = size;
+    info.layerCount = 1;
+    info.colorAttachmentCount = static_cast<uint32_t>(colors.size());
+    info.pColorAttachments = colors.data();
+    info.pDepthAttachment = depth;
+    vkCmdBeginRendering(cmd, &info);
+    VkViewport viewport{0, 0, static_cast<float>(size.width), static_cast<float>(size.height), 0, 1};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &info.renderArea);
+}
+} // namespace
+
+Renderer::Renderer(Gpu& gpu, const Scene& scene, const Options& options)
+    : settings(options.settings), gpu_(gpu), scene_(scene), options_(options), world(gpu), programs(gpu) {
+    world.load(scene);
+    frame.create(gpu, sizeof(FrameData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
+    programs.create();
+    programs.buffer(Binding::frame, frame);
+    programs.buffer(Binding::vertices, world.vertices);
+    programs.buffer(Binding::indices, world.indices);
+    programs.buffer(Binding::objects, world.instances);
+    programs.buffer(Binding::materials, world.materials);
+    programs.image(Binding::textures, world.textures);
+    programs.sampler(Binding::sampler, world.sampler);
+    surfacePass = programs.graphics("surfaceVS", "surfacePS", surfaceFormats, depthFormat);
+    lightPass = programs.compute("lightingCS");
+}
+
+void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
+    if (displayFormat != format) {
+        displayPass = programs.graphics("displayVS", "displayPS", std::array{format});
+        displayFormat = format;
+    }
+    graph = std::make_unique<FrameGraph>(gpu_);
+    graph->input("Camera", Access::buffer);
+    graph->input("Geometry", Access::buffer);
+    graph->input("Objects", Access::buffer);
+    graph->input("Materials", Access::buffer);
+    graph->input("Textures", Access::sample);
+    graph->transient("Base", rgba);
+    graph->transient("Normal", half4);
+    graph->transient("Motion", half4);
+    graph->transient("Depth", depthFormat);
+    graph->transient("HDR", half4);
+    if (windowed) {
+        graph->add("Present", {{"Display", Access::present}}, {});
+    } else {
+        pixels.create(gpu_, VkDeviceSize(size.width) * size.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        graph->transient("Display", format);
+        graph->add("Readback", {{"Display", Access::copyFrom}, {"Pixels", Access::readback}},
+                   [this](auto cmd) { readback(cmd); });
+    }
+    graph->add("Display", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Base", Access::sample},
+        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Display", Access::color}},
+        [this](auto cmd) { display(cmd); });
+    graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
+        {"Normal", Access::sample}, {"Motion", Access::sample}, {"HDR", Access::storage}},
+        [this](auto cmd) { dispatch(cmd, lightPass); });
+    graph->add("Surfaces", {{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
+        {"Materials", Access::buffer}, {"Textures", Access::sample}, {"Base", Access::color}, {"Normal", Access::color},
+        {"Motion", Access::color}, {"Depth", Access::depth}}, [this](auto cmd) { surfaces(cmd); });
+    graph->compile(windowed ? "Present" : "Readback", size);
+    if (!options_.dumpGraph.empty()) graph->dump(options_.dumpGraph);
+    programs.image(Binding::albedo, graph->image("Base"));
+    programs.image(Binding::normal, graph->image("Normal"));
+    programs.image(Binding::motion, graph->image("Motion"));
+    programs.image(Binding::depth, graph->image("Depth"));
+    programs.image(Binding::hdrWrite, graph->image("HDR"));
+    programs.image(Binding::hdr, graph->image("HDR"));
+    frameNumber = 0;
+}
+
+void Renderer::parameters(const Camera& camera) {
+    auto size = graph->size();
+    float w = static_cast<float>(size.width), h = static_cast<float>(size.height);
+    FrameData data{};
+    data.vp = camera.viewProjection(w / h);
+    data.inverseVP = glm::inverse(data.vp);
+    data.previousVP = frameNumber ? previousVP : data.vp;
+    previousVP = data.vp;
+    data.eyeHours = {camera.eye, settings.hours};
+    float angle = (settings.hours - 12) * glm::pi<float>() / 12;
+    float altitude = std::cos(angle);
+    float day = glm::smoothstep(-.1f, .32f, altitude);
+    glm::vec3 direction = glm::normalize(glm::vec3(.82f * std::sin(angle) - .56f * altitude,
+                                                 .86f * altitude, .45f * altitude - .63f * std::sin(angle)));
+    if (altitude < 0) direction = -direction;
+    float sun = glm::smoothstep(-.015f, .25f, altitude);
+    float moon = glm::smoothstep(.0f, .24f, -altitude);
+    data.sun = {direction, 4.2f * sun + .53f * moon};
+    glm::vec3 warm = glm::mix(glm::vec3(1, .32f, .09f), glm::vec3(1, .91f, .775f),
+                              glm::smoothstep(0.f, .75f, altitude));
+    data.sunTint = {glm::mix(warm, glm::vec3(.48f, .69f, 1), moon), day};
+    data.size = {w, h, 1 / w, 1 / h};
+    data.controls = {frameNumber, 0, static_cast<uint32_t>(settings.view), 0};
+    for (size_t i = 0; i < std::min(scene_.lights.size(), std::size(data.lights)); ++i) {
+        auto& light = scene_.lights[i];
+        data.lights[i] = {light.position, 1.f / (light.range * light.range)};
+        data.intensity[i] = {light.intensity * (1 - day), 0};
+    }
+    frame.write(&data, sizeof(data));
+}
+
+void Renderer::surfaces(VkCommandBuffer cmd) {
+    std::array colors{attachment(graph->image("Base"), false), attachment(graph->image("Normal"), false),
+                      attachment(graph->image("Motion"), false)};
+    auto depth = attachment(graph->image("Depth"), true);
+    beginRendering(cmd, graph->size(), colors, &depth);
+    programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, surfacePass);
+    vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
+    for (uint32_t i = 0; i < world.draws.size(); ++i) {
+        auto& draw = world.draws[i];
+        vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
+        vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
+    }
+    vkCmdEndRendering(cmd);
+}
+
+void Renderer::dispatch(VkCommandBuffer cmd, VkPipeline pipeline) {
+    programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    auto size = graph->size();
+    vkCmdDispatch(cmd, (size.width + 7) / 8, (size.height + 7) / 8, 1);
+}
+
+void Renderer::display(VkCommandBuffer cmd) {
+    std::array color{attachment(graph->image("Display"), false)};
+    beginRendering(cmd, graph->size(), color);
+    programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, displayPass);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+}
+
+void Renderer::readback(VkCommandBuffer cmd) {
+    if (!copying) return;
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {graph->size().width, graph->size().height, 1};
+    vkCmdCopyImageToBuffer(cmd, graph->image("Display").image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           pixels.handle, 1, &copy);
+}
+
+void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels) {
+    VkExtent2D size = target ? target->extent : VkExtent2D{options_.width, options_.height};
+    VkFormat format = target ? target->format : rgba;
+    if (!graph || graph->size().width != size.width || graph->size().height != size.height || format != displayFormat)
+        resize(size, format, target != nullptr);
+    if (target) graph->bind("Display", {target->image(), target->view(), target->format});
+    copying = readPixels;
+    parameters(camera);
+    world.update(scene_, seconds);
+    graph->record(gpu_.begin());
+    if (target) gpu_.finish(target->acquired, target->rendered());
+    else gpu_.finish();
+    graph->collect();
+    ++frameNumber;
+}
+} // namespace tatara

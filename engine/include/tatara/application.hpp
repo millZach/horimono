@@ -1,12 +1,21 @@
 #pragma once
+#include <tatara/scene.hpp>
 #include <string>
 
 namespace tatara {
+enum class View : uint32_t { lit, albedo, normals, roughness, shadow, ambient, reflection, motion };
+struct Settings {
+    float hours = 12;
+    View view = View::lit;
+};
+
 struct Options {
     std::string title;
     bool validate = false;
     bool testWindow = false;
-    std::string dumpGraph{};
+    std::string dumpGraph{}, capture{};
+    uint32_t width = 1920, height = 1080, frames = 64;
+    Settings settings{};
 };
-void run(const Options& options);
+void run(const Options& options, const Scene& scene);
 } // namespace tatara

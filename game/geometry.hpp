@@ -14,7 +14,7 @@ constexpr float pi = glm::pi<float>();
 enum Finish : uint32_t {
     paving, granite, paleStone, rock, moss, plaster, tile, red, ebony, wood,
     gold, steel, silver, water, paper, leather, rope, green, pine, maple, sand,
-    ball0, ball1, ball2, ball3, ball4, ball5, ball6, finishCount
+    ball0, ball1, ball2, ball3, ball4, ball5, ball6, hillside, bark, linen, finishCount
 };
 void paint(tatara::Scene& scene);
 
@@ -48,4 +48,8 @@ public:
 private:
     tatara::Mesh& mesh_;
 };
+void garden(Geometry& g);
+void horizon(Geometry& g);
+void ornaments(Geometry& g, tatara::Scene& scene);
+void drum(Geometry& g);
 } // namespace yard

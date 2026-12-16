@@ -128,7 +128,7 @@ void paint(tatara::Scene& scene) {
     add(moss,      0x839a34, .92f, 0, foliage, 1.6f);
     add(plaster,   0xf2e7d1, .86f, 0, stucco);
     add(tile,      0x323b48, .34f, .06f, stucco, .25f);
-    add(red,       0xc62e15, .245f, .02f, timber, .064f);
+    add(red,       0xc42c11, .235f, .02f, stucco, .075f);
     add(ebony,     0x34201d, .31f, 0, timber, .25f);
     add(wood,      0x8d4826, .52f, 0, timber, .55f);
     add(gold,      0xf4b954, .22f, .94f, metal, .32f);
@@ -149,5 +149,8 @@ void paint(tatara::Scene& scene) {
     add(ball4, 0x285696, .47f, .32f, plain);
     add(ball5, 0xae3035, .65f, .11f, plain);
     add(ball6, 0xe6dbbd, .86f, 0, plain);
+    add(hillside, 0xe1dfd0, .94f, 0, foliage, .55f);
+    add(bark, 0x573e2d, .92f, 0, timber, 2.4f);
+    add(linen, 0xf5ede3, .78f, 0, fiber, .23f);
 }
 } // namespace yard

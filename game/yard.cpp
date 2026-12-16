@@ -13,9 +13,9 @@ tatara::Camera shot(vec3 position, vec3 aim, float fov = 53) {
 }
 
 tatara::Camera camera(const std::string& name, float t) {
-    if (name == "wide") return shot({1.6f, 2.65f, 12.4f}, {0, 2.46f, -3});
-    if (name == "gate") return shot({-5.8f, 1.55f, 4.2f}, {-.45f, 3.35f, -5}, 51);
-    if (name == "spheres") return shot({-4.45f, 1.83f, 6.7f}, {-5.35f, 1.28f, 1.7f}, 39);
+    if (name == "wide") return shot({1.31f, 2.69f, 12.91f}, {.11f, 2.29f, -3}, 55);
+    if (name == "gate") return shot({.38f, 1.75f, 3.31f}, {0, 3.91f, -5}, 59);
+    if (name == "spheres") return shot({-4.53f, 1.98f, 7.41f}, {-5.47f, 1.30f, 1.7f}, 39);
     if (name == "basin") return shot({3.55f, 1.64f, 8.55f}, {2.12f, .42f, 3.9f}, 47);
     if (name == "blade") return shot({-1.9f, 1.36f, 8.1f}, {-2.2f, .91f, 5.7f}, 36);
     if (name == "drum") return shot({6.7f, 1.85f, 3.1f}, {4.45f, 1.55f, -.4f}, 47);
@@ -73,11 +73,70 @@ void gate(Geometry& g) {
     }
     g.box({0,5.38f,z}, {9.5f,.395f,.42f}, red, .033f);
     g.box({0,6.06f,z}, {.59f,1.14f,.42f}, red, .024f);
-    g.box({0,6.96f,z}, {10.74f,.51f,.88f}, red, .035f);
-    g.box({0,7.29f,z}, {11.16f,.2f,1.1f}, tile, .044f);
+    auto arch = [&](float reach, float level, float height, float depth, Finish m) {
+        constexpr int n = 56;
+        auto corner = [&](int i, bool top, float side) {
+            float f = 2.f*static_cast<float>(i)/n - 1;
+            float bend = .62f * std::pow(std::abs(f), 4.f);
+            return vec3(f*(reach + (top ? .104f : 0)), level + bend + (top ? height : 0), z + side*depth);
+        };
+        for (int i = 0; i < n; ++i) {
+            auto a = corner(i,false,1), b = corner(i+1,false,1);
+            auto c = corner(i,true,1), d = corner(i+1,true,1);
+            auto e = corner(i,false,-1), f = corner(i+1,false,-1);
+            auto h = corner(i,true,-1), k = corner(i+1,true,-1);
+            g.quad(a,b,d,c,m);
+            g.quad(f,e,h,k,m);
+            g.quad(c,d,k,h,m);
+            g.quad(e,f,b,a,m);
+            if (i == 0) g.quad(e,a,c,h,m);
+            if (i == n-1) g.quad(b,f,k,d,m);
+        }
+        g.object();
+    };
+    arch(5.09f,6.62f,.135f,.36f,ebony);
+    arch(5.20f,6.75f,.39f,.437f,red);
+    arch(5.32f,7.14f,.046f,.467f,gold);
+    arch(5.42f,7.184f,.213f,.602f,tile);
+    arch(5.54f,7.391f,.072f,.65f,ebony);
+    for (float sign : {-1.f,1.f}) {
+        g.box({4.74f*sign,5.38f,z},{.091f,.414f,.438f},ebony,.014f);
+        g.box({4.66f*sign,5.38f,z},{.038f,.4f,.425f},gold);
+        g.box({3.91f*sign,5.692f,z},{.255f,.245f,.5f},red,.026f);
+    }
     g.box({0,6.14f,z+.31f}, {.84f,1.17f,.16f}, gold, .03f);
     g.box({0,6.14f,z+.4f}, {.73f,1.06f,.06f}, ebony, .015f);
-    g.column({0,6.17f,z+.425f},{0,6.17f,z+.454f},.22f,.22f,gold,48);
+    g.column({0,6.17f,z+.425f},{0,6.17f,z+.454f},.29f,.29f,gold,48);
+    g.column({0,6.17f,z+.454f},{0,6.17f,z+.46f},.25f,.25f,ebony,48);
+    for (int j = 0; j < 8; ++j) {
+        float a = j*pi/4;
+        vec3 p = vec3(0,6.17f,z+.465f) + .146f*vec3(std::cos(a),std::sin(a),0);
+        g.column(p,p+.015f*Z,.068f,.068f,gold);
+    }
+    g.column({0,6.17f,z+.465f},{0,6.17f,z+.489f},.069f,.069f,gold);
+    auto curve = [&](float f){ return vec3(3.36f*f, 4.115f + .76f*f*f, z+.09f); };
+    for (int strand = 0; strand < 3; ++strand) {
+        auto p = [&](int i) {
+            float f = static_cast<float>(i)/104.f;
+            float a = f*2*pi*10 + strand*2*pi/3;
+            return curve(f) + .032f*vec3(0,std::cos(a),std::sin(a));
+        };
+        for (int i = -104; i < 104; ++i) g.column(p(i),p(i+1),.041f,.041f,rope,8,false);
+    }
+    for (int i = -3; i <= 3; ++i) {
+        auto p = curve(i*.25f);
+        if (i%2 == 0) {
+            g.column(p,p-.215f*Y,.063f,.036f,rope,14);
+            g.column(p-.2f*Y,p-.6f*Y,.039f,.084f,rope,14);
+            g.column(p-.204f*Y,p-.255f*Y,.049f,.049f,red,14);
+        } else {
+            for (int j = 0; j < 4; ++j) {
+                auto next = p - .132f*Y + .047f*Z + (j%2 == 0 ? -.09f : .12f)*X;
+                g.quad(next-.065f*X,next+.065f*X,p+.065f*X,p-.065f*X,linen);
+                p = next;
+            }
+        }
+    }
 }
 
 void rack(Geometry& g) {
@@ -117,12 +176,21 @@ tatara::Scene create(const std::string& name) {
     camera(name, 0);
     scene.camera = [name](float t) { return camera(name, t); };
     paint(scene);
-    scene.meshes.resize(1);
+    scene.meshes.resize(3);
     Geometry g(scene.meshes[0]);
     pavingStones(g);
     gate(g);
     rack(g);
     basin(g);
+    garden(g);
+    ornaments(g, scene);
+    Geometry distant(scene.meshes[1]);
+    horizon(distant);
+    auto& rotating = scene.meshes[2];
+    rotating.transform = glm::rotate(glm::translate(mat4(1), {4.53f,.0f,.224f}), -.72f, Y);
+    rotating.spinRadiansPerSecond = .37f;
+    Geometry moving(rotating);
+    drum(moving);
     return scene;
 }
 } // namespace yard

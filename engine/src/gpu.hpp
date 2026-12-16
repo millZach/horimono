@@ -48,6 +48,7 @@ public:
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceDriverProperties driver{};
     uint32_t family{};
+    uint64_t timestampMask{};
     VkQueue queue{};
     VkSurfaceKHR surface{};
     VmaAllocator allocator{};

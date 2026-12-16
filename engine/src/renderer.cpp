@@ -113,6 +113,9 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         graph->transient("Display", format);
         graph->add("Readback", {{"Display", Access::copyFrom}, {"Pixels", Access::readback}},
                    [this](auto cmd) { readback(cmd); });
+        // Make copy writes available to the host before the submission
+        // fence is signalled. The mapped allocation is invalidated on read.
+        graph->add("Host read", {{"Pixels", Access::hostRead}}, {});
     }
     std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
@@ -149,7 +152,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->add("Surfaces", {{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
         {"Materials", Access::buffer}, {"Textures", Access::sample}, {"Base", Access::color}, {"Normal", Access::color},
         {"Motion", Access::color}, {"Optics", Access::color}, {"Depth", Access::depth}}, [this](auto cmd) { surfaces(cmd); });
-    graph->compile(windowed ? "Present" : "Readback", size);
+    graph->compile(windowed ? "Present" : "Host read", size);
     if (!options_.dumpGraph.empty()) graph->dump(options_.dumpGraph);
     programs.image(Binding::albedo, graph->image("Base"));
     programs.image(Binding::normal, graph->image("Normal"));

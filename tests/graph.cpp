@@ -31,6 +31,17 @@ TEST_CASE("plan the live subgraph with a shared input before either reader") {
     CHECK(plan.steps[2].transitions.front().after == Access::sample);
 }
 
+TEST_CASE("readback makes the copy visible to the host") {
+    RenderGraph g;
+    g.add("Host", {{"pixels", Access::hostRead}});
+    g.add("Copy", {{"pixels", Access::readback}});
+    auto plan = g.compile("Host");
+    REQUIRE(plan.steps.size() == 2);
+    REQUIRE(plan.steps.back().transitions.size() == 1);
+    CHECK(plan.steps.back().transitions[0].before == Access::readback);
+    CHECK(plan.steps.back().transitions[0].after == Access::hostRead);
+}
+
 TEST_CASE("name a cycle, an unbound read or a conflicting producer") {
     RenderGraph g;
     g.add("A", {{"x", Access::storage}, {"y", Access::sample}});

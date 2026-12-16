@@ -34,7 +34,7 @@ struct Features {
 };
 
 struct Support {
-    uint32_t family{};
+    uint32_t family{}, timestampBits{};
     bool budget{}, anisotropy{};
     DeviceCandidate inspect(VkPhysicalDevice card, VkSurfaceKHR surface) {
         VkPhysicalDeviceProperties properties{};
@@ -77,6 +77,7 @@ struct Support {
             if (surface) VK_CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(card, i, surface, &present));
             if (present) {
                 family = i;
+                timestampBits = queues[i].timestampValidBits;
                 result.queue = true;
                 break;
             }
@@ -162,6 +163,7 @@ void Gpu::createDevice() {
     const size_t best = selectDevice(candidates, surface != VK_NULL_HANDLE);
     physical = cards[best];
     family = support[best].family;
+    timestampMask = UINT64_MAX >> (64 - support[best].timestampBits);
     anisotropy = support[best].anisotropy;
     driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
     auto props = vkInfo<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);

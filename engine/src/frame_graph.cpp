@@ -37,6 +37,8 @@ State state(Access use) {
         VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR};
     case readback: return {"readback", VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT};
+    case hostRead: return {"host_read", VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_2_HOST_BIT,
+        VK_ACCESS_2_HOST_READ_BIT};
     }
     throw std::logic_error("Unknown resource access");
 }
@@ -155,9 +157,13 @@ void FrameGraph::collect() {
     VK_CHECK(vkGetQueryPoolResults(gpu_.device, timestamps, 0, static_cast<uint32_t>(ticks.size()),
         ticks.size() * sizeof(uint64_t), ticks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
     const double scale = gpu_.properties.limits.timestampPeriod * 1e-6;
-    gpuMs = static_cast<double>(ticks.back() - ticks.front()) * scale;
+    // Narrow queue counters can wrap while a frame is in flight.
+    auto elapsed = [&](uint64_t start, uint64_t end) {
+        return static_cast<double>((end - start) & gpu_.timestampMask) * scale;
+    };
+    gpuMs = elapsed(ticks.front(), ticks.back());
     for (size_t i = 0; i < timings.size(); ++i)
-        timings[i].gpuMs = static_cast<double>(ticks[2 * i + 1] - ticks[2 * i]) * scale;
+        timings[i].gpuMs = elapsed(ticks[2 * i], ticks[2 * i + 1]);
 }
 
 void FrameGraph::dump(const std::filesystem::path& path) const {

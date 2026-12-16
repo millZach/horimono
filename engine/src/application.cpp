@@ -144,7 +144,8 @@ void desktop(const Options& options, const Scene& scene, Validation& validation)
     while (running) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
-            flight.event(e, true);
+            renderer.overlay().event(window, e);
+            flight.event(e, !renderer.overlay().visible);
             if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) running = false;
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
                 if (e.key.key == SDLK_ESCAPE) running = false;
@@ -167,7 +168,7 @@ void desktop(const Options& options, const Scene& scene, Validation& validation)
         float dt = static_cast<float>(now - last) * 1e-9f;
         last = now;
         flight.update(camera, renderer.settings.hours, dt);
-        renderer.draw(camera, seconds, &target, false);
+        renderer.draw(camera, seconds, &target, false, dt);
         target.present();
         validation.check();
         if (options.testWindow) test.presented(window, target);

@@ -58,6 +58,7 @@ float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient) {
     float3 irradiance = lerp(float3(.089, .149, .282), float3(.38, .55, .83), day);
     float3 bounce = lerp(float3(.071, .078, .106), float3(.31, .24, .15), day);
     float3 indirect = lerp(bounce, irradiance, up) * s.albedo * (1 - s.metallic) * ambient;
+    if ((frame.controls.y & 2) == 0) indirect = 0;
     float3 emission = s.albedo * s.emission * (1 - day);
     float3 local = day < .99 ? localLights(p, s, v) : 0;
     return direct + indirect + emission + local;

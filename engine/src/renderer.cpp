@@ -73,11 +73,13 @@ Renderer::Renderer(Gpu& gpu, const Scene& scene, const Options& options)
     surfacePass = programs.graphics("surfaceVS", "surfacePS", surfaceFormats, depthFormat);
     lightPass = programs.compute("lightingCS");
     temporalPass = programs.compute("temporalCS");
+    if (gpu.surface) inspector = std::make_unique<Overlay>(gpu_, programs);
 }
 
 void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     if (displayFormat != format) {
         displayPass = programs.graphics("displayVS", "displayPS", std::array{format});
+        if (inspector) inspector->configure(format);
         displayFormat = format;
     }
     graph = std::make_unique<FrameGraph>(gpu_);
@@ -107,10 +109,16 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         graph->add("Readback", {{"Display", Access::copyFrom}, {"Pixels", Access::readback}},
                    [this](auto cmd) { readback(cmd); });
     }
-    graph->add("Display", {{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
+    std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
-        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Display", Access::color}},
-        [this](auto cmd) { display(cmd); });
+        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Display", Access::color}};
+    if (inspector) {
+        graph->input("Font", Access::sample);
+        graph->input("Inspector geometry", Access::buffer);
+        displayUses.push_back({"Font", Access::sample});
+        displayUses.push_back({"Inspector geometry", Access::buffer});
+    }
+    graph->add("Display", std::move(displayUses), [this](auto cmd) { display(cmd); });
     graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
         {"Normal", Access::sample}, {"History", Access::sample}, {"Resolved", Access::storage}},
         [this](auto cmd) { dispatch(cmd, temporalPass); });
@@ -217,6 +225,7 @@ void Renderer::display(VkCommandBuffer cmd) {
     beginRendering(cmd, graph->size(), color);
     programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, displayPass);
     vkCmdDraw(cmd, 3, 1, 0, 0);
+    if (inspector) inspector->draw(cmd);
     vkCmdEndRendering(cmd);
 }
 
@@ -229,7 +238,7 @@ void Renderer::readback(VkCommandBuffer cmd) {
                            pixels.handle, 1, &copy);
 }
 
-void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels) {
+void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels, float dt) {
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     VkExtent2D size = target ? target->extent : VkExtent2D{options_.width, options_.height};
@@ -246,6 +255,7 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     programs.image(Binding::history, last);
     programs.image(Binding::resolved, current);
     programs.image(Binding::resolvedWrite, current);
+    if (inspector) inspector->update(size, dt, timing, world, settings);
     copying = readPixels;
     parameters(camera);
     world.update(scene_, seconds);

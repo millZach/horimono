@@ -9,7 +9,7 @@ enum class Binding : uint32_t {
     frame, vertices, indices, objects, materials, textures, sampler,
     depth, albedo, normal, motion, hdrWrite, hdr,
     scene, shadowWrite, shadow, ambientWrite, ambient, reflectionWrite, reflection,
-    history, resolvedWrite, resolved, count
+    history, resolvedWrite, resolved, font, count
 };
 
 class Programs {
@@ -26,7 +26,7 @@ public:
     void acceleration(VkAccelerationStructureKHR handle);
     VkPipeline compute(const char* name);
     VkPipeline graphics(const char* vs, const char* ps, std::span<const VkFormat> colors,
-                        VkFormat depth = VK_FORMAT_UNDEFINED);
+                        VkFormat depth = VK_FORMAT_UNDEFINED, bool overlay = false);
     void bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) const;
 
     VkPipelineLayout layout{};

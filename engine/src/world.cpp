@@ -65,55 +65,7 @@ void World::uploadTextures(const Scene& scene) {
         if (std::max({m.albedoMap, m.normalMap, m.surfaceMap}) >= layers)
             throw std::logic_error("Material texture layer out of bounds");
     }
-    textures.create({size, size}, VK_FORMAT_R8G8B8A8_UNORM,
-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, layers, levels);
-    Buffer staging;
-    auto bytes = scene.texturePixels.size() * sizeof(uint32_t);
-    staging.create(gpu_, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
-    staging.write(scene.texturePixels.data(), bytes);
-    auto cmd = gpu_.begin();
-    auto transition = [&](uint32_t first, uint32_t count, VkImageLayout from, VkImageLayout to) {
-        auto barrier = vkInfo<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
-        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.image = textures.image;
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, 0, layers};
-        barrier.oldLayout = from;
-        barrier.newLayout = to;
-        if (from != VK_IMAGE_LAYOUT_UNDEFINED) {
-            barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-            barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        }
-        if (to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-            barrier.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-        } else {
-            barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-            barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        }
-        auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-        dep.imageMemoryBarrierCount = 1;
-        dep.pImageMemoryBarriers = &barrier;
-        vkCmdPipelineBarrier2(cmd, &dep);
-    };
-    transition(0, levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkBufferImageCopy copy{};
-    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
-    copy.imageExtent = {size, size, 1};
-    vkCmdCopyBufferToImage(cmd, staging.handle, textures.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    for (uint32_t i = 0; i < levels; ++i) {
-        transition(i, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        if (i + 1 == levels) break;
-        auto width = static_cast<int32_t>(size >> i);
-        VkImageBlit blit{};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, layers};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i + 1, 0, layers};
-        blit.srcOffsets[1] = {width, width, 1};
-        blit.dstOffsets[1] = {width / 2, width / 2, 1};
-        vkCmdBlitImage(cmd, textures.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, textures.image,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-    }
-    transition(0, levels, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    gpu_.finish();
+    textures.uploadRgba({size, size}, std::as_bytes(std::span(scene.texturePixels)), layers, levels);
 
     auto info = vkInfo<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     info.magFilter = info.minFilter = VK_FILTER_LINEAR;

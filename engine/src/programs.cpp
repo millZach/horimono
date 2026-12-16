@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <imgui.h>
 
 namespace tatara {
 namespace {
@@ -13,7 +14,7 @@ constexpr VkDescriptorType storage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 constexpr std::array types{uniform, bufferType, bufferType, bufferType, bufferType, sample, VK_DESCRIPTOR_TYPE_SAMPLER,
                            sample, sample, sample, sample, storage, sample,
                            VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, storage, sample, storage, sample,
-                           storage, sample, sample, storage, sample};
+                           storage, sample, sample, storage, sample, sample};
 static_assert(types.size() == static_cast<size_t>(Binding::count));
 
 struct Module {
@@ -136,10 +137,23 @@ VkPipeline Programs::compute(const char* name) {
     return pipeline;
 }
 
-VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const VkFormat> colors, VkFormat depth) {
+VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const VkFormat> colors,
+                              VkFormat depth, bool overlay) {
     Module vertex(gpu_, VK_SHADER_STAGE_VERTEX_BIT, vs), pixel(gpu_, VK_SHADER_STAGE_FRAGMENT_BIT, ps);
     VkPipelineShaderStageCreateInfo stages[]{vertex.stage, pixel.stage};
     auto input = vkInfo<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+    VkVertexInputBindingDescription binding{0, sizeof(ImDrawVert), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attributes[] = {
+        {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(ImDrawVert, pos)},
+        {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(ImDrawVert, uv)},
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(ImDrawVert, col)}
+    };
+    if (overlay) {
+        input.vertexBindingDescriptionCount = 1;
+        input.pVertexBindingDescriptions = &binding;
+        input.vertexAttributeDescriptionCount = 3;
+        input.pVertexAttributeDescriptions = attributes;
+    }
     auto assembly = vkInfo<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     auto viewport = vkInfo<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
@@ -152,7 +166,15 @@ VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const Vk
     depthTest.depthTestEnable = depthTest.depthWriteEnable = depth != VK_FORMAT_UNDEFINED;
     depthTest.depthCompareOp = VK_COMPARE_OP_LESS;
     std::vector<VkPipelineColorBlendAttachmentState> attachments(colors.size());
-    for (auto& a : attachments) a.colorWriteMask = 0xf;
+    for (auto& a : attachments) {
+        a.colorWriteMask = 0xf;
+        if (overlay) {
+            a.blendEnable = true;
+            a.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            a.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            a.dstColorBlendFactor = a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        }
+    }
     auto blend = vkInfo<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     blend.attachmentCount = static_cast<uint32_t>(attachments.size());
     blend.pAttachments = attachments.data();

@@ -1,14 +1,14 @@
 #pragma once
 #include "acceleration.hpp"
-#include "timings.hpp"
-#include "programs.hpp"
+#include "overlay.hpp"
 #include <tatara/application.hpp>
 
 namespace tatara {
 class Renderer {
 public:
     Renderer(Gpu& gpu, const Scene& scene, const Options& options);
-    void draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels);
+    void draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels, float dt = 0);
+    Overlay& overlay() { return *inspector; }
     void save(const std::string& path);
 
     Settings settings;
@@ -26,6 +26,7 @@ private:
     World world;
     Acceleration acceleration;
     Programs programs;
+    std::unique_ptr<Overlay> inspector;
     VkPipeline surfacePass{}, shadowPass{}, ambientPass{}, reflectionPass{}, lightPass{}, temporalPass{}, displayPass{};
     VkFormat displayFormat{};
     Buffer frame, pixels;

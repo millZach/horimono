@@ -26,10 +26,10 @@ void Buffer::create(Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, Memor
     mapped = result.pMappedData;
 }
 
-void Buffer::write(const void* data, size_t size) {
-    if (!mapped || size > bytes) throw std::logic_error("Invalid buffer write");
-    std::memcpy(mapped, data, size);
-    VK_CHECK(vmaFlushAllocation(gpu_->allocator, allocation, 0, size));
+void Buffer::write(const void* data, size_t size, size_t offset) {
+    if (!mapped || offset > bytes || size > bytes - offset) throw std::logic_error("Invalid buffer write");
+    std::memcpy(static_cast<std::byte*>(mapped) + offset, data, size);
+    VK_CHECK(vmaFlushAllocation(gpu_->allocator, allocation, offset, size));
 }
 
 void* Buffer::read() {

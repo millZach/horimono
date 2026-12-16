@@ -1,5 +1,6 @@
 #include <tatara/application.hpp>
 #include "renderer.hpp"
+#include "flight.hpp"
 #include <SDL3/SDL.h>
 #include <iostream>
 #include <memory>
@@ -121,12 +122,17 @@ void desktop(const Options& options, const Scene& scene, Validation& validation)
     gpu.open(window, options.validate || options.testWindow, validation);
     Swapchain target(gpu);
     Renderer renderer(gpu, scene, options);
-    auto start = SDL_GetTicks();
+    Flight flight;
+    Camera camera = scene.camera(0);
+    require(SDL_SetWindowRelativeMouseMode(window, true));
+    auto start = SDL_GetTicksNS();
+    auto last = start;
     WindowTest test;
     bool running = true;
     while (running) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+            flight.event(e, true);
             if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) running = false;
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
                 if (e.key.key == SDLK_ESCAPE) running = false;
@@ -144,8 +150,12 @@ void desktop(const Options& options, const Scene& scene, Validation& validation)
             continue;
         }
         if (!target.acquire()) continue;
-        auto seconds = static_cast<float>(SDL_GetTicks() - start) / 1000.f;
-        renderer.draw(scene.camera(seconds), seconds, &target, false);
+        auto now = SDL_GetTicksNS();
+        auto seconds = static_cast<float>(now - start) * 1e-9f;
+        float dt = static_cast<float>(now - last) * 1e-9f;
+        last = now;
+        flight.update(camera, renderer.settings.hours, dt);
+        renderer.draw(camera, seconds, &target, false);
         target.present();
         validation.check();
         if (options.testWindow) test.presented(window, target);

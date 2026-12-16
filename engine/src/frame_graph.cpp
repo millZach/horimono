@@ -46,8 +46,9 @@ FrameGraph::~FrameGraph() {
     vkDestroyQueryPool(gpu_.device, timestamps, nullptr);
 }
 
-void FrameGraph::transient(std::string name, VkFormat format) {
-    if (!formats.emplace(name, format).second) throw std::logic_error("Duplicate transient: " + name);
+void FrameGraph::transient(std::string name, VkFormat format, uint32_t divisor) {
+    if (!divisor || !formats.emplace(name, ImageSpec{format, divisor}).second)
+        throw std::logic_error("Invalid transient: " + name);
 }
 void FrameGraph::input(std::string name, Access initial) {
     graph.input(std::move(name), initial);
@@ -80,7 +81,8 @@ void FrameGraph::compile(const std::string& outputPass, VkExtent2D size) {
     }
     for (const auto& [name, usage] : flags) {
         auto resource = std::make_unique<Image>(gpu_);
-        resource->create(size, formats.at(name), usage);
+        auto [format, d] = formats.at(name);
+        resource->create({(size.width + d - 1) / d, (size.height + d - 1) / d}, format, usage);
         bind(name, *resource);
         owned.push_back(std::move(resource));
     }
@@ -161,8 +163,9 @@ void FrameGraph::collect() {
 void FrameGraph::dump(const std::filesystem::path& path) const {
     using nlohmann::json;
     json output{{"width", extent.width}, {"height", extent.height}, {"dropped", plan.dropped}};
-    for (const auto& [name, format] : formats)
-        if (images.contains(name)) output["transients"][name] = static_cast<int>(format);
+    for (const auto& [name, spec] : formats)
+        if (images.contains(name)) output["transients"][name] = {
+            {"format", static_cast<int>(spec.format)}, {"divisor", spec.divisor}};
     for (const auto& step : plan.steps) {
         auto& pass = graph.pass(step.pass);
         json row{{"name", pass.name}, {"reads", json::array()}, {"writes", json::array()}, {"transitions", json::array()}};

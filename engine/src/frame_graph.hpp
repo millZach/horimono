@@ -18,7 +18,7 @@ public:
     FrameGraph(const FrameGraph&) = delete;
     FrameGraph& operator=(const FrameGraph&) = delete;
 
-    void transient(std::string name, VkFormat format);
+    void transient(std::string name, VkFormat format, uint32_t divisor = 1);
     void input(std::string name, Access state);
     void bind(const std::string& name, ImageView image, Access initial = Access::undefined);
     ImageView image(const std::string& name) const;
@@ -38,7 +38,11 @@ private:
     RenderGraph graph;
     Plan plan;
     std::vector<std::function<void(VkCommandBuffer)>> callbacks;
-    std::map<std::string, VkFormat> formats;
+    struct ImageSpec {
+        VkFormat format;
+        uint32_t divisor;
+    };
+    std::map<std::string, ImageSpec> formats;
     std::map<std::string, ImageView> images;
     std::map<std::string, Access> initialStates;
     std::vector<std::unique_ptr<Image>> owned;

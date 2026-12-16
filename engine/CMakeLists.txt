@@ -30,6 +30,7 @@ shader(ambient ambientCS cs shaders/scene.hlsli shaders/light.hlsli shaders/sky.
 shader(reflection reflectionCS cs shaders/scene.hlsli shaders/light.hlsli shaders/sky.hlsli shaders/ray.hlsli)
 shader(lighting lightingCS cs shaders/scene.hlsli shaders/light.hlsli shaders/sky.hlsli shaders/filter.hlsli)
 shader(temporal temporalCS cs shaders/scene.hlsli)
+shader(bloom bloomCS cs shaders/scene.hlsli)
 shader(display displayVS vs shaders/scene.hlsli shaders/filter.hlsli)
 shader(display displayPS ps shaders/scene.hlsli shaders/filter.hlsli)
 shader(overlay overlayVS vs shaders/scene.hlsli)

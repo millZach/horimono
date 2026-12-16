@@ -73,6 +73,7 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     surfacePass = programs.graphics("surfaceVS", "surfacePS", surfaceFormats, depthFormat);
     lightPass = programs.compute("lightingCS");
     temporalPass = programs.compute("temporalCS");
+    bloomPass = programs.compute("bloomCS");
     if (gpu.surface) inspector = std::make_unique<Overlay>(gpu_, programs);
 }
 
@@ -102,6 +103,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Ambient", VK_FORMAT_R32_SFLOAT);
     graph->transient("Reflection", half4);
     graph->transient("HDR", half4);
+    graph->transient("Bloom", half4, 4);
     if (windowed) {
         graph->add("Present", {{"Display", Access::present}}, {});
     } else {
@@ -112,7 +114,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     }
     std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
-        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Display", Access::color}};
+        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Bloom", Access::sample}, {"Display", Access::color}};
     if (inspector) {
         graph->input("Font", Access::sample);
         graph->input("Inspector geometry", Access::buffer);
@@ -120,6 +122,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         displayUses.push_back({"Inspector geometry", Access::buffer});
     }
     graph->add("Display", std::move(displayUses), [this](auto cmd) { display(cmd); });
+    graph->add("Bloom", {{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}},
+        [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
     graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
         {"Normal", Access::sample}, {"Depth", Access::sample}, {"Reflection", Access::sample},
         {"History", Access::sample}, {"Resolved", Access::storage}},
@@ -157,6 +161,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::reflection, graph->image("Reflection"));
     programs.image(Binding::hdrWrite, graph->image("HDR"));
     programs.image(Binding::hdr, graph->image("HDR"));
+    programs.image(Binding::bloomWrite, graph->image("Bloom"));
+    programs.image(Binding::bloom, graph->image("Bloom"));
     frameNumber = 0;
 }
 
@@ -220,10 +226,11 @@ void Renderer::surfaces(VkCommandBuffer cmd) {
     vkCmdEndRendering(cmd);
 }
 
-void Renderer::dispatch(VkCommandBuffer cmd, VkPipeline pipeline) {
+void Renderer::dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor) {
     programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     auto size = graph->size();
-    vkCmdDispatch(cmd, (size.width + 7) / 8, (size.height + 7) / 8, 1);
+    const uint32_t tile = divisor * 8;
+    vkCmdDispatch(cmd, (size.width + tile - 1) / tile, (size.height + tile - 1) / tile, 1);
 }
 
 void Renderer::display(VkCommandBuffer cmd) {

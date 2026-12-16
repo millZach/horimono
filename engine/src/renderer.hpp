@@ -19,7 +19,7 @@ private:
     void surfaces(VkCommandBuffer cmd);
     void display(VkCommandBuffer cmd);
     void readback(VkCommandBuffer cmd);
-    void dispatch(VkCommandBuffer cmd, VkPipeline pipeline);
+    void dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor = 1);
     Gpu& gpu_;
     const Scene& scene_;
     const Options& options_;
@@ -27,7 +27,8 @@ private:
     Acceleration acceleration;
     Programs programs;
     std::unique_ptr<Overlay> inspector;
-    VkPipeline surfacePass{}, shadowPass{}, ambientPass{}, reflectionPass{}, lightPass{}, temporalPass{}, displayPass{};
+    VkPipeline surfacePass{}, shadowPass{}, ambientPass{}, reflectionPass{};
+    VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkFormat displayFormat{};
     Buffer frame, pixels;
     std::unique_ptr<FrameGraph> graph;

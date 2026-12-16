@@ -24,7 +24,7 @@ def compiler_environment():
     if not WINDOWS or (shutil.which("cl.exe") and env.get("INCLUDE")):
         return env
     # Accept a normal Windows terminal as well as a Developer Command Prompt.
-    locator = Path(env["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    locator = Path(env["PROGRAMFILES(X86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
     installation = subprocess.check_output([
         locator, "-latest", "-products", "*", "-requires",
         "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"

@@ -7,6 +7,7 @@ enum class View : uint32_t { lit, albedo, normals, roughness, shadow, ambient, r
 struct Settings {
     float hours = 12;
     View view = View::lit;
+    bool shadows = true, ambient = true, reflections = true, filter = true;
 };
 
 struct Options {

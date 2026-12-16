@@ -43,8 +43,9 @@ void beginRendering(VkCommandBuffer cmd, VkExtent2D size, std::span<const VkRend
 } // namespace
 
 Renderer::Renderer(Gpu& gpu, const Scene& scene, const Options& options)
-    : settings(options.settings), gpu_(gpu), scene_(scene), options_(options), world(gpu), programs(gpu) {
+    : settings(options.settings), gpu_(gpu), scene_(scene), options_(options), world(gpu), acceleration(gpu), programs(gpu) {
     world.load(scene);
+    acceleration.create(world);
     frame.create(gpu, sizeof(FrameData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
     programs.create();
     programs.buffer(Binding::frame, frame);
@@ -54,6 +55,8 @@ Renderer::Renderer(Gpu& gpu, const Scene& scene, const Options& options)
     programs.buffer(Binding::materials, world.materials);
     programs.image(Binding::textures, world.textures);
     programs.sampler(Binding::sampler, world.sampler);
+    programs.acceleration(acceleration.handle());
+    shadowPass = programs.compute("shadowCS");
     surfacePass = programs.graphics("surfaceVS", "surfacePS", surfaceFormats, depthFormat);
     lightPass = programs.compute("lightingCS");
 }
@@ -73,6 +76,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Normal", half4);
     graph->transient("Motion", half4);
     graph->transient("Depth", depthFormat);
+    graph->transient("Shadow", VK_FORMAT_R32_SFLOAT);
     graph->transient("HDR", half4);
     if (windowed) {
         graph->add("Present", {{"Display", Access::present}}, {});
@@ -83,11 +87,15 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
                    [this](auto cmd) { readback(cmd); });
     }
     graph->add("Display", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Base", Access::sample},
-        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Display", Access::color}},
+        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Display", Access::color}},
         [this](auto cmd) { display(cmd); });
     graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
-        {"Normal", Access::sample}, {"Motion", Access::sample}, {"HDR", Access::storage}},
+        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"HDR", Access::storage}},
         [this](auto cmd) { dispatch(cmd, lightPass); });
+    graph->add("Sun shadows", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
+        {"Scene", Access::query}, {"Shadow", Access::storage}}, [this](auto cmd) { dispatch(cmd, shadowPass); });
+    graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
+        [this](auto cmd) { acceleration.update(cmd, world); });
     graph->add("Surfaces", {{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
         {"Materials", Access::buffer}, {"Textures", Access::sample}, {"Base", Access::color}, {"Normal", Access::color},
         {"Motion", Access::color}, {"Depth", Access::depth}}, [this](auto cmd) { surfaces(cmd); });
@@ -97,6 +105,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::normal, graph->image("Normal"));
     programs.image(Binding::motion, graph->image("Motion"));
     programs.image(Binding::depth, graph->image("Depth"));
+    programs.image(Binding::shadowWrite, graph->image("Shadow"));
+    programs.image(Binding::shadow, graph->image("Shadow"));
     programs.image(Binding::hdrWrite, graph->image("HDR"));
     programs.image(Binding::hdr, graph->image("HDR"));
     frameNumber = 0;
@@ -124,7 +134,9 @@ void Renderer::parameters(const Camera& camera) {
                               glm::smoothstep(0.f, .75f, altitude));
     data.sunTint = {glm::mix(warm, glm::vec3(.48f, .69f, 1), moon), day};
     data.size = {w, h, 1 / w, 1 / h};
-    data.controls = {frameNumber, 0, static_cast<uint32_t>(settings.view), 0};
+    uint32_t effects = (settings.shadows ? 1u : 0u) | (settings.ambient ? 2u : 0u) |
+                       (settings.reflections ? 4u : 0u) | (settings.filter ? 8u : 0u);
+    data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), 0};
     for (size_t i = 0; i < std::min(scene_.lights.size(), std::size(data.lights)); ++i) {
         auto& light = scene_.lights[i];
         data.lights[i] = {light.position, 1.f / (light.range * light.range)};

@@ -48,6 +48,7 @@ struct Surface {
 [[vk::binding(8)]] Texture2D<float4> baseMap;
 [[vk::binding(9)]] Texture2D<float4> normalMap;
 [[vk::binding(10)]] Texture2D<float4> motionMap;
+[[vk::binding(15)]] Texture2D<float> shadowMap;
 
 float3 unpackTint(uint v) {
     return float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0;

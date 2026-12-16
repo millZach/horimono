@@ -11,7 +11,8 @@ constexpr VkDescriptorType bufferType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 constexpr VkDescriptorType sample = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 constexpr VkDescriptorType storage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 constexpr std::array types{uniform, bufferType, bufferType, bufferType, bufferType, sample, VK_DESCRIPTOR_TYPE_SAMPLER,
-                           sample, sample, sample, sample, storage, sample};
+                           sample, sample, sample, sample, storage, sample,
+                           VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, storage, sample};
 static_assert(types.size() == static_cast<size_t>(Binding::count));
 
 struct Module {
@@ -110,6 +111,16 @@ void Programs::sampler(Binding slot, VkSampler sampler) {
     VkDescriptorImageInfo info{sampler, {}, VK_IMAGE_LAYOUT_UNDEFINED};
     auto descriptor = write(slot);
     descriptor.pImageInfo = &info;
+    vkUpdateDescriptorSets(gpu_.device, 1, &descriptor, 0, nullptr);
+}
+
+void Programs::acceleration(VkAccelerationStructureKHR handle) {
+    auto descriptor = write(Binding::scene);
+    auto info = vkInfo<VkWriteDescriptorSetAccelerationStructureKHR>(
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+    info.accelerationStructureCount = 1;
+    info.pAccelerationStructures = &handle;
+    descriptor.pNext = &info;
     vkUpdateDescriptorSets(gpu_.device, 1, &descriptor, 0, nullptr);
 }
 

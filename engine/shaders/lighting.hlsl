@@ -13,7 +13,7 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
         return;
     }
     Surface s = loadSurface(pixel);
-    float3 color = illuminate(s, p, v, 1, 1);
+    float3 color = illuminate(s, p, v, shadowMap[pixel], 1);
     float distance = length(frame.eyeHours.xyz - p);
     hdrOut[pixel] = float4(haze(color, -v, distance), distance);
 }

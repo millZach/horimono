@@ -7,7 +7,8 @@ namespace tatara {
 // Matches the explicit Vulkan bindings in the HLSL declarations.
 enum class Binding : uint32_t {
     frame, vertices, indices, objects, materials, textures, sampler,
-    depth, albedo, normal, motion, hdrWrite, hdr, count
+    depth, albedo, normal, motion, hdrWrite, hdr,
+    scene, shadowWrite, shadow, count
 };
 
 class Programs {
@@ -21,6 +22,7 @@ public:
     void buffer(Binding slot, const Buffer& buffer);
     void image(Binding slot, ImageView image);
     void sampler(Binding slot, VkSampler sampler);
+    void acceleration(VkAccelerationStructureKHR handle);
     VkPipeline compute(const char* name);
     VkPipeline graphics(const char* vs, const char* ps, std::span<const VkFormat> colors,
                         VkFormat depth = VK_FORMAT_UNDEFINED);

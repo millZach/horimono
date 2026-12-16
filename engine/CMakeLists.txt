@@ -1,7 +1,7 @@
 add_library(tatara STATIC
     src/allocator.cpp src/application.cpp src/camera.cpp src/device.cpp src/gpu.cpp src/swapchain.cpp
     src/frame_graph.cpp src/render_graph.cpp src/image.cpp src/buffer.cpp src/programs.cpp src/world.cpp
-    src/renderer.cpp src/png.cpp)
+    src/acceleration.cpp src/renderer.cpp src/png.cpp)
 target_compile_definitions(tatara PRIVATE VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_include_directories(tatara PUBLIC include)
 target_include_directories(tatara SYSTEM PRIVATE ${Stb_INCLUDE_DIR})
@@ -25,6 +25,7 @@ endfunction()
 
 shader(surface surfaceVS vs shaders/scene.hlsli)
 shader(surface surfacePS ps shaders/scene.hlsli)
+shader(shadow shadowCS cs shaders/scene.hlsli shaders/light.hlsli shaders/ray.hlsli)
 shader(lighting lightingCS cs shaders/scene.hlsli shaders/light.hlsli)
 shader(display displayVS vs shaders/scene.hlsli)
 shader(display displayPS ps shaders/scene.hlsli)

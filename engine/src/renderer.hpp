@@ -1,4 +1,5 @@
 #pragma once
+#include "acceleration.hpp"
 #include "frame_graph.hpp"
 #include "programs.hpp"
 #include <tatara/application.hpp>
@@ -22,8 +23,9 @@ private:
     const Scene& scene_;
     const Options& options_;
     World world;
+    Acceleration acceleration;
     Programs programs;
-    VkPipeline surfacePass{}, lightPass{}, displayPass{};
+    VkPipeline surfacePass{}, shadowPass{}, lightPass{}, displayPass{};
     VkFormat displayFormat{};
     Buffer frame, pixels;
     std::unique_ptr<FrameGraph> graph;

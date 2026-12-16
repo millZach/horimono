@@ -7,6 +7,33 @@ float3 tonemap(float3 x) {
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 
+// During travel, a thin silhouette may be visible for only one sample.
+// Reconstruct along the edge in display light, keeping stable pixels intact.
+float3 displayColor(float2 position, int2 p, float3 glow) {
+    float3 center = tonemap(resolved[p].rgb + glow);
+    float speed = saturate(length(motionMap[p].xy * frame.size.xy));
+    if (speed < .05 || (frame.controls.y & 8) == 0 || frame.controls.z != 0) return center;
+
+    int2 limit = int2(frame.size.xy)-1;
+    float3 a = tonemap(resolved[max(p-int2(1,0),0)].rgb + glow);
+    float3 b = tonemap(resolved[min(p+int2(1,0),limit)].rgb + glow);
+    float3 c = tonemap(resolved[max(p-int2(0,1),0)].rgb + glow);
+    float3 d = tonemap(resolved[min(p+int2(0,1),limit)].rgb + glow);
+    const float3 luma = float3(.213,.715,.072);
+    float2 along = float2(dot(d-c,luma),dot(a-b,luma));
+    float3 mean = .25 * (a+b+c+d);
+    float difference = abs(dot(mean-center,luma));
+    if (difference < .018) return center;
+    along *= .93 / max(.035, max(abs(along.x),abs(along.y)));
+    float2 uv1 = clamp(position+along,.5,frame.size.xy-.5) * frame.size.zw;
+    float2 uv2 = clamp(position-along,.5,frame.size.xy-.5) * frame.size.zw;
+    float3 adjacent = .5 * (tonemap(resolved.SampleLevel(repeatSampler,uv1,0).rgb + glow)
+                          + tonemap(resolved.SampleLevel(repeatSampler,uv2,0).rgb + glow));
+    float isolated = smoothstep(.13,.59,difference);
+    float3 smoothColor = lerp(adjacent,mean,.48*isolated);
+    return lerp(center,smoothColor,.62 * speed * smoothstep(.018,.12,difference));
+}
+
 float4 displayVS(uint id : SV_VertexID) : SV_Position {
     return float4(float2((id << 1) & 2, id & 2) * 2 - 1, 0, 1);
 }
@@ -16,7 +43,7 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     uint view = frame.controls.z;
     float2 size = ceil(frame.size.xy*.25);
     float2 uv = clamp(position.xy*.25,.5,size-.5)/size;
-    float3 c = tonemap(resolved[p].rgb + .13*bloom.SampleLevel(repeatSampler,uv,0).rgb);
+    float3 c = displayColor(position.xy,p,.13*bloom.SampleLevel(repeatSampler,uv,0).rgb);
     if (view == 1) c = baseMap[p].rgb;
     if (view == 2) c = .5 + .5 * normalMap[p].xyz;
     if (view == 3) c = normalMap[p].www;

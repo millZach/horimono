@@ -203,8 +203,12 @@ void Renderer::parameters(const Camera& camera) {
     data.size = {w, h, 1 / w, 1 / h};
     uint32_t effects = (settings.shadows ? 1u : 0u) | (settings.ambient ? 2u : 0u) |
                        (settings.reflections ? 4u : 0u) | (settings.filter ? 8u : 0u);
-    bool valid = frameNumber && previousSettings == settings;
+    // A held time key should still get antialiasing as the light changes.
+    float delta = std::abs(previousSettings.hours - settings.hours);
+    previousSettings.hours = settings.hours;
+    bool valid = frameNumber && previousSettings == settings && std::min(delta,24 - delta) < .125f;
     data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
+    data.jitter.z = delta > 0 ? .32f : 0.f;
     previousSettings = settings;
     for (size_t i = 0; i < scene_.lights.size(); ++i) {
         auto& light = scene_.lights[i];

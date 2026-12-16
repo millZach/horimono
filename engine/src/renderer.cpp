@@ -9,7 +9,7 @@ namespace {
 constexpr VkFormat half4 = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
-constexpr std::array surfaceFormats{VK_FORMAT_R8G8B8A8_SRGB, half4, half4};
+constexpr std::array surfaceFormats{VK_FORMAT_R8G8B8A8_SRGB, half4, half4, VK_FORMAT_R8G8_UNORM};
 
 struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
@@ -96,6 +96,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Base", surfaceFormats[0]);
     graph->transient("Normal", half4);
     graph->transient("Motion", half4);
+    graph->transient("Optics", surfaceFormats[3]);
     graph->transient("Depth", depthFormat);
     graph->transient("Shadow", VK_FORMAT_R32_SFLOAT);
     graph->transient("Ambient", VK_FORMAT_R32_SFLOAT);
@@ -120,14 +121,16 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     }
     graph->add("Display", std::move(displayUses), [this](auto cmd) { display(cmd); });
     graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
-        {"Normal", Access::sample}, {"History", Access::sample}, {"Resolved", Access::storage}},
+        {"Normal", Access::sample}, {"Depth", Access::sample}, {"Reflection", Access::sample},
+        {"History", Access::sample}, {"Resolved", Access::storage}},
         [this](auto cmd) { dispatch(cmd, temporalPass); });
     graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
-        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"HDR", Access::storage}},
+        {"Optics", Access::sample}, {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"HDR", Access::storage}},
         [this](auto cmd) { dispatch(cmd, lightPass); });
     graph->add("Sun shadows", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
-        {"Scene", Access::query}, {"Shadow", Access::storage}}, [this](auto cmd) { dispatch(cmd, shadowPass); });
+        {"Optics", Access::sample}, {"Scene", Access::query}, {"Shadow", Access::storage}},
+        [this](auto cmd) { dispatch(cmd, shadowPass); });
     graph->add("Sky light", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Scene", Access::query}, {"Ambient", Access::storage}}, [this](auto cmd) { dispatch(cmd, ambientPass); });
     graph->add("Reflections", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
@@ -138,12 +141,13 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         [this](auto cmd) { acceleration.update(cmd, world); });
     graph->add("Surfaces", {{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
         {"Materials", Access::buffer}, {"Textures", Access::sample}, {"Base", Access::color}, {"Normal", Access::color},
-        {"Motion", Access::color}, {"Depth", Access::depth}}, [this](auto cmd) { surfaces(cmd); });
+        {"Motion", Access::color}, {"Optics", Access::color}, {"Depth", Access::depth}}, [this](auto cmd) { surfaces(cmd); });
     graph->compile(windowed ? "Present" : "Readback", size);
     if (!options_.dumpGraph.empty()) graph->dump(options_.dumpGraph);
     programs.image(Binding::albedo, graph->image("Base"));
     programs.image(Binding::normal, graph->image("Normal"));
     programs.image(Binding::motion, graph->image("Motion"));
+    programs.image(Binding::optics, graph->image("Optics"));
     programs.image(Binding::depth, graph->image("Depth"));
     programs.image(Binding::shadowWrite, graph->image("Shadow"));
     programs.image(Binding::shadow, graph->image("Shadow"));
@@ -203,7 +207,7 @@ void Renderer::parameters(const Camera& camera) {
 
 void Renderer::surfaces(VkCommandBuffer cmd) {
     std::array colors{attachment(graph->image("Base"), false), attachment(graph->image("Normal"), false),
-                      attachment(graph->image("Motion"), false)};
+                      attachment(graph->image("Motion"), false), attachment(graph->image("Optics"), false)};
     auto depth = attachment(graph->image("Depth"), true);
     beginRendering(cmd, graph->size(), colors, &depth);
     programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, surfacePass);

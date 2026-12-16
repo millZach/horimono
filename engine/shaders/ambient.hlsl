@@ -25,7 +25,9 @@ void ambientCS(uint3 id : SV_DispatchThreadID) {
     float visibility = 0;
     if (depth < 1 && (frame.controls.y & 2)) {
         float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
-        visibility = skyAccess(p, normalize(normalMap[pixel].xyz), sample2D(pixel, 2));
+        float3 n = normalize(normalMap[pixel].xyz);
+        float2 xi = sample2D(pixel, 2);
+        visibility = .5 * (skyAccess(p,n,xi) + skyAccess(p,n,float2(1-xi.x,xi.y+.5)));
     }
     ambientOut[pixel] = visibility;
 }

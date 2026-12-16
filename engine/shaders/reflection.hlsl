@@ -21,7 +21,7 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod) {
         maps.SampleLevel(repeatSampler, float3(uv, mat.surfaceMap), lod).rg);
 }
 
-float3 traceReflection(float3 p, float3 n, float3 dir, float roughness) {
+float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, out float distance) {
     RayDesc ray;
     ray.Origin = p + n * offsetFor(p);
     ray.Direction = dir;
@@ -30,16 +30,20 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness) {
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
     while (q.Proceed()) {}
+    distance = 1000;
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return sky(dir);
 
     float t = q.CommittedRayT();
+    distance = t;
     float3 hit = ray.Origin + t * dir;
     uint w, h, layers;
     maps.GetDimensions(w,h,layers);
     float lod = log2(max(1, w * t * (.002 + roughness*roughness*.18)));
     Surface s = hitSurface(q.CommittedInstanceID(), q.CommittedPrimitiveIndex(),
                            q.CommittedTriangleBarycentrics(), lod);
-    float sun = visibility(hit, s.normal, frame.sun.xyz);
+    float3 toward = s.normal;
+    if (s.transmission > 0 && dot(toward,frame.sun.xyz) < 0) toward = -toward;
+    float sun = visibility(hit, toward, frame.sun.xyz);
     return haze(illuminate(s, hit, -dir, sun, .85), dir, t);
 }
 
@@ -56,7 +60,9 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
     float3 normal = normalize(n.xyz);
     float3 dir = reflect(normalize(p - frame.eyeHours.xyz), normal);
-    float3 direction = normalize(dir + n.w*n.w*.52 * disk(dir, sample2D(pixel, 3)));
-    float3 color = traceReflection(p, normal, direction, n.w);
-    reflectionOut[pixel] = float4(min(color, 8), 1 - smoothstep(.32, .65, n.w));
+    float spread = max(0,n.w*n.w - .0025) * .54;
+    float3 direction = normalize(dir + spread * disk(dir, sample2D(pixel, 3)));
+    float distance;
+    float3 color = traceReflection(p, normal, direction, n.w, distance);
+    reflectionOut[pixel] = float4(min(color, 8), distance);
 }

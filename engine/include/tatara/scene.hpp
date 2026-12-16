@@ -8,10 +8,11 @@ namespace tatara {
 // Linear material factors. The three texture indices address independent
 // layers for albedo, tangent-space normals and roughness/metalness.
 struct Material {
-    glm::vec4 color{1};
+    glm::vec3 color{1};
+    float reflectance = .04f;
     float roughness = .5f, metallic = 0, normalScale = 1, emission = 0;
     uint32_t albedoMap{}, normalMap{}, surfaceMap{};
-    float reflectance = .04f;
+    float transmission = 0;
 };
 
 struct Vertex {

@@ -8,6 +8,11 @@ float3 fresnel(float3 f0, float cosine) {
 // Cook-Torrance with GGX distribution and height-correlated Smith visibility.
 float3 brdf(Surface s, float3 v, float3 l) {
     float3 n = s.normal, h = normalize(v + l);
+    // Thin, double-sided surfaces transmit a diffuse fraction into the
+    // opposite hemisphere. Opaque surfaces have zero transmission.
+    if (s.transmission > 0 && dot(n,v) < 0) n = -n;
+    if (dot(n,l) < 0)
+        return s.albedo * s.transmission * saturate(-dot(n,l)) / PI;
     float nv = max(.001, dot(n, v)), nl = saturate(dot(n, l));
     float nh = saturate(dot(n, h));
     float alpha = max(.003, s.roughness * s.roughness);
@@ -16,8 +21,9 @@ float3 brdf(Surface s, float3 v, float3 l) {
     float distribution = a2 / (PI * q * q);
     float visibility = .5 / max(1e-5, nl * sqrt(nv * nv * (1 - a2) + a2)
                                     + nv * sqrt(nl * nl * (1 - a2) + a2));
-    float3 F = fresnel(lerp(.04, s.albedo, s.metallic), dot(v, h));
-    return ((1 - F) * s.albedo * (1 - s.metallic) / PI + F * distribution * visibility) * nl;
+    float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(v, h));
+    float3 diffuse = (1-F) * s.albedo * (1-s.metallic) * (1-s.transmission) / PI;
+    return (diffuse + F * distribution * visibility) * nl;
 }
 
 #include "sky.hlsli"

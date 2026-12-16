@@ -17,6 +17,17 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         float4 prev = mul(frame.previousVP, float4(direction, 0));
         motion.xy = .5 * prev.xy / max(.001, prev.w) + .5 - (uv - frame.jitter.xy);
     }
+    // On a polished plane, the reflected point lies the hit distance
+    // farther along the eye ray. Follow that virtual image through a pan.
+    float roughness = normalMap[pixel].w;
+    float hit = reflectionMap[pixel].a;
+    bool polished = hit > 0 && roughness < .105;
+    if (polished) {
+        float3 p = worldPoint(uv,depthMap[pixel]);
+        float3 virtualPoint = p + hit * normalize(p - frame.eyeHours.xyz);
+        float4 prev = mul(frame.previousVP, float4(virtualPoint,1));
+        motion.xy = .5 * prev.xy / max(.001, prev.w) + .5 - (uv - frame.jitter.xy);
+    }
     float2 prevUV = uv + motion.xy;
     if ((frame.controls.y & 8) == 0 || frame.controls.w == 0 || any(prevUV <= 0) || any(prevUV >= 1)) {
         resolvedOut[pixel] = current;
@@ -49,6 +60,6 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     if (travel > .035 && abs(history.w - motion.z) > .025 * max(1, motion.z)) weight = 1;
     // Reflected objects can move independently of the reflecting surface.
     // Trust shiny surfaces less during travel to avoid dragging their image.
-    if (normalMap[pixel].w < .16) weight = max(weight, moving * .59);
+    if (polished) weight = max(weight, moving * .29);
     resolvedOut[pixel] = float4(lerp(prior, current.rgb, weight), current.a);
 }

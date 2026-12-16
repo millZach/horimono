@@ -10,8 +10,10 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
     if (depth < 1) {
         float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
         float3 l = frame.sun.xyz;
-        l = normalize(l + .00465 * disk(l, sample2D(pixel, 1)));
-        shadow = visibility(p, normalize(normalMap[pixel].xyz), l);
+        float3 n = normalize(normalMap[pixel].xyz);
+        if (opticsMap[pixel].y > 0 && dot(n,l) < 0) n = -n;
+        float3 delta = .00465 * disk(l, sample2D(pixel, 1));
+        shadow = .5 * (visibility(p,n,normalize(l+delta)) + visibility(p,n,normalize(l-delta)));
     }
     shadowOut[pixel] = shadow;
 }

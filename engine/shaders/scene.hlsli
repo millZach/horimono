@@ -29,15 +29,16 @@ struct Object {
     uint4 range;
 };
 struct Material {
-    float4 color;
+    float3 color;
+    float reflectance;
     float roughness, metallic, normalScale, emission;
     uint albedoMap, normalMap, surfaceMap;
-    float reflectance;
+    float transmission;
 };
 struct Surface {
     float3 albedo;
     float3 normal;
-    float roughness, metallic, emission;
+    float roughness, metallic, emission, reflectance, transmission;
 };
 [[vk::binding(0)]] ConstantBuffer<Frame> frame;
 [[vk::binding(1)]] StructuredBuffer<Vertex> vertices;
@@ -53,6 +54,7 @@ struct Surface {
 [[vk::binding(15)]] Texture2D<float> shadowMap;
 [[vk::binding(17)]] Texture2D<float> ambientMap;
 [[vk::binding(19)]] Texture2D<float4> reflectionMap;
+[[vk::binding(24)]] Texture2D<float2> opticsMap;
 
 float3 unpackTint(uint v) {
     return float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0;
@@ -71,6 +73,8 @@ Surface loadSurface(int2 pixel) {
     s.normal = normalize(normal.xyz);
     s.roughness = normal.w;
     s.emission = motionMap[pixel].w;
+    s.reflectance = opticsMap[pixel].x;
+    s.transmission = opticsMap[pixel].y;
     return s;
 }
 
@@ -85,5 +89,7 @@ Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, flo
     s.roughness = clamp(mat.roughness * (2 * rm.x), 0.036, 1.0);
     s.metallic = saturate(mat.metallic * rm.y);
     s.emission = mat.emission;
+    s.reflectance = mat.reflectance;
+    s.transmission = mat.transmission;
     return s;
 }

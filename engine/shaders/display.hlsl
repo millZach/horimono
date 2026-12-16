@@ -19,7 +19,10 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     if (view == 3) c = normalMap[p].www;
     if (view == 4) c = shadowMap[p];
     if (view == 5) c = ambientAt(p);
-    if (view == 6) c = tonemap(reflectionMap[p].rgb);
-    if (view == 7) c = float3(.18 + motionMap[p].xy * 18, .18);
+    if (view == 6) c = tonemap(filteredReflection(p, normalMap[p]));
+    if (view == 7) {
+        float2 delta = motionMap[p].xy * frame.size.xy;
+        c = float3(.18 + .8 * delta / (1 + length(delta)), .18);
+    }
     return float4(pow(saturate(c), 1.0 / 2.2), 1);
 }

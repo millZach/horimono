@@ -32,6 +32,7 @@ struct GBuffer {
     float4 base : SV_Target0;
     float4 normal : SV_Target1;
     float4 motion : SV_Target2;
+    float2 optics : SV_Target3;
 };
 GBuffer surfacePS(Varyings v) {
     Material mat = materials[v.material];
@@ -42,6 +43,7 @@ GBuffer surfacePS(Varyings v) {
     GBuffer o;
     o.base = float4(s.albedo, s.metallic);
     o.normal = float4(s.normal, s.roughness);
+    o.optics = float2(s.reflectance, s.transmission);
     float2 prevUV = .5 * v.previous.xy / max(.001, v.previous.w) + .5;
     o.motion = float4(prevUV - (v.position.xy * frame.size.zw - frame.jitter.xy), v.previous.w, s.emission);
     return o;

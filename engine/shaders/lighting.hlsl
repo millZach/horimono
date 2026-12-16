@@ -15,9 +15,9 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
     }
     Surface s = loadSurface(pixel);
     float3 color = illuminate(s, p, v, shadowMap[pixel], ambientAt(pixel));
-    float4 reflected = reflectionMap[pixel];
-    float3 F = fresnel(lerp(.04, s.albedo, s.metallic), dot(s.normal, v));
-    color += F * reflected.rgb * reflected.a;
+    float3 reflected = filteredReflection(pixel, normalMap[pixel]);
+    float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(s.normal, v));
+    color += F * reflected * (1 - smoothstep(.32, .65, s.roughness));
     float distance = length(frame.eyeHours.xyz - p);
     hdrOut[pixel] = float4(haze(color, -v, distance), mul(frame.vp, float4(p, 1)).w);
 }

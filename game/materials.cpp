@@ -126,7 +126,7 @@ void paint(tatara::Scene& scene) {
                    float bump = 1.f, float emission = 0.f) {
         vec3 srgb{rgb >> 16, (rgb >> 8) & 255u, rgb & 255u};
         auto& m = scene.materials[name];
-        m.color = vec4(glm::pow(srgb / 255.f, vec3(2.2f)), 1);
+        m.color = glm::pow(srgb / 255.f, vec3(2.2f));
         m.roughness = roughness;
         m.metallic = metallic;
         m.normalScale = bump;
@@ -148,7 +148,7 @@ void paint(tatara::Scene& scene) {
     add(gold,      0xf4b954, .22f, .94f, metal, .32f);
     add(steel,     0xcad7e5, .08f, 1, metal, .1f);
     add(silver,    0xf5faff, .17f, .91f, metal, .24f);
-    add(water,     0x124442, .046f, .19f, pool, .08f);
+    add(water,     0x103f3d, .042f, 0, pool, .052f);
     add(paper,     0xffae58, .65f, 0, fiber, .08f, 4.2f);
     add(leather,   0xe8c287, .54f, 0, fiber, .65f);
     add(rope,      0xd6994b, .8f, 0, fiber, 1.2f);
@@ -166,5 +166,10 @@ void paint(tatara::Scene& scene) {
     add(hillside, 0xe1dfd0, .94f, 0, foliage, .55f);
     add(bark, 0x573e2d, .92f, 0, timber, 2.4f);
     add(linen, 0xf5ede3, .78f, 0, fiber, .23f);
+    scene.materials[water].reflectance = .021f;
+    scene.materials[green].transmission = .31f;
+    scene.materials[maple].transmission = .44f;
+    scene.materials[pine].transmission = .17f;
+    scene.materials[linen].transmission = .15f;
 }
 } // namespace yard

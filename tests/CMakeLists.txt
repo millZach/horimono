@@ -1,3 +1,3 @@
-add_executable(tatara_tests tests.cpp)
-target_link_libraries(tatara_tests PRIVATE tatara doctest::doctest)
+add_executable(tatara_tests tests.cpp device.cpp)
+target_link_libraries(tatara_tests PRIVATE tatara doctest::doctest Vulkan::Headers)
 add_test(NAME tatara_tests COMMAND tatara_tests)

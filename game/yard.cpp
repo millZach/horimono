@@ -1,4 +1,5 @@
 #include "geometry.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <stdexcept>
@@ -126,18 +127,29 @@ void gate(Geometry& g) {
             float bend = .62f * std::pow(std::abs(f), 4.f);
             return vec3(f*(reach + (top ? .104f : 0)), level + bend + (top ? height : 0), z + side*depth);
         };
-        for (int i = 0; i < n; ++i) {
-            auto a = corner(i,false,1), b = corner(i+1,false,1);
-            auto c = corner(i,true,1), d = corner(i+1,true,1);
-            auto e = corner(i,false,-1), f = corner(i+1,false,-1);
-            auto h = corner(i,true,-1), k = corner(i+1,true,-1);
-            g.quad(a,b,d,c,m);
-            g.quad(f,e,h,k,m);
-            g.quad(c,d,k,h,m);
-            g.quad(e,f,b,a,m);
-            if (i == 0) g.quad(e,a,c,h,m);
-            if (i == n-1) g.quad(b,f,k,d,m);
+        // Keep the grain continuous across each bent face and give it
+        // a smooth highlight all the way to the raised ends.
+        for (int face = 0; face < 4; ++face) {
+            auto edge = [&](int i, int k) {
+                return corner(i,k == 1 || k == 2,k == 2 || k == 3 ? -1.f : 1.f);
+            };
+            float u = 0;
+            for (int i = 0; i <= n; ++i) {
+                auto a = edge(i,face), b = edge(i,face+1);
+                auto before = edge(std::max(0,i-1),face);
+                auto t = glm::normalize(edge(std::min(n,i+1),face) - before);
+                auto normal = glm::normalize(glm::cross(t,b-a));
+                u += glm::length(a-before);
+                auto id = g.vertex(a,normal,t,1,{u,0},m);
+                g.vertex(b,normal,t,1,{u,glm::length(b-a)},m);
+                if (i) {
+                    g.triangle(id-2,id,id+1);
+                    g.triangle(id-2,id+1,id-1);
+                }
+            }
         }
+        g.quad(corner(0,false,-1),corner(0,false,1),corner(0,true,1),corner(0,true,-1),m);
+        g.quad(corner(n,false,1),corner(n,false,-1),corner(n,true,-1),corner(n,true,1),m);
         g.object();
     };
     arch(5.09f,6.62f,.135f,.36f,ebony);
@@ -150,16 +162,25 @@ void gate(Geometry& g) {
         g.box({4.66f*sign,5.38f,z},{.038f,.4f,.425f},gold);
         g.box({3.91f*sign,5.692f,z},{.255f,.245f,.5f},red,.026f);
     }
-    g.box({0,6.14f,z+.31f}, {.84f,1.17f,.16f}, gold, .03f);
-    g.box({0,6.14f,z+.4f}, {.73f,1.06f,.06f}, ebony, .015f);
-    g.column({0,6.17f,z+.425f},{0,6.17f,z+.454f},.29f,.29f,gold,48);
-    g.column({0,6.17f,z+.454f},{0,6.17f,z+.46f},.25f,.25f,ebony,48);
-    for (int j = 0; j < 8; ++j) {
-        float a = j*pi/4;
-        vec3 p = vec3(0,6.17f,z+.465f) + .146f*vec3(std::cos(a),std::sin(a),0);
-        g.column(p,p+.015f*Z,.068f,.068f,gold);
+    for (float side : {-1.f,1.f}) {
+        const vec3 center{0,6.14f,z};
+        const vec3 out = side*Z;
+        g.box(center+.305f*out,{.84f,1.17f,.20f},gold,.032f);
+        g.box(center+.40f*out,{.748f,1.078f,.064f},ebony,.025f);
+        for (float x : {-.314f,.314f})
+            for (float y : {-.469f,.469f})
+                g.sphere(center+vec3(x,y,0)+.43f*out,vec3(.025f),gold,12,8);
+        g.column(center+.428f*out,center+.457f*out,.306f,.30f,gold,64);
+        g.column(center+.457f*out,center+.462f*out,.261f,.261f,ebony,64);
+        for (int j = 0; j < 8; ++j) {
+            float angle = j*pi/4;
+            vec3 p = center + .464f*out + .15f*vec3(std::cos(angle),std::sin(angle),0);
+            g.pose = glm::rotate(glm::translate(mat4(1),p),angle,Z);
+            g.sphere({0,0,0},{.087f,.052f,.028f},gold,24,12);
+            g.pose = mat4(1);
+        }
+        g.sphere(center+.47f*out,{.054f,.054f,.037f},gold,24,12);
     }
-    g.column({0,6.17f,z+.465f},{0,6.17f,z+.489f},.069f,.069f,gold);
     auto curve = [&](float f){ return vec3(3.36f*f, 4.115f + .76f*f*f, z+.09f); };
     for (int strand = 0; strand < 3; ++strand) {
         auto p = [&](int i) {

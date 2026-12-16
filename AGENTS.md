@@ -1,0 +1,46 @@
+# Horimono
+
+Horimono is a single-player, open-world action game: far-future samurai whose power comes from living ink tattooed into the skin. It runs on Tatara, a C++20 and Vulkan engine built in this repo. The design is finished and the code has not started. The current target is the first slice in `docs/bible/07-slice.md`.
+
+Astra 6.3 builders write the code. Claude oversees and reviews. Zach, the owner, plays each milestone build before the next one starts.
+
+## Expensive to get wrong
+
+- **This repo is public and the art is private.** Models, textures, animation clips, audio, and anything taken from Mixamo or another licensed source go in the private art repo, checked out beside this one as `../horimono-art`. This repo holds code, tools, docs and small placeholder assets that are ours to publish. It builds and passes its checks with the placeholders alone.
+- **Settled design is Zach's.** In `docs/bible/`, a section marked Settled changes only on his word. A section marked Draft can be revised: say which in the pull request.
+- **What Zach sees or plays goes to him before it is built.** Engine-level choices (libraries, renderer design, physics, file formats) are the overseer's: each gets a decision record in `docs/adr/` before anything is built on it.
+- **Tatara is a library that the game depends on.** Engine code lives in `engine/` and names no game concept. Game code lives in `game/`.
+- **Every outside asset and library is logged** with its source and licence, in the repo where it lands.
+- **Machine names, addresses and account details stay out of this repo.** They belong in the private art repo or in local notes.
+
+## Read first
+
+- `docs/bible/README.md`: the pitch, the five pillars and the glossary. Use the glossary's words in code, issues and tests.
+- The bible file for your area:
+  - `05-systems.md` and `06-combat.md` for anything the player does;
+  - `07-slice.md` for the current target, its missions and its six milestones;
+  - `08-look-and-sound.md` for anything visible or audible;
+  - `09-production.md` for the engine plan, what Tatara takes from Undertow, and the risks.
+- `docs/adr/` for decisions that touch your area.
+
+## Run, test, prove
+
+- `python3 tools/render_bible.py` renders the bible to web pages in `review/bible/`.
+- There is no build yet. The change that adds the first code also adds the one-command build, the checks and `.github/workflows/ci.yml`, and names those CI jobs here as the merge bar.
+- Prove a change on what Zach will play: the desktop build on Windows and on Linux, with ray tracing, at 60 frames a second on an RTX 4060.
+- Scripts that agents or judges run go in `tools/`, each starting with a usage comment. Put multi-line shell logic in a script file there and run the file.
+- `review/` is local output for review pages and proof screenshots, and git ignores it.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are GitHub issues on this repo, through the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, unchanged. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context. The glossary is in `docs/bible/README.md` and decisions are in `docs/adr/`. See `docs/agents/domain.md`.

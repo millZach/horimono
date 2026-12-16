@@ -1,0 +1,29 @@
+# Local review pages and proof screenshots
+/review/
+
+# Build output
+/build/
+/out/
+/cmake-build-*/
+CMakeUserPresets.json
+compile_commands.json
+
+# Dependency caches
+/vcpkg_installed/
+/.vcpkg/
+
+# Editors and tools
+.vs/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+
+# Agent run files and scratch
+/.zstack/
+/.scratch/

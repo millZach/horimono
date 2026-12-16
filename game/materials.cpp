@@ -6,7 +6,7 @@
 
 namespace yard {
 namespace {
-enum Pattern : uint32_t { plain, stone, stucco, timber, metal, pool, fiber, foliage, lacquer, patternCount };
+enum Pattern : uint32_t { plain, stone, stucco, timber, metal, pool, fiber, foliage, lacquer, scree, patternCount };
 constexpr int size = 512;
 
 float hash(int x, int y, int periodX, int periodY) {
@@ -97,6 +97,16 @@ void pattern(tatara::Scene& scene, Pattern kind) {
                 height[i] = .11f * std::sin(2 * pi * 56 * u) * std::cos(2 * pi * 56 * v) + .06f * grain;
                 base += .10f * medium + .1f * grain;
                 break;
+            case scree: {
+                float gravel = noise(u+.012f*medium,v,128,128);
+                float tuft = noise(u,v,256,128);
+                float fissure = std::abs(noise(u+.046f*medium,v+.054f*strata,8,16));
+                float crevice = (1 - glm::smoothstep(.01f,.15f,fissure)) * glm::smoothstep(-.7f,.5f,broad);
+                base += .84f*strata + .29f*speckle + .29f*gravel + .21f*tuft - .49f*crevice;
+                height[i] = 1.41f*strata + .36f*gravel + .18f*tuft - .48f*crevice;
+                cast = {1 + .19f*medium, 1 + .058f*medium, 1 - .21f*broad};
+                break;
+            }
             case foliage:
                 base += .55f * strata + .11f * grain;
                 height[i] = .35f * medium + .18f * speckle;
@@ -163,7 +173,7 @@ void paint(tatara::Scene& scene) {
     add(ball4, 0x285696, .47f, .32f, plain);
     add(ball5, 0xae3035, .65f, .11f, plain);
     add(ball6, 0xe6dbbd, .86f, 0, plain);
-    add(hillside, 0xe1dfd0, .94f, 0, foliage, .55f);
+    add(hillside, 0xe1dfd0, .94f, 0, scree, 1.17f);
     add(bark, 0x573e2d, .92f, 0, timber, 2.4f);
     add(linen, 0xf5ede3, .78f, 0, fiber, .23f);
     add(pigment, 0x8b180f, .59f, 0, fiber, .57f);

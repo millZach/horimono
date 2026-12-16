@@ -55,6 +55,8 @@ void beginRendering(VkCommandBuffer cmd, VkExtent2D size, std::span<const VkRend
 
 Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     : settings(options.settings), gpu_(gpu), scene_(scene), options_(options), world(gpu), acceleration(gpu), programs(gpu) {
+    if (scene.lights.size() > std::size(FrameData{}.lights))
+        throw std::runtime_error("Scene exceeds the light array in the frame uniform");
     world.load(scene);
     acceleration.create(world);
     frame.create(gpu, sizeof(FrameData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
@@ -204,7 +206,7 @@ void Renderer::parameters(const Camera& camera) {
     bool valid = frameNumber && previousSettings == settings;
     data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
     previousSettings = settings;
-    for (size_t i = 0; i < std::min(scene_.lights.size(), std::size(data.lights)); ++i) {
+    for (size_t i = 0; i < scene_.lights.size(); ++i) {
         auto& light = scene_.lights[i];
         data.lights[i] = {light.position, 1.f / (light.range * light.range)};
         data.intensity[i] = {light.intensity * (1 - day), light.radius};

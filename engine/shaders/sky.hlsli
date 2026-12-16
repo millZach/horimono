@@ -13,7 +13,7 @@ float3 atmosphere(float3 ray) {
     float height = saturate(ray.y);
     float3 zenith = lerp(float3(.004, .012, .054), float3(.028, .175, .57), day);
     float3 horizon = lerp(float3(.105, .193, .345), float3(1.02, 1.38, 1.85), day);
-    float fade = exp(-3.35 * height);
+    float fade = exp(-4.55 * height);
     float3 daylight = lerp(zenith, horizon, fade);
     float3 dusk = lerp(float3(.053,.039,.148), float3(.81,.193,.10) + float3(2,.69,.146)*alignment,
                        exp(-4.3 * height));
@@ -35,11 +35,11 @@ float noise(float2 p) {
 }
 
 float cloudField(float2 p) {
-    float value = 0, weight = .51;
-    [unroll] for (int i = 0; i < 5; ++i) {
+    float value = 0, weight = .435;
+    [unroll] for (int i = 0; i < 7; ++i) {
         value += weight * noise(p);
         p = float2(1.7*p.x + 1.24*p.y, -1.24*p.x + 1.7*p.y) + 3.76;
-        weight *= .5;
+        weight *= .574;
     }
     return value;
 }
@@ -82,9 +82,10 @@ float3 sky(float3 ray) {
     // Project onto a cloud layer. The density slope along the light gives
     // each bank a bright edge and a shaded underside.
     float2 p = ray.xz / (ray.y + .09) * float2(1.14,1.65) + float2(7.72,2.43);
+    p += .28 * (float2(noise(p*2.1), noise(p*2.1+5.2)) - .5);
     float cover = cloudField(p);
     float side = cloudField(p + solarDirection().xz*.13);
-    float thickness = smoothstep(.467,.733,cover) * smoothstep(.01,.145,ray.y);
+    float thickness = smoothstep(.471,.657,cover) * smoothstep(.01,.145,ray.y);
     float light = saturate(.52 + (cover - side)*4);
     float3 cloud = lerp(float3(.49,.67,.91), float3(2.25,2.28,2.33), light);
     cloud = lerp(float3(.045,.087,.16) * (.5 + light), cloud, day);

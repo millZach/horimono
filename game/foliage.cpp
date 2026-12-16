@@ -230,6 +230,17 @@ bool enoughRoom(vec3 p, float radius) {
 }
 } // namespace
 
+void outcrop(Geometry& g, Random& random, vec3 p) {
+    float h = random.range(.27f,1.52f);
+    boulder(g,random,p - Y*.17f*h,h);
+    for (int j = 0; j < 9; ++j) {
+        vec3 d = radial(j*2.4f);
+        vec3 foot = p + d*h*random.range(.73f,1.26f) - Y*.08f;
+        grass(g,random,foot);
+        if (j%4 == 0) spray(g,random,p,foot+Y*(.17f+h*.36f),green);
+    }
+}
+
 void planting(Geometry& g) {
     Random random{15689};
     for (float side : {-1.f,1.f}) {

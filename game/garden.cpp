@@ -36,7 +36,10 @@ float elevation(float x, float z) {
                      (-6.7f + 9*glm::smoothstep(.1f,.58f,opening));
     }
     float perimeter = std::max(std::abs(x), std::abs(z));
-    return -2 + glm::smoothstep(17.f, 34.f, perimeter) * std::max({1.4f, foothills, summit});
+    float ground = -2 + glm::smoothstep(17.f, 34.f, perimeter) * std::max({1.4f, foothills, summit});
+    float landing = glm::smoothstep(19.f,24.3f,-z) * (1 - glm::smoothstep(26.f,39.f,-z))
+                  * (1 - glm::smoothstep(3.4f,10.5f,std::abs(x)));
+    return std::lerp(ground,2.065f,landing);
 }
 
 // A cedar's crown is a spiral of drooping sprays around a leaning trunk.
@@ -92,10 +95,11 @@ void cedar(Geometry& g, Random& random, vec3 base, float h, bool nearTree) {
             }
         };
         spray(root, tip, width);
-        if (nearTree) {
+        if (nearTree || (distance < 46 && i%2 == 0)) {
             vec3 p = glm::mix(root, tip, .56f);
             for (float sign : {-1.f, 1.f}) {
-                vec3 end = tip + width * (side*sign*random.range(.62f,1.35f) - Y*.39f - out*.4f);
+                float offset = nearTree ? random.range(.62f,1.35f) : needles.range(.62f,1.35f);
+                vec3 end = tip + width * (side*sign*offset - Y*.39f - out*.4f);
                 spray(p, end, width*.51f);
             }
         }
@@ -132,6 +136,31 @@ void wall(Geometry& g, float length) {
     }
 }
 
+// Two walls shelter the garden. The open edges overlook the cedar valley.
+void railing(Geometry& g, vec3 a, vec3 b, int spans, bool corner) {
+    vec3 step = (b - a) / static_cast<float>(spans);
+    vec3 tangent = glm::normalize(step);
+    for (int j = 0; j <= spans; ++j) {
+        vec3 p = a + static_cast<float>(j)*step;
+        if (!corner || j != 0) {
+            g.box(p+.12f*Y,{.56f,.24f,.56f},granite,.026f);
+            g.column(p+.227f*Y,p+.31f*Y,.237f,.212f,paleStone,8);
+            g.column(p+.30f*Y,p+1.096f*Y,.124f,.124f,ebony,16);
+            g.column(p+1.07f*Y,p+1.114f*Y,.138f,.138f,gold,16);
+            g.column(p+1.11f*Y,p+1.191f*Y,.164f,.131f,tile,12);
+            g.sphere(p+1.21f*Y,{.085f,.102f,.085f},tile,16,8);
+        }
+        if (j == spans) continue;
+        auto rail = [&](float y, float radius, Finish m) {
+            vec3 start = p + y*Y;
+            g.column(start,start+step,radius,radius,m,16,false);
+        };
+        rail(.925f,.071f,red);
+        rail(.413f,.044f,wood);
+        g.box(p + .5f*step + Y*.107f,glm::abs(step) - .42f*glm::abs(tangent)
+              + .214f*Y + .32f*glm::abs(glm::cross(Y,tangent)),granite,.023f);
+    }
+}
 
 } // namespace
 
@@ -149,9 +178,10 @@ void horizon(Geometry& g) {
             vec3 normal = glm::normalize(vec3(elevation(x-.5f,z) - elevation(x+.5f,z),1,
                                               elevation(x,z-.5f) - elevation(x,z+.5f)));
             vec3 tangent = glm::normalize(glm::cross(normal, Z));
-            auto n = noise(x*.22f,z*.22f) * .43f + .55f;
-            vec3 base = glm::mix(vec3(.021f,.08f,.03f),vec3(.19f,.42f,.055f),n);
-            base = glm::mix(base, vec3(.22f,.192f,.172f), glm::smoothstep(.34f,.83f,1 - normal.y));
+            float n = .46f + noise(x*.22f,z*.22f)*.37f + noise(x*.8f,z*.8f)*.17f;
+            vec3 base = glm::mix(vec3(.012f,.043f,.025f),vec3(.19f,.36f,.061f),n);
+            auto exposed = glm::smoothstep(.17f,.65f,1 - normal.y + .14f*noise(x*.61f,z*.61f));
+            base = glm::mix(base,vec3(.15f,.167f,.155f)*(.46f+.95f*n),exposed);
             float snow = glm::smoothstep(47.f, 61.f, y + noise(x*.13f,z*.13f)*11 + 24*(normal.y - .58f));
             g.color = tint(glm::mix(base, vec3(1,.996f,.98f), snow));
             auto id = g.vertex({x,y,z},normal,tangent,-1,vec2(x,z)*.095f,hillside);
@@ -168,6 +198,14 @@ void horizon(Geometry& g) {
         if (z < 0 && z > -59 && std::abs(x - 3*std::cos(z*.28f)) < 6) h *= .43f;
         cedar(g,random,{x,y-1.2f,z},h,false);
     }
+    for (int i = 0; i < 118; ++i) {
+        float x = random.range(-31,31);
+        float z = random.range(21.8f,38.f);
+        if (i%2) std::swap(x,z);
+        float height = elevation(x,z);
+        if (std::abs(height - elevation(x+.5f,z-.5f)) < .36f)
+            outcrop(g,random,{x,height-.07f,z});
+    }
 }
 
 void garden(Geometry& g) {
@@ -179,10 +217,19 @@ void garden(Geometry& g) {
     g.pose = glm::rotate(glm::translate(mat4(1), {-19.62f,0,1.5f}), pi*.5f, Y);
     wall(g, 35);
     g.pose = mat4(1);
+    g.box({0,-1.28f,0},{39.97f,2.29f,39.97f},rock,.033f);
+    railing(g,{-19.6f,0,19.6f},{19.6f,0,19.6f},14,false);
+    railing(g,{19.6f,0,19.6f},{19.6f,0,-15.4f},13,true);
     for (int i = 0; i < 12; ++i) {
         float f = static_cast<float>(i);
-        g.box({0,.091f + .17f*f,-15.4f-.43f*f}, {6.74f,.227f,.49f}, granite,.018f);
+        float height = .091f + .17f*f;
+        float z = -15.4f-.43f*f;
+        g.box({0,height,z}, {6.74f,.227f,.49f}, granite,.018f);
+        if (i > 0) g.box({0,.5f*height-.1f,z}, {6.61f,height,.43f}, rock);
     }
+    g.box({0,-.18f,-22.36f},{6.61f,4.2f,4.92f},rock);
+    for (int i = 0; i < 4; ++i)
+        g.box({0,1.961f,-20.89f-1.02f*i},{6.74f,.227f,1.014f},granite,.018f);
     for (int i = 0; i < 59; ++i) {
         float x = random.range(-24,24);
         float z = random.range(-24,-17);

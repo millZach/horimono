@@ -84,13 +84,20 @@ void shoot(Geometry& g, Random& random, vec3 a, vec3 b, Finish material, vec3 hu
 // shoot close in hue gives the canopy broad patches of autumn colour.
 void spray(Geometry& g, Random& random, vec3 start, vec3 p, Finish material) {
     g.column(start,p,.015f,.006f,bark,5,false);
-    vec3 hue = material == maple ? vec3(1, random.range(.09f,1.f), .45f) :
-                                   vec3(random.range(.35f,1.f),1,random.range(.4f,1));
+    vec3 hue{1};
+    if (material == maple) {
+        hue = {1, random.range(.09f,1.f), .45f};
+    } else {
+        hue.b = random.range(.4f,1);
+        hue.r = random.range(.35f,1.f);
+    }
     hue *= random.range(.58f, 1.07f);
     float angle = random.next()*2*pi;
     for (int i = 0; i < 8; ++i) {
         vec3 out = radial(angle + i*2.39f) * random.range(.19f,.5f);
-        shoot(g,random,glm::mix(start,p,random.range(.52f,1)),p+out+Y*random.range(-.18f,.31f),material,hue);
+        vec3 end = p + out + Y*random.range(-.18f,.31f);
+        vec3 root = glm::mix(start,p,random.range(.52f,1));
+        shoot(g,random,root,end,material,hue);
     }
 }
 
@@ -143,7 +150,8 @@ void ground(Geometry& g, Random& random, float side) {
             float y = (.13f + .042f*std::sin(2*x+z) + random.range(-.056f,.056f))
                       * glm::smoothstep(.0f,.074f,f) - .035f;
             if (i == cols || j == rows || j == 0) y = -.1f;
-            g.color = tint(vec3(random.range(.44f,1),random.range(.56f,1),.81f));
+            float greenTint = random.range(.56f,1);
+            g.color = tint({random.range(.44f,1),greenTint,.81f});
             auto k = g.vertex({side*x,y,z}, Y,X,-1,{.73f*x,.73f*z},moss);
             if (i && j) g.cell(k-cols-2,cols+1);
         }
@@ -236,7 +244,8 @@ void planting(Geometry& g) {
             auto start = p - X*side*h;
             if (!enoughRoom(start,.66f)) continue;
             for (int k = 0; k < 6; ++k) {
-                vec3 tip = start + radial(k*2.4f)*random.range(.1f,.43f) + Y*random.range(.19f,.61f);
+                float height = random.range(.19f,.61f);
+                vec3 tip = start + radial(k*2.4f)*random.range(.1f,.43f) + Y*height;
                 spray(g,random,start,tip,green);
             }
         }

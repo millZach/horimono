@@ -83,7 +83,8 @@ void pavingStones(Geometry& g) {
             float w = random.range(1.02f, 1.83f);
             if (20.f - x < w + .5f) w = 20 - x;
             float value = random.range(.56f, 1);
-            auto color = vec3(value, value * random.range(.89f, 1.04f), value * random.range(.81f, 1.11f));
+            float blue = value * random.range(.81f, 1.11f);
+            vec3 color{value, value * random.range(.89f, 1.04f), blue};
             slab(g,random,{x + .5f*w, random.range(-.004f, .006f), z},w-.008f,.902f,color);
             x += w;
         }

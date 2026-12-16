@@ -24,6 +24,8 @@ inline constexpr std::array<vec3,10> lanterns{{
 }};
 void paint(tatara::Scene& scene);
 
+// Keep successive draws in sequence (separate statements or a braced
+// initializer). Function argument evaluation order varies between compilers.
 struct Random {
     uint32_t state;
     float next() {

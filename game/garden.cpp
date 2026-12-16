@@ -44,7 +44,8 @@ float elevation(float x, float z) {
 void cedar(Geometry& g, Random& random, vec3 base, float h, bool nearTree) {
     float spread = random.range(.116f, .198f);
     float start = random.range(.14f, .36f);
-    vec3 axis = Y + random.range(-.08f,.08f)*X + random.range(-.06f,.06f)*Z;
+    float lean = random.range(-.06f,.06f);
+    vec3 axis{random.range(-.08f,.08f),1,lean};
     g.column(base, base + axis*h, .017f*h, .002f*h, bark, nearTree ? 9 : 4, false);
     float distance = glm::length(base);
     int count = nearTree ? 88 : 40;

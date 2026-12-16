@@ -1,5 +1,5 @@
 #include <tatara/application.hpp>
-#include "gpu.hpp"
+#include "frame_graph.hpp"
 #include <SDL3/SDL.h>
 #include <iostream>
 #include <memory>
@@ -95,29 +95,29 @@ public:
     }
 };
 
-void draw(Gpu& gpu, Swapchain& target) {
-    auto cmd = gpu.begin();
-    auto change = vkInfo<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
-    change.srcQueueFamilyIndex = change.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    change.image = target.image();
-    change.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    change.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
-    change.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    change.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-    dep.imageMemoryBarrierCount = 1;
-    dep.pImageMemoryBarriers = &change;
-    vkCmdPipelineBarrier2(cmd, &dep);
-    VkClearColorValue color{{0.04f, 0.12f, 0.2f, 1.f}};
-    vkCmdClearColorImage(cmd, target.image(), change.newLayout, &color, 1, &change.subresourceRange);
-    change.srcStageMask = change.dstStageMask;
-    change.srcAccessMask = change.dstAccessMask;
-    change.dstStageMask = 0;
-    change.dstAccessMask = 0;
-    change.oldLayout = change.newLayout;
-    change.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    vkCmdPipelineBarrier2(cmd, &dep);
-    gpu.finish(target.acquired, target.rendered());
+std::unique_ptr<FrameGraph> makeGraph(Gpu& gpu, Swapchain& target, const Options& options) {
+    auto graph = std::make_unique<FrameGraph>(gpu);
+    graph->transient("background", target.format);
+    graph->add("Present", {{"screen", Access::present}}, {});
+    graph->add("Display", {{"background", Access::copyFrom}, {"screen", Access::copyTo}},
+        [frame = graph.get()](VkCommandBuffer cmd) {
+            auto source = frame->image("background");
+            auto dest = frame->image("screen");
+            VkImageCopy copy{};
+            copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.extent = {frame->size().width, frame->size().height, 1};
+            vkCmdCopyImage(cmd, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                dest.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        });
+    graph->add("Clear", {{"background", Access::copyTo}}, [frame = graph.get()](VkCommandBuffer cmd) {
+        VkClearColorValue color{{0.04f, 0.12f, 0.2f, 1.f}};
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, frame->image("background").image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             &color, 1, &range);
+    });
+    graph->compile("Present", target.extent);
+    if (!options.dumpGraph.empty()) graph->dump(options.dumpGraph);
+    return graph;
 }
 
 void desktop(const Options& options, Validation& validation) {
@@ -131,6 +131,7 @@ void desktop(const Options& options, Validation& validation) {
     Gpu gpu;
     gpu.open(window, options.validate || options.testWindow, validation);
     Swapchain target(gpu);
+    std::unique_ptr<FrameGraph> graph;
     WindowTest test;
     bool running = true;
     while (running) {
@@ -153,7 +154,12 @@ void desktop(const Options& options, Validation& validation) {
             continue;
         }
         if (!target.acquire()) continue;
-        draw(gpu, target);
+        if (!graph || graph->size().width != target.extent.width || graph->size().height != target.extent.height)
+            graph = makeGraph(gpu, target, options);
+        graph->bind("screen", {target.image(), target.view(), target.format});
+        graph->record(gpu.begin());
+        gpu.finish(target.acquired, target.rendered());
+        graph->collect();
         target.present();
         validation.check();
         if (options.testWindow) test.presented(window, target);

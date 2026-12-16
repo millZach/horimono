@@ -1,5 +1,6 @@
 add_library(tatara STATIC
-    src/allocator.cpp src/application.cpp src/camera.cpp src/device.cpp src/gpu.cpp src/swapchain.cpp)
+    src/allocator.cpp src/application.cpp src/camera.cpp src/device.cpp src/gpu.cpp src/swapchain.cpp
+    src/frame_graph.cpp src/render_graph.cpp src/image.cpp)
 target_compile_definitions(tatara PRIVATE VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_include_directories(tatara PUBLIC include)
 target_include_directories(tatara SYSTEM PRIVATE ${Stb_INCLUDE_DIR})

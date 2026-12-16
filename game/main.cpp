@@ -12,6 +12,7 @@ int main(int argc, char** argv) try {
             return 0;
         }
         if (arg == "--validate") options.validate = true;
+        else if (arg == "--dump-graph" && i + 1 < argc) options.dumpGraph = argv[++i];
         else if (arg == "--selftest" && i + 1 < argc && std::string_view(argv[++i]) == "window")
             options.testWindow = true;
         else throw std::runtime_error("Unknown argument: " + std::string(arg));

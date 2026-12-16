@@ -91,6 +91,25 @@ void stand(Geometry& g) {
     g.object();
     g.pose = mat4(1);
 }
+void crest(Geometry& g, vec3 center, vec3 axis) {
+    // Three tapered swirls on the hide, cut from one plane.
+    for (int i = 0; i < 3; ++i) {
+        float a = 2*pi*i/3;
+        for (int j = -16; j <= 44; ++j) {
+            float t = std::max(0.f, static_cast<float>(j)/44);
+            float angle = a + t*1.88f;
+            auto dir = std::cos(angle)*X + std::sin(angle)*Y;
+            auto side = glm::cross(Z,dir);
+            float arc = std::min(0.f, j*pi/32);
+            float width = .133f*std::cos(arc)*(1-t*t);
+            auto p = center + dir*(.178f+.196f*t) + side*(.133f*std::sin(arc));
+            auto start = g.vertex(p-width*dir,axis,X,1,{0,t},pigment);
+            g.vertex(p+width*dir,axis,X,1,{1,t},pigment);
+            if (j != -16) g.cell(start-2,2);
+        }
+    }
+}
+
 } // namespace
 
 void ornaments(Geometry& g, tatara::Scene& scene) {
@@ -99,6 +118,8 @@ void ornaments(Geometry& g, tatara::Scene& scene) {
         scene.lights.push_back({p + 1.56f*Y, 7.3f, {11.4f,4.06f,.92f}});
     }
     stand(g);
+    g.column(drumCenter,drumCenter+.105f*Y,1.294f,1.255f,granite,80);
+    g.column(drumCenter+.105f*Y,drumCenter+.145f*Y,1.172f,1.172f,gold,80);
     for (float sign : {-1.f,1.f}) {
         for (int i = 0; i < 5; ++i) {
             vec3 p{sign*5.64f,0,-2.44f - i*2.85f};
@@ -115,7 +136,7 @@ void ornaments(Geometry& g, tatara::Scene& scene) {
 }
 
 void drum(Geometry& g) {
-    g.box({0,.09f,0},{2.28f,.18f,1.37f},granite,.048f);
+    g.column(Y*.145f,Y*.196f,1.181f,1.162f,ebony,80);
     for (float x : {-1.f,1.f}) {
         g.box({x*.87f,.255f,0},{.24f,.16f,1.31f},ebony,.026f);
         g.box({x*.87f,.914f,0},{.176f,1.47f,.208f},red,.026f);
@@ -132,24 +153,32 @@ void drum(Geometry& g) {
         auto disk = [&](float d, float h, float r0, float r1, Finish material) {
             g.column(center + axis*d, center + axis*h, r0, r1, material, 72);
         };
-        disk(0,.275f,.819f,.795f,red);
-        disk(.275f,.58f,.795f,.705f,red);
+        disk(0,.275f,.819f,.795f,chestnut);
+        disk(.275f,.58f,.795f,.705f,chestnut);
         disk(.283f,.319f,.799f,.793f,gold);
         disk(.501f,.61f,.748f,.723f,ebony);
         disk(.608f,.634f,.724f,.695f,gold);
         disk(.632f,.648f,.656f,.646f,leather);
-        disk(.648f,.651f,.372f,.372f,red);
-        disk(.651f,.654f,.331f,.331f,leather);
+        disk(.648f,.65f,.458f,.458f,pigment);
+        disk(.65f,.652f,.439f,.439f,leather);
+        crest(g,center + axis*.653f,axis);
         for (int i = 0; i < 32; ++i) {
             float a = i * (pi / 16);
             auto out = X*std::cos(a) + Y*std::sin(a);
             g.sphere(center + axis*.555f + out*.733f,vec3(.03f),gold,10,6);
             g.sphere(center + axis*.65f + out*.602f,vec3(.021f),ebony,8,6);
         }
-        for (int i = 0; i < 3; ++i) {
-            float a = 2*pi*static_cast<float>(i)/3;
-            auto p = center + axis*.656f + .159f*(X*std::cos(a) + Y*std::sin(a));
-            g.column(p, p + axis*.004f, .122f,.122f,red,32);
+        for (int i = 0; i < 16; ++i) {
+            float a = i*pi/8;
+            auto cord = [&](float angle, float depth, float radius) {
+                return center + axis*depth + radius*(X*std::cos(angle)+Y*std::sin(angle));
+            };
+            auto from = cord(a,.532f,.753f);
+            auto mid = cord(a+.104f,.279f,.818f);
+            auto to = cord(a+pi/16,0,.839f);
+            g.column(from,mid,.012f,.012f,rope,7,false);
+            g.column(mid,to,.012f,.012f,rope,7,false);
+            g.sphere(mid,vec3(.022f),rope,8,4);
         }
     }
 }

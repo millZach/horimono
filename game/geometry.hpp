@@ -15,10 +15,10 @@ constexpr float pi = glm::pi<float>();
 enum Finish : uint32_t {
     paving, granite, paleStone, rock, moss, plaster, tile, red, ebony, wood,
     gold, steel, silver, water, paper, leather, rope, green, pine, maple, sand,
-    ball0, ball1, ball2, ball3, ball4, ball5, ball6, hillside, bark, linen, finishCount
+    ball0, ball1, ball2, ball3, ball4, ball5, ball6, hillside, bark, linen, pigment, chestnut, finishCount
 };
 inline constexpr std::array<vec3,8> lanterns{{
-    {-2.74f,.617f,-3.86f}, {2.74f,.617f,-3.86f}, {-8.41f,0,4.3f}, {6.4f,0,5.22f},
+    {-2.74f,.617f,-3.86f}, {2.74f,.617f,-3.86f}, {-8.98f,0,4.84f}, {6.4f,0,5.22f},
     {-3.22f,0,-11.06f}, {3.22f,0,-11.06f}, {-9.14f,0,-7.4f}, {10.61f,0,-7.12f}
 }};
 void paint(tatara::Scene& scene);
@@ -57,5 +57,6 @@ void garden(Geometry& g);
 void planting(Geometry& g);
 void horizon(Geometry& g);
 void ornaments(Geometry& g, tatara::Scene& scene);
+constexpr vec3 drumCenter{4.53f,0,.224f};
 void drum(Geometry& g);
 } // namespace yard

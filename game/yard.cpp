@@ -18,11 +18,11 @@ tatara::Camera camera(const std::string& name, float t) {
     if (name == "spheres") return shot({-4.53f, 1.98f, 7.41f}, {-5.47f, 1.30f, 1.7f}, 39);
     if (name == "basin") return shot({3.55f, 1.64f, 8.55f}, {2.12f, .42f, 3.9f}, 47);
     if (name == "blade") return shot({-1.83f, 1.13f, 8.81f}, {-2.16f, .87f, 5.72f}, 36);
-    if (name == "drum") return shot({6.7f, 1.85f, 3.1f}, {4.45f, 1.55f, -.4f}, 47);
+    if (name == "drum") return shot({7.36f, 3.25f, 3.45f}, {4.73f, .97f, -.16f}, 51);
     if (name == "path") {
         float phase = t * 2.f * pi / 10;
         return shot({6.5f * std::sin(phase), 2.7f + .98f * std::cos(phase),
-                     9.f + 3.4f * std::cos(phase)}, {0, 2.15f, -2.5f});
+                     9.f + 3.4f * std::cos(phase)}, {0, 2.47f, -2.5f}, 56);
     }
     throw std::runtime_error("Unknown camera: " + name);
 }
@@ -233,7 +233,7 @@ tatara::Scene create(const std::string& name) {
     Geometry distant(scene.meshes[1]);
     horizon(distant);
     auto& rotating = scene.meshes[2];
-    rotating.transform = glm::rotate(glm::translate(mat4(1), {4.53f,.0f,.224f}), -.72f, Y);
+    rotating.transform = glm::rotate(glm::translate(mat4(1), drumCenter), -.72f, Y);
     rotating.spinRadiansPerSecond = .37f;
     Geometry moving(rotating);
     drum(moving);

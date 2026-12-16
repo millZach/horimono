@@ -150,7 +150,7 @@ void paint(tatara::Scene& scene) {
     add(silver,    0xf5faff, .17f, .91f, metal, .24f);
     add(water,     0x103f3d, .042f, 0, pool, .052f);
     add(paper,     0xffae58, .65f, 0, fiber, .08f, 4.2f);
-    add(leather,   0xe8c287, .54f, 0, fiber, .65f);
+    add(leather,   0xd1ad77, .63f, 0, stucco, .81f);
     add(rope,      0xd6994b, .8f, 0, fiber, 1.2f);
     add(green,     0x709e3b, .88f, 0, foliage);
     add(pine,      0x3c692e, .83f, 0, foliage, 1.33f);
@@ -166,6 +166,8 @@ void paint(tatara::Scene& scene) {
     add(hillside, 0xe1dfd0, .94f, 0, foliage, .55f);
     add(bark, 0x573e2d, .92f, 0, timber, 2.4f);
     add(linen, 0xf5ede3, .78f, 0, fiber, .23f);
+    add(pigment, 0x8b180f, .59f, 0, fiber, .57f);
+    add(chestnut, 0x8b2f16, .29f, 0, timber, .28f);
     scene.materials[water].reflectance = .021f;
     scene.materials[green].transmission = .31f;
     scene.materials[maple].transmission = .44f;

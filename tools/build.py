@@ -1,4 +1,4 @@
-# Usage: python tools/build.py [--jobs 4] [--debug] [--package]
+# Usage: python tools/build.py [--jobs 4] [--debug] [--frame-check] [--package]
 """The same configure, shader, compile and test path on both desktops."""
 import argparse
 import json
@@ -53,10 +53,29 @@ def bootstrap(env):
         run(VCPKG / script, "-disableMetrics", env=env, cwd=VCPKG)
 
 
+def check_frames(build, env):
+    exe = build / "bin" / ("horimono" + SUFFIX)
+    compare = build / "bin" / ("compare_frames" + SUFFIX)
+    out = build / "frames"
+    out.mkdir(exist_ok=True)
+    for name, camera, hour in (("wide", "wide", 12), ("dusk", "wide", 17.9), ("night", "wide", 22),
+                               ("spheres", "spheres", 12), ("basin", "basin", 12), ("gate", "gate", 12)):
+        image = out / (name + ".png")
+        args = [exe, "--validate", "--camera", camera, "--time", str(hour), "--size", "960x540"]
+        run(*args, "--capture", image, "--frames", "60", env=env)
+        flags = ["--night"] if name == "night" else []
+        run(compare, ROOT / "tests/golden" / image.name, image, *flags, env=env)
+        if name == "wide":
+            next_frame = out / "wide61.png"
+            run(*args, "--capture", next_frame, "--frames", "61", env=env)
+            run(compare, image, next_frame, "--stability", env=env)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", "-j", type=int, default=4)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--frame-check", action="store_true", help="compare six validated renders against goldens")
     parser.add_argument("--package", action="store_true", help="stage and archive the release")
     args = parser.parse_args()
     if args.jobs < 1:
@@ -75,6 +94,8 @@ def main():
     run("cmake", "--preset", preset, env=env)
     run("cmake", "--build", build, "--parallel", str(args.jobs), env=env)
     run("ctest", "--test-dir", build, "--output-on-failure", env=env)
+    if args.frame_check:
+        check_frames(build, env)
     if args.package:
         stage = build / "package"
         if stage.exists():

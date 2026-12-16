@@ -1,0 +1,60 @@
+// Usage: compare_frames reference.png actual.png [--night | --stability]
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+#define STBI_ONLY_PNG
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+
+namespace {
+constexpr int width = 960, height = 540;
+constexpr int count = width * height;
+
+auto readRgb(const char* path) {
+    int w{}, h{}, channels{};
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+        stbi_load(path, &w, &h, &channels, 3), stbi_image_free);
+    if (!pixels) throw std::runtime_error(std::string("Cannot read ") + path + ": " + stbi_failure_reason());
+    if (w != width || h != height) throw std::runtime_error(std::string("Expected 960x540: ") + path);
+    return pixels;
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    std::string_view mode = argc == 4 ? argv[3] : "";
+    if (argc < 3 || argc > 4 || (!mode.empty() && mode != "--night" && mode != "--stability"))
+        throw std::runtime_error("Expected reference.png actual.png [--night | --stability]");
+    auto reference = readRgb(argv[1]);
+    auto actual = readRgb(argv[2]);
+    int outliers = 0;
+    uint64_t error = 0, brightness = 0;
+    for (int i = 0; i < count; ++i) {
+        int worst = 0;
+        for (int channel = 0; channel < 3; ++channel) {
+            int k = i * 3 + channel;
+            int delta = std::abs(actual.get()[k] - reference.get()[k]);
+            error += delta;
+            brightness += actual.get()[k];
+            worst = std::max(worst, delta);
+        }
+        if (worst > 16) ++outliers;
+    }
+    constexpr double samples = count * 3.;
+    double mean = static_cast<double>(error) / samples;
+    double fraction = outliers * 100. / count;
+    double level = static_cast<double>(brightness) / samples;
+    bool pass = mode == "--stability" ? mean < 1 : mean <= 2 && fraction <= .5;
+    if (mode == "--night" && level < 40) pass = false;
+    std::cout << (pass ? "PASS " : "FAIL ") << argv[2] << "  mean difference " << mean
+              << "/255, pixels over 16/255 " << fraction << "%, mean brightness " << level << "/255\n";
+    return pass ? 0 : 1;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

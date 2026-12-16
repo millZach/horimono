@@ -230,6 +230,24 @@ bool enoughRoom(vec3 p, float radius) {
 }
 } // namespace
 
+// Seat small drifts on the flagstones near the two maples.
+void fallenLeaves(Geometry& g, Random& random, vec3 center, float width) {
+    vec2 p{center.x,center.z};
+    float distance = std::min(glm::length(p - vec2(11.74f,-2.6f)),glm::length(p - vec2(-10,12.2f)));
+    float density = 1 - glm::smoothstep(5.f,14.f,distance);
+    if (random.next() > .61f*density || !enoughRoom(center,.24f)) return;
+    int count = 1 + static_cast<int>(random.range(0,7)*density);
+    for (int i = 0; i < count; ++i) {
+        vec3 offset{random.range(-.36f,.36f)*width,.011f,random.range(-.31f,.31f)};
+        vec3 dir = radial(random.next()*2*pi);
+        float length = random.range(.083f,.152f);
+        vec3 hue{random.range(.51f,1),random.range(.12f,1),.26f};
+        g.object();
+        leaf(g,center+offset,length*dir,glm::cross(Y,dir)*length*.57f,maple,hue);
+    }
+    g.color = tint(1);
+}
+
 void outcrop(Geometry& g, Random& random, vec3 p) {
     float h = random.range(.27f,1.52f);
     boulder(g,random,p - Y*.17f*h,h);

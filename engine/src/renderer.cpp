@@ -193,8 +193,10 @@ void Renderer::parameters(const Camera& camera) {
     float east = std::sin(angle);
     glm::vec3 direction = glm::normalize(glm::vec3(.46f * east - .73f * altitude,
                                                  .78f * altitude, .32f * altitude - .91f * east));
-    if (altitude < 0) direction = -direction;
-    float sun = glm::smoothstep(-.015f, .25f, altitude);
+    // Use the same horizon test as the sky shader. Cosine can round just
+    // below zero at exactly six hours on either side of noon.
+    if (std::abs(settings.hours - 12) > 6) direction = -direction;
+    float sun = glm::smoothstep(0.f, .25f, altitude);
     float moon = glm::smoothstep(.0f, .24f, -altitude);
     data.sun = {direction, 4.55f * sun + 1.14f * moon};
     glm::vec3 warm = glm::mix(glm::vec3(1, .29f, .072f), glm::vec3(1, .91f, .775f),

@@ -57,6 +57,7 @@ private:
     tatara::Mesh& mesh_;
 };
 void garden(Geometry& g);
+void fallenLeaves(Geometry& g, Random& random, vec3 center, float width);
 void planting(Geometry& g);
 void outcrop(Geometry& g, Random& random, vec3 p);
 void horizon(Geometry& g);

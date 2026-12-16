@@ -74,7 +74,7 @@ void slab(Geometry& g, Random& random, vec3 center, float width, float length, v
 }
 
 void pavingStones(Geometry& g) {
-    Random random{7532};
+    Random random{7532}, leaves{394};
     g.color = tint(.24f);
     g.box({0,-.185f,0}, {40,.25f,40}, rock);
     for (int row = 0; row < 44; ++row) {
@@ -86,7 +86,9 @@ void pavingStones(Geometry& g) {
             float value = random.range(.56f, 1);
             float blue = value * random.range(.81f, 1.11f);
             vec3 color{value, value * random.range(.89f, 1.04f), blue};
-            slab(g,random,{x + .5f*w, random.range(-.004f, .006f), z},w-.008f,.902f,color);
+            vec3 center{x + .5f*w, random.range(-.004f, .006f), z};
+            slab(g,random,center,w-.008f,.902f,color);
+            fallenLeaves(g,leaves,center,w);
             x += w;
         }
     }

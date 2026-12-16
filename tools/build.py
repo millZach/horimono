@@ -64,7 +64,7 @@ def main():
     if args.debug and args.package:
         parser.error("packages use the release build")
     env = compiler_environment()
-    env["TATARA_TRIPLET"] = "x64-windows-static" if WINDOWS else "x64-linux"
+    env["TATARA_TRIPLET"] = "x64-windows-static" if WINDOWS else "x64-linux-desktop"
     env.update(VCPKG_ROOT=str(VCPKG), VCPKG_DISABLE_METRICS="1", VCPKG_MAX_CONCURRENCY=str(args.jobs))
     cache = VCPKG / "archives"
     cache.mkdir(parents=True, exist_ok=True)

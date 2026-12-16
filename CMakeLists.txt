@@ -29,6 +29,7 @@ add_subdirectory(engine)
 add_subdirectory(game)
 add_subdirectory(tests)
 
-install(FILES LICENSE README.md THIRD_PARTY.md DESTINATION .)
+install(FILES LICENSE README.md THIRD_PARTY.md vcpkg.json DESTINATION .)
+install(FILES tests/golden/wide.png DESTINATION tests/golden)
 install(DIRECTORY "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/"
         DESTINATION licenses FILES_MATCHING PATTERN "copyright")

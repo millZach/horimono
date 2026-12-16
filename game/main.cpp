@@ -24,7 +24,7 @@ int main(int argc, char** argv) try {
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         auto value = [&]() -> std::string_view {
-            if (++i == argc) throw std::runtime_error("Missing value for " + std::string(arg));
+            if (++i == argc || !argv[i][0]) throw std::runtime_error("Missing value for " + std::string(arg));
             return argv[i];
         };
         if (arg == "--help") {
@@ -32,7 +32,7 @@ int main(int argc, char** argv) try {
                       << "  [--capture PNG --frames N --size WIDTHxHEIGHT --timings JSON --warmup N]\n"
                       << "  [--time HOURS] [--camera wide|spheres|gate|basin|blade|drum|path]\n"
                       << "  [--view lit|base|normals|roughness|shadow|ambient|reflection|motion]\n"
-                      << "Fly with mouse, WASD, Q/E and Shift. [/] moves the sun.\n"
+                      << "Fly with mouse, WASD, Q/E and Shift. Use [ and ] to move the sun.\n"
                       << "F1 inspector and pointer, F11 fullscreen, Esc quit.\n";
             return 0;
         }

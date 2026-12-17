@@ -105,7 +105,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Optics", surfaceFormats[3]);
     graph->transient("Depth", depthFormat);
     graph->transient("Shadow", VK_FORMAT_R32_SFLOAT);
-    graph->transient("Ambient", VK_FORMAT_R32_SFLOAT);
+    graph->transient("Ambient", VK_FORMAT_R32_SFLOAT, 2);
     graph->transient("Reflection", half4);
     graph->transient("HDR", half4);
     graph->transient("Bloom", half4, 4);
@@ -126,7 +126,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     const bool scaled = size.width != outputSize.width || size.height != outputSize.height;
     std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
-        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Bloom", Access::sample}};
+        {"Reflection", Access::sample}, {"Bloom", Access::sample}};
     if (scaled) {
         graph->transient("Picture", rgba);
         displayUses.push_back({"Picture", Access::color});
@@ -157,7 +157,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         {"Optics", Access::sample}, {"Scene", Access::query}, {"Shadow", Access::storage}},
         [this](auto cmd) { dispatch(cmd, shadowPass); });
     graph->add("Sky light", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
-        {"Scene", Access::query}, {"Ambient", Access::storage}}, [this](auto cmd) { dispatch(cmd, ambientPass); });
+        {"Scene", Access::query}, {"Ambient", Access::storage}}, [this](auto cmd) { dispatch(cmd, ambientPass, 2); });
     graph->add("Reflections", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Geometry", Access::buffer}, {"Objects", Access::buffer}, {"Materials", Access::buffer},
         {"Textures", Access::sample}, {"Scene", Access::query}, {"Reflection", Access::storage}},

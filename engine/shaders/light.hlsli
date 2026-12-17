@@ -39,6 +39,10 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
             float distance = sqrt(max(r2, 1e-6));
             float3 l = delta / distance;
             if (dot(s.normal,l) < 0 && s.transmission == 0) continue;
+            // Bound the visible contribution before either shadow query.
+            // Testing after the BRDF protects small, bright specular glints.
+            float3 unshadowed = frame.intensity[i].rgb * (cutoff * cutoff / (.16 + r2)) * brdf(s, v, l);
+            if (all(unshadowed < .0004)) continue;
             // Stop at the emitter's surface. Its housing and any geometry
             // between the emitter and this point remain shadow casters.
             float reach = distance - frame.intensity[i].w;
@@ -50,7 +54,7 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
                 if (occluded(origin, normalize(delta + span), reach)) visible -= .5;
                 if (occluded(origin, normalize(delta - span), reach)) visible -= .5;
             }
-            sum += frame.intensity[i].rgb * (visible * cutoff * cutoff / (.16 + r2)) * brdf(s, v, l);
+            sum += visible * unshadowed;
         }
     }
     return sum;

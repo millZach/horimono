@@ -48,7 +48,7 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     if (view == 2) c = .5 + .5 * normalMap[p].xyz;
     if (view == 3) c = normalMap[p].www;
     if (view == 4) c = shadowMap[p];
-    if (view == 5) c = ambientAt(p);
+    if (view == 5) c = resolved[p].rgb;
     if (view == 6) c = tonemap(filteredReflection(p, normalMap[p]));
     if (view == 7) {
         float2 delta = motionMap[p].xy * frame.size.xy;

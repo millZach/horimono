@@ -42,3 +42,31 @@ float visibility(float3 p, float3 n, float3 l) {
     float bias = offsetFor(p);
     return occluded(p + (n + l*.22)*bias, l, 450) ? 0 : 1;
 }
+
+// Rotate the representative surface in each 2x2 cell. Reconstruction uses
+// the exact same sample coordinates, including the last odd row and column.
+int2 ambientPixel(int2 cell) {
+    int2 phase = int2(frame.controls.x & 1, (frame.controls.x >> 1) & 1);
+    return min(cell * 2 + phase, int2(frame.size.xy) - 1);
+}
+
+float skyAccess(float3 p, float3 n, float2 xi) {
+    RayDesc ray;
+    ray.Origin = p + n * offsetFor(p);
+    ray.Direction = n * sqrt(1 - xi.x) + disk(n, xi);
+    ray.TMin = .001;
+    ray.TMax = 380;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    while (q.Proceed()) {}
+    // A blocked direction cannot see the sky. Retain a low diffuse floor
+    // and soften contact occlusion with distance to the closest blocker.
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        return .044 + .55 * (1 - exp(-.44 * q.CommittedRayT()));
+    return .69 + .43 * saturate(ray.Direction.y);
+}
+
+float traceAmbient(int2 pixel, float3 p, float3 n) {
+    float2 xi = sample2D(pixel, 2);
+    return .5 * (skyAccess(p,n,xi) + skyAccess(p,n,float2(1-xi.x,xi.y+.5)));
+}

@@ -38,6 +38,10 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     int2 pixel = id.xy;
     if (any(pixel >= frame.size.xy)) return;
     float4 current = hdr[pixel];
+    if (frame.controls.z != 0) {
+        resolvedOut[pixel] = current;
+        return;
+    }
     float3 motion = motionMap[pixel].xyz;
     float2 uv = (pixel + .5) * frame.size.zw;
     if (current.a == 0) {

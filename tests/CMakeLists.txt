@@ -5,7 +5,7 @@ add_custom_target(cook_fixtures ALL
     DEPENDS tatara-cook VERBATIM)
 install(DIRECTORY "${fixtures}" DESTINATION .)
 
-add_executable(tatara_tests tests.cpp device.cpp graph.cpp flight.cpp resolution.cpp scene.cpp assets.cpp)
+add_executable(tatara_tests tests.cpp device.cpp graph.cpp flight.cpp resolution.cpp scene.cpp assets.cpp physics.cpp)
 target_include_directories(tatara_tests PRIVATE ../engine/src)
 target_link_libraries(tatara_tests PRIVATE tatara doctest::doctest Vulkan::Headers SDL3::SDL3)
 add_dependencies(tatara_tests cook_fixtures)

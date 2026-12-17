@@ -1,3 +1,10 @@
+find_package(Jolt CONFIG REQUIRED)
+# Keep Jolt's CPU-specific compile flags local to its adapter.
+add_library(tatara_physics OBJECT src/physics.cpp)
+target_include_directories(tatara_physics PRIVATE include)
+target_compile_definitions(tatara_physics PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
+target_link_libraries(tatara_physics PRIVATE Jolt::Jolt glm::glm-header-only)
+
 add_library(tatara STATIC
     src/assets.cpp src/allocator.cpp src/application.cpp src/camera.cpp src/device.cpp src/gpu.cpp src/swapchain.cpp
     src/frame_graph.cpp src/render_graph.cpp src/image.cpp src/buffer.cpp src/programs.cpp src/world.cpp
@@ -9,7 +16,7 @@ target_compile_definitions(tatara PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_R
 target_link_libraries(tatara
     PUBLIC glm::glm-header-only
     PRIVATE SDL3::SDL3 volk::volk Vulkan::Headers GPUOpen::VulkanMemoryAllocator
-            imgui::imgui nlohmann_json::nlohmann_json)
+            imgui::imgui nlohmann_json::nlohmann_json tatara_physics)
 
 function(tatara_shader source entry profile)
     set(out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${shader_dir}/${entry}.spv")

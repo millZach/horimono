@@ -11,6 +11,7 @@ Package archives include the port notices under `licenses/`.
 | [Vulkan headers](https://github.com/KhronosGroup/Vulkan-Headers) | 1.4.363.0 | Apache-2.0 or MIT |
 | [Vulkan Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) | 3.4.0 | MIT |
 | [GLM](https://github.com/g-truc/glm) | 1.0.3 | MIT |
+| [Jolt Physics](https://github.com/jrouwe/JoltPhysics/tree/v5.6.0) | 5.6.0#1 | [MIT](https://github.com/jrouwe/JoltPhysics/blob/v5.6.0/LICENSE) |
 | [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2602.24) (build only) | 2026-05-27 | LLVM NCSA and bundled component notices |
 | [Dear ImGui](https://github.com/ocornut/imgui) | 1.92.9 (v1.92.9b) | MIT |
 | [ProggyForever](https://github.com/ocornut/proggyforever) and [ProggyClean](https://github.com/bluescan/proggyfonts) | embedded in Dear ImGui v1.92.9b | MIT, same terms as `licenses/imgui/copyright` |

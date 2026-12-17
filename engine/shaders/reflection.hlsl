@@ -63,6 +63,10 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
 
     float t = result.distance;
     distance = t;
+#ifdef TATARA_COOKED
+    // Mirror hits use the same signed-depth convention as rasterized surfaces.
+    if (objects[result.instance].range.w != 0xffffffffu) distance = -t;
+#endif
     float3 hit = ray.Origin + t * dir;
 #ifdef TATARA_COOKED
     float lod = t * (.002 + roughness*roughness*.18);
@@ -110,7 +114,7 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     if (polished) {
         // Mirror the hit's displacement across the plane. This follows its
         // virtual image when either the camera or the reflected mesh moves.
-        float3 virtualPoint = p + distance * normalize(p - frame.eyeHours.xyz);
+        float3 virtualPoint = p + abs(distance) * normalize(p - frame.eyeHours.xyz);
         float3 previousPoint = virtualPoint + reflect(previousDelta, normal);
         float4 prev = mul(frame.previousVP, float4(previousPoint,1));
         float2 uv = (pixel + .5) * frame.size.zw - frame.jitter.xy;
@@ -119,7 +123,6 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
         uint2 bits = f32tof16(velocity);
         reflectionMotionOut[pixel] = bits.x | (bits.y << 16);
     }
-    // Positive alpha identifies a mirror and carries the distance behind
-    // the plane. The mirror itself stays put when a reflected limb moves.
+    // Nonzero alpha identifies a mirror and carries the signed hit distance.
     reflectionOut[pixel] = float4(min(color, 8), polished ? distance : 0);
 }

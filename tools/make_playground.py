@@ -209,9 +209,11 @@ GAITS = {"walk": (30, 1.34, .56, .15), "jog": (22, 2.04, .39, .28), "run": (18, 
 def keys(name, t):
     tracks = {}
 
-    def angle(bone, x, y=0):
-        q = Quaternion((0, 1, 0), y) @ Quaternion((1, 0, 0), x)
+    def rotate(bone, q):
         tracks[bone, "rotation"] = (q.x, q.y, q.z, q.w)
+
+    def angle(bone, x, y=0):
+        rotate(bone, Quaternion((0, 1, 0), y) @ Quaternion((1, 0, 0), x))
 
     def stride(phase, length, support, lift):
         # The supporting foot moves back by exactly the distance the root
@@ -221,6 +223,7 @@ def keys(name, t):
         return length * (support/2 - u + v*v*(3 - 2*v)), lift * sin(pi*v)**2
 
     feet = [(0, 0), (0, 0)]
+    foot_yaw = [0, 0]
     advance = lean = swing = bow = yaw = 0
     height = .918
     if name in GAITS:
@@ -234,14 +237,23 @@ def keys(name, t):
         angle("chest", .023 * sin(2*pi*t))
         height += .003 * sin(2*pi*t)
     elif name.startswith("turn-"):
-        yaw = (1 if name == "turn-left" else -1) * pi/2 * t*t*(3 - 2*t)
+        turn = (1 if name == "turn-left" else -1) * pi/2
+        yaw = turn * t*t*(3 - 2*t)
+        # Each foot turns only while raised. Cancel the body's rotation
+        # at the planted ankle, including its offset from the root.
+        for i in range(2):
+            u = min(1, max(0, 2*t - i))
+            foot_yaw[i] = turn * u*u*(3 - 2*u) - yaw
         feet = [(0, .085 * max(0, s*sin(2*pi*t))) for s in (1, -1)]
         swing = .18*sin(2*pi*t)
     elif name in ("start", "stop"):
         a = t if name == "start" else 1-t
         advance = .19 * (t*t if name == "start" else 1-a*a)
         lean, swing, bow = .12*a, .255*a, .5*a
-        feet = [(-.19*a*a, 0), (.19*a, .10*sin(pi*.7*a))]
+        if name == "start":
+            feet = [(-.19*a*a, 0), (.19*a, .10*sin(pi*.7*a))]
+        else:
+            feet = [(-.19*a, .10*sin(pi*a)), (.19*a*a, 0)]
     else:
         airborne = name == "jump-air"
         a = 1 if airborne else (t if name == "jump-takeoff" else 1-t)
@@ -264,11 +276,16 @@ def keys(name, t):
     for i, side in enumerate((".L", ".R")):
         z, lift = feet[i]
         dy = height - .085 - lift
-        half = acos(min(1, hypot(dy, z) / .86))
-        aim = atan2(z, dy)
-        angle("thigh"+side, -aim - half)
+        offset = (1-2*i) * .103
+        dx = offset * (cos(foot_yaw[i]) - 1)
+        z -= offset * sin(foot_yaw[i])
+        roll = Quaternion((0, 0, 1), atan2(dx, dy))
+        half = acos(min(1, hypot(dx, dy, z) / .86))
+        aim = atan2(z, hypot(dx, dy))
+        rotate("thigh"+side, roll @ Quaternion((1, 0, 0), -aim - half))
         angle("shin"+side, 2*half)
-        angle("foot"+side, aim - half)
+        rotate("foot"+side, Quaternion((1, 0, 0), aim - half) @ roll.inverted()
+               @ Quaternion((0, 1, 0), foot_yaw[i]))
         angle("arm"+side, (1-2*i)*-swing + .42*bow - lean)
         angle("forearm"+side, -.17 - bow)
     return tracks

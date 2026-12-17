@@ -1,5 +1,6 @@
 [
   {"frame": 0, "hold": ["W"]},
   {"frame": 36, "hold": ["W", "Space"]},
-  {"frame": 38, "hold": ["W"]}
+  {"frame": 38, "hold": ["W"]},
+  {"frame": 52, "hold": ["W"], "look": [-24, 8]}
 ]

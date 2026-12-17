@@ -110,10 +110,12 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
         const float seconds = (static_cast<float>(i) - static_cast<float>(options.warmup)) / 60.f;
         auto input = options.script && i >= options.warmup ? options.script(i - options.warmup) : Input{};
         auto camera = navigation.advance(scene, input, 1.f / 60, seconds, false);
+        const auto prepared = Clock::now();
         renderer.draw(camera, nullptr, i + 1 == options.warmup + options.frames);
         validation.check();
         if (!options.timings.empty() && i >= options.warmup) {
             samples.push_back(renderer.timing);
+            samples.back().cpuMs += std::chrono::duration<double, std::milli>(prepared - start).count();
             const auto end = Clock::now();
             samples.back().frameMs = std::chrono::duration<double, std::milli>(end - start).count();
             start = end;

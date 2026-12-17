@@ -18,7 +18,8 @@ struct Course {
     glm::vec4 rest{};
     float seconds{};
 
-    Course() {
+    explicit Course(glm::vec3 offset = {}) {
+        scene.markers.at(0).position += offset;
         auto rig = loadRig(scene, "fixtures/figure.rig");
         auto foot = std::ranges::find(rig.skeleton, "foot.L", &Joint::name);
         REQUIRE(foot != rig.skeleton.end());
@@ -151,7 +152,12 @@ TEST_CASE("turn clips, camera-relative movement and an edge-triggered jump") {
         turn.look.x = side * glm::half_pi<float>();
         c.frame(turn);
         CHECK(c.player->state() == (side < 0 ? State::left : State::right));
-        for (int i = 0; i < 35; ++i) c.frame();
+        for (int i = 0; i < 18; ++i) c.frame();
+        auto planted = c.foot();
+        for (int i = 0; i < 17; ++i) {
+            c.frame();
+            CHECK(glm::distance(planted, c.foot()) < .004f);
+        }
         CHECK(c.player->state() == State::idle);
         CHECK(c.transform()[2].x == doctest::Approx(-side));
         for (int i = 0; i < 20; ++i) c.frame(walk());
@@ -222,6 +228,16 @@ TEST_CASE("a partial motion set fails at startup with its source filename") {
     rig.clips.erase("jump-air");
     CHECK_THROWS_WITH_AS(yard::Player(scene, std::move(rig), scene.markers.at(0)),
                          doctest::Contains("jump-air.glb"), std::runtime_error);
+}
+
+TEST_CASE("a post between the normal camera position and the player shortens the orbit") {
+    Course c({4.25f, 0, .65f}); // between the posts at -4 and -2 metres
+    auto camera = c.frame();
+    CHECK(camera.eye.z > -3.72f);
+    CHECK(camera.eye.z < -3.5f);
+    for (int i = 0; i < 60; ++i) c.frame(walk());
+    CHECK(c.root().z < -2.45f);
+    CHECK(c.root().z > -2.5f);
 }
 
 TEST_CASE("input recordings hold keys and apply relative look only once") {

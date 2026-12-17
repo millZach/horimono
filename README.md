@@ -8,7 +8,7 @@ A horimono is a tattoo. It is also the engraving cut into a sword blade.
 
 ## Status
 
-[Milestone 2](docs/milestones/02-arata-in-the-training-yard.md) is in progress. You can load a scene exported from Blender, fly through it, change the hour and inspect the ray-traced lighting. The [game bible](docs/bible/README.md) describes the planned two-hour slice.
+[Milestone 2](docs/milestones/02-arata-in-the-training-yard.md) is in progress. You can walk, run and jump in a cooked scene, orbit the character and inspect the ray-traced lighting. The [game bible](docs/bible/README.md) describes the planned two-hour slice.
 
 **Tatara** is the C++20 and Vulkan engine in `engine/`. The executable in `game/` links it as a static library.
 
@@ -18,13 +18,18 @@ Use a Windows or Linux x64 desktop with a current Vulkan 1.3 driver and a GPU su
 
 Unpack **horimono-windows.zip** or **horimono-linux.tar.gz** from the Desktop workflow. Keep `shaders/` and `fixtures/` beside `horimono.exe` or `horimono`. Launch the executable from any directory. On Linux use an X11 or Wayland desktop with a recent C++ runtime.
 
-At startup the game looks for `horimono-art/cooked/yard.scene` beside the source checkout or unpacked game folder. Without a cooked yard it opens a small test fixture. The private game art is distributed separately.
+At startup the game looks for `horimono-art/cooked/yard.scene` beside the source checkout or unpacked game folder. Without a cooked yard it opens the bundled movement playground. The private game art is distributed separately.
 
 | Action | Keyboard and mouse | Gamepad |
 | --- | --- | --- |
+| Move relative to the camera | W A S D to walk | Left stick, from walk to jog |
+| Run | Hold Shift | Hold right trigger |
+| Jump | Space | South face button |
+| Orbit or aim the fly camera | Move the mouse | Right stick |
+| Look closely and orbit the face | Hold right mouse button | Hold left trigger |
+| Switch between follow and fly | F2 | |
 | Fly and strafe | W A S D | Left stick |
-| Look | Move the mouse | Right stick |
-| Descend and climb | Q and E | Left and right triggers |
+| Descend and climb in flight | Q and E | Left and right triggers |
 | Fly faster | Hold Shift | Hold right shoulder |
 | Move time back and forward | Tap or hold `[` and `]` | |
 | Inspect lighting and release the pointer | F1, then F1 to resume mouse look | |
@@ -59,15 +64,41 @@ The release executable is in `build/release/bin/`. The default is four parallel 
 The [export contract](docs/art-export.md) describes the GLB assets, scene file and budget file. From the source checkout, with the art checkout beside it, run
 
 ```sh
-build/release/bin/tatara-cook ../horimono-art/world/shiromine/yard/export ../horimono-art/cooked
+build/release/bin/tatara-cook ../horimono-art ../horimono-art/cooked
 build/release/bin/horimono --art ../horimono-art --scene yard
 ```
 
-The cooker takes an export directory and an output directory. It checks budgets, shares repeated meshes and writes full BC7 and BC5 mip chains. Run it again after an edit. Content hashes let it reuse unchanged meshes and textures. The game reads only the cooked files. Pass the parent of `cooked/` to `--art` and the scene name without an extension to `--scene`. An explicit folder or scene that cannot be loaded reports an error.
+The first argument can be the whole art checkout or one scene export folder. In a checkout, the cooker reads `world/<region>/<place>/export/`, `characters/<name>/export/` and `anim/<source>/`. If a place has an assembled `<place>.scene.json`, it takes precedence over group fragments. Models may be in subfolders of the export. The cooker checks budgets, shares repeated meshes, writes BC7 and BC5 mip chains and samples joint poses and separate root movement at 30 Hz. Run it again after an edit. It reuses unchanged meshes, textures and clips. The game reads only the cooked files. Pass the parent of `cooked/` to `--art` and the scene name without an extension to `--scene`. An explicit folder or scene that cannot be loaded reports an error.
 
-The first camera and sun hour come from the scene. Select a named camera with `--camera` and override the hour with `--time`. If the scene has no camera, the game starts at the `player-start` marker.
+The yard and playground start at `player-start` with the follow camera. Use `--camera NAME` for an authored view and `--time HOURS` to override the scene's sun hour. Without an animated character the game uses the test figure. A partial clip set reports the missing source filename on startup. The required GLBs are `idle`, `walk`, `jog`, `run`, `start`, `stop`, `turn-left`, `turn-right`, `jump-takeoff`, `jump-air` and `jump-land`.
 
-Use `--scene fixture` for the bundled test assets or `--scene test` for the procedural [milestone 1](docs/milestones/01-a-lit-scene.md) renderer checks. To regenerate the tiny Blender fixtures, run `blender -b --factory-startup --python-exit-code 1 -P tools/make_test_assets.py` with Blender 5.2, then rebuild.
+Use `--scene playground` for the jointed test figure, `--scene fixture` for the original cooked scene or `--scene test` for the procedural [milestone 1](docs/milestones/01-a-lit-scene.md) renderer checks. To regenerate the fixtures with Blender 5.2, run both scripts and rebuild.
+
+```sh
+blender -b --factory-startup --python-exit-code 1 -P tools/make_test_assets.py
+blender -b -t 1 --factory-startup --python-exit-code 1 -P tools/make_playground.py
+```
+
+## Replay input
+
+From the repository root, capture a jump at 60 simulation steps per second.
+
+```sh
+build/release/bin/horimono --scene playground --script tests/scripts/jump.json --capture build/jump.png --frames 73 --size 960x540 --validate
+```
+
+A [script](tests/scripts/) is a JSON array in increasing frame order. Frame zero follows any warm-up. Each entry replaces the held inputs until the next entry. An entry with just a frame number releases everything.
+
+```json
+[
+  {"frame": 0, "hold": ["W"]},
+  {"frame": 36, "hold": ["W", "Space"]},
+  {"frame": 38, "hold": ["W"]},
+  {"frame": 120, "look": [30, -5]}
+]
+```
+
+Use `W`, `A`, `S`, `D`, `Shift`, `Space`, `RMB`, `F2`, `Q` and `E` in `hold`. For analog movement use `"move": [right, forward]` with each axis from −1 to 1. The `look` pair applies degrees right and down once on that frame. F2 also acts once. For a fixed view while the character moves, capture the playground with `--camera stride` or `--camera side`.
 
 ## Check the renderer
 
@@ -78,10 +109,10 @@ python tools/build.py --frame-check
 python tools/perf.py
 ```
 
-- **Frame check** renders nine views without a desktop. The seven milestone 1 checks cover six views at 960 × 540 and one at 1440 × 810 scaled to 1920 × 1080. Two fixture checks at 960 × 540 show the full scene and a close-up of the cutout, its shadow and its reflection. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average.
+- **Frame check** renders thirteen views without a desktop. The seven milestone 1 checks cover six views at 960 × 540 and one at 1440 × 810 scaled to 1920 × 1080. Two fixture checks at 960 × 540 show the full scene and a close-up of the cutout, its shadow and its reflection. Four playground checks show the walk with its shadow and reflection, a jump, a wall blocking the camera and a close look. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average.
 - **Render size change** runs within the frame check. A 0.5 ms budget forces Auto from 1920 × 1080 to 1152 × 648 on frame 17 at night. The first frame at that size must be within 1/255 mean absolute RGB error of a capture with 60 more frames of history. The extra frames run as warm-up so the drum and its reflection reach the same pose. Inspect the captures and render sizes in `build/release/frames/`.
-- **Performance** uses `--scene test` for all five runs. It measures four uncapped camera paths in Auto at 1920 × 1080 and 2560 × 1600, at noon and 22:00. Each warms up for 60 frames and measures 600 frames with every effect enabled. Each must meet 13.3 ms mean, 16.6 ms at the 99th percentile and 25 ms maximum.
-- **Budget** is the fifth performance run. It holds the wide camera at 22:00 for 600 frames at 1920 × 1080 with an 8 ms budget. The last 300 frames must average at most 8.8 ms and hold one render size. All five runs save their raw timings and last frame in separate folders under `build/perf/`.
+- **Performance** measures four uncapped camera paths in Auto at 1920 × 1080 and 2560 × 1600, at noon and 22:00. The same two sizes also run the [walk and jump](tests/scripts/walk-jump.json) through the playground at 07:30. Each warms up for 60 frames and measures 600 frames with every effect enabled. Each must meet 13.3 ms mean, 16.6 ms at the 99th percentile and 25 ms maximum.
+- **Budget** is the fifth performance run. It holds the wide camera at 22:00 for 600 frames at 1920 × 1080 with an 8 ms budget. The last 300 frames must average at most 8.8 ms and hold one render size. All seven runs save their raw timings and last frame in separate folders under `build/perf/`.
 
 Run these examples from the package or build output directory. The first needs a desktop. The second works headless.
 

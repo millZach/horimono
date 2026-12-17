@@ -23,6 +23,11 @@ Varyings surfaceVS(uint id : SV_VertexID) {
     if (obj.range.w != 0xffffffffu) p = previousPositions[id - obj.range.w];
 #endif
     o.previous = mul(frame.previousVP, mul(obj.previous, p));
+#ifdef TATARA_COOKED
+    // XY/W reprojects the surface. Use the spare Z component to tag
+    // skinned history with a negative view depth.
+    o.previous.z = obj.range.w == 0xffffffffu ? o.previous.w : -o.previous.w;
+#endif
     o.normal = v.normal;
     o.tangent = v.tangent;
     transformBasis((float3x3)obj.transform, o.normal, o.tangent);
@@ -68,6 +73,9 @@ GBuffer shade(Varyings v, bool front, bool masked) {
     o.optics = float2(s.reflectance, s.transmission);
     float2 prevUV = .5 * v.previous.xy / max(.001, v.previous.w) + .5;
     o.motion = float4(prevUV - (v.position.xy * frame.size.zw - frame.jitter.xy), v.previous.w, s.emission);
+#ifdef TATARA_COOKED
+    o.motion.z = v.previous.z;
+#endif
     return o;
 }
 

@@ -96,13 +96,20 @@ def check_frames(build, env):
             run(*args, "--capture", next_frame, "--frames", "61", env=env)
             run(compare, image, next_frame, "--stability", env=env)
     check_scale_change(exe, compare, out, env)
+    for script, camera, frames in (("walk", "stride", 52), ("jump", "follow", 73),
+                                   ("wall", "follow", 142), ("close", "follow", 60)):
+        image = out / f"playground-{script}.png"
+        run(exe, "--scene", "playground", "--camera", camera, "--validate", "--size", "960x540",
+            "--script", ROOT / "tests/scripts" / f"{script}.json", "--frames", str(frames),
+            "--capture", image, env=env)
+        run(compare, ROOT / "tests/golden" / image.name, image, env=env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", "-j", type=int, default=4)
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--frame-check", action="store_true", help="check nine goldens, stability and a scale change")
+    parser.add_argument("--frame-check", action="store_true", help="check thirteen goldens, stability and a scale change")
     parser.add_argument("--package", action="store_true", help="stage and archive the release")
     args = parser.parse_args()
     if args.jobs < 1:

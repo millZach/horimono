@@ -1,5 +1,5 @@
 # Usage: python tools/perf.py
-"""Measure four uncapped camera paths and check Auto against a tighter night budget."""
+"""Measure uncapped camera paths and gameplay, then check Auto against a tighter night budget."""
 import json
 import math
 import os
@@ -20,21 +20,26 @@ def distribution(values):
             ordered[math.ceil(.99 * count) - 1], ordered[-1])
 
 
-def measure(width, height, hour, *, budget_check=False):
+def measure(width, height, hour, *, budget_check=False, gameplay=False):
     size = f"{width}x{height}"
     camera = "wide" if budget_check else "path"
+    if gameplay:
+        camera = "follow"
     warmup = 0 if budget_check else 60
     budget = 8 if budget_check else 14
-    folder = OUT / (f"{size}-{hour}" + ("-budget" if budget_check else ""))
+    folder = OUT / (f"{size}-{hour}" + ("-budget" if budget_check else "-playground" if gameplay else ""))
     folder.mkdir(parents=True, exist_ok=True)
     log = folder / "timings.json"
-    print(f"\n{size} at {hour}:00, {camera}, auto ({budget} ms), all effects on, "
+    clock = f"{int(hour):02}:{int((hour % 1) * 60):02}"
+    print(f"\n{size} at {clock}, {camera}, auto ({budget} ms), all effects on, "
           f"{warmup} warm-up + 600 measured, no frame cap", flush=True)
-    args = [EXE, "--scene", "test", "--capture", folder / f"{camera}.png", "--camera", camera,
+    args = [EXE, "--scene", "playground" if gameplay else "test", "--capture", folder / f"{camera}.png", "--camera", camera,
             "--size", size, "--time", str(hour), "--render-scale", "auto", "--warmup", str(warmup),
             "--frames", "600", "--timings", log]
     if budget_check:
         args += ["--frame-budget", str(budget)]
+    if gameplay:
+        args += ["--script", ROOT / "tests/scripts/walk-jump.json"]
     subprocess.run(args, check=True)
     data = json.loads(log.read_text())
     frames = data["frames"]
@@ -78,6 +83,9 @@ def main():
                 failed.append(f"{width}x{height} at {hour}:00")
     if not measure(1920, 1080, 22, budget_check=True):
         failed.append("1920x1080 wide at 22:00 with 8 ms budget")
+    for width, height in ((1920, 1080), (2560, 1600)):
+        if not measure(width, height, 7.5, gameplay=True):
+            failed.append(f"{width}x{height} playground at 07:30")
     if failed:
         sys.exit("Over limit for " + ", ".join(failed))
 

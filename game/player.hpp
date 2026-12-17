@@ -32,7 +32,8 @@ private:
     tatara::Camera view;
     size_t head{};
     glm::vec4 face{};
-    float orbit{}, elevation = .19f, closeOrbit{}, closeElevation{}, closeAmount{}, distance = 3.45f;
+    float orbit{}, elevation = .19f, closeOrbit{}, closeElevation{}, closeAmount{};
+    float distance = 3.45f, followHeight{};
     bool inspecting{};
 
     void enter(State state);

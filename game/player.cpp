@@ -40,6 +40,7 @@ Player::Player(const tatara::Scene& scene, tatara::Rig model, const tatara::Pose
     for (auto name : actions) require(name);
     for (auto name : gaits) require(name);
     current.feet = start.position;
+    followHeight = current.feet.y;
     current.heading = orbit = headingOf(start.rotation * forward(0));
     current.joints.resize(rig.skeleton.size());
     tatara::sample(rig.clips.at("idle"), 0, true, current.joints);
@@ -160,6 +161,10 @@ void Player::update(tatara::Frame frame) {
         closeOrbit = orbit + wrapped(current.heading + pi - orbit);
         closeElevation = .04f;
     }
+    // A full orbit during inspection should not be replayed backwards
+    // on release. At full zoom, whole turns are visually equivalent.
+    if (!input.secondary && inspecting && closeAmount == 1)
+        closeOrbit = orbit + wrapped(closeOrbit - orbit);
     inspecting = input.secondary;
     float& angle = inspecting ? closeOrbit : orbit;
     float& pitch = inspecting ? closeElevation : elevation;
@@ -191,7 +196,12 @@ void Player::update(tatara::Frame frame) {
 void Player::follow(glm::vec3 feet, glm::vec3 focus, float dt) {
     closeAmount = std::clamp(closeAmount + dt * (inspecting ? 3.5f : -3.5f), 0.f, 1.f);
     float f = glm::smoothstep(0.f, 1.f, closeAmount);
-    auto pivot = glm::mix(feet + 1.04f * up, focus, f);
+    // Follow changes of ground level promptly, but let a jump rise in
+    // the frame so the player can see the gap below the feet.
+    float rate = action == State::air ? 2.2f : 18.f;
+    followHeight = glm::mix(followHeight, feet.y, 1 - std::exp(-rate * dt));
+    followHeight = std::clamp(followHeight, feet.y - .5f, feet.y + .12f);
+    auto pivot = glm::mix(glm::vec3(feet.x, followHeight + 1.04f, feet.z), focus, f);
     float pitch = glm::mix(elevation, closeElevation, f);
     auto back = -forward(glm::mix(orbit, closeOrbit, f));
     auto direction = back * std::cos(pitch) + up * std::sin(pitch);
@@ -212,6 +222,7 @@ void Player::follow(glm::vec3 feet, glm::vec3 focus, float dt) {
     view.eye = pivot + direction * std::max(.001f, distance);
     view.aimAt(pivot);
     float widen = 20.f * (1 - glm::smoothstep(1.5f, 3.2f, distance));
+    widen += 8.f * std::max(0.f, feet.y - followHeight);
     view.verticalFov = glm::mix(48.f + widen, 37.f, f);
 }
 } // namespace yard

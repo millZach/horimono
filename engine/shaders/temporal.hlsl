@@ -65,15 +65,19 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         motion.xy = .5 * prev.xy / max(.001, prev.w) + .5 - (uv - frame.jitter.xy);
     }
     float reflected = reflectionMap[pixel].a;
-    bool polished = reflected > 0;
+    bool polished = reflected != 0;
+    bool skinned = polished ? reflected < 0 : motion.z < 0;
+    motion.z = abs(motion.z);
     if (polished) {
         uint packed = reflectionMotion[pixel];
         motion.xy = f16tof32(uint2(packed, packed >> 16));
-        // Include the reflected path in the history depth. A stationary
-        // mirror can reveal a different surface at a stationary pixel.
-        current.a += reflected;
-        motion.z += reflected;
+        // A skinned hit moves independently of the plane.
+        if (skinned) {
+            current.a -= reflected;
+            motion.z -= reflected;
+        }
     }
+    if (skinned) current.a = -current.a;
     float2 prevUV = uv + motion.xy;
     if ((frame.controls.y & Effect::filter) == 0 || frame.controls.w == 0 || any(prevUV <= 0) || any(prevUV >= 1)) {
         resolvedOut[pixel] = current;
@@ -115,15 +119,17 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     prior = clamp(prior, low, high);
     float weight = max(1.0 / (frame.controls.x + 1), lerp(.042, .19, moving));
     float tolerance = .025 * max(1, motion.z);
-    // A stationary pixel can have been covered by a moving foreground
-    // object. In that case its own velocity says nothing about visibility.
-    if (travel <= .035 && abs(history.w - motion.z) > tolerance) {
+    // A walking figure can uncover a stationary background. Reject only
+    // changes of coverage by a skinned surface here: ordinary subpixel
+    // edges (leaves, wires) rely on accumulating the jittered samples.
+    if (skinned != (history.w < 0)) {
         weight = 1;
-    } else if (travel > .035 && abs(history.w - motion.z) > tolerance) {
+    } else if (travel > .035 && abs(abs(history.w) - motion.z) > tolerance) {
         // Bilinear depth straddles silhouettes. Only treat the surface as
         // newly revealed if none of the four underlying samples match.
         float4 depths = lastFrame.GatherAlpha(repeatSampler, historyUV);
-        weight = any(abs(depths - motion.z) <= tolerance) ? .42 : 1;
+        bool mixed = any((depths < 0) != skinned);
+        weight = !mixed && any(abs(abs(depths) - motion.z) <= tolerance) ? .42 : 1;
         // Newly exposed pixels have no temporal coverage. Reconstruct
         // their unjittered location from this frame instead.
         float2 centered = withinImage(uv + frame.jitter.xy, frame.size.zw);

@@ -1,4 +1,5 @@
 #include "rig.hpp"
+#include "sim_cook.hpp"
 #include <xxhash.h>
 #include <algorithm>
 #include <cstring>
@@ -104,20 +105,26 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     RigFiles files;
     Skeleton skeleton;
     largest = 4096;
+    const auto excludedGlbs = simExcludedGlbs(path, name);
     std::vector<fs::path> parts;
     for (const auto& entry : fs::directory_iterator(path)) {
         if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
-        if (entry.path().filename() == "skeleton.glb") {
+        const auto filename = entry.path().filename().string();
+        if (filename == "skeleton.glb") {
             try {
                 auto source = read(entry.path());
                 skeleton = bindPose(*parseGlb(source)).skeleton;
             } catch (const std::exception& error) {
                 throw std::runtime_error(entry.path().string() + ": " + error.what());
             }
-        } else parts.push_back(entry.path());
+        } else if (!excludedGlbs.contains(filename)) {
+            parts.push_back(entry.path());
+        }
     }
     if (parts.empty()) return;
     std::ranges::sort(parts);
+    std::vector<CharacterPartInfo> partInfos;
+    uint32_t nextMeshIndex = 0;
     for (const auto& part : parts) {
         try {
             Model data;
@@ -125,6 +132,13 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
             require(!data.skeleton.empty(), "Expected a skinned character with a root joint");
             if (skeleton.empty()) skeleton = std::move(data.skeleton);
             else match(skeleton, data.skeleton);
+            CharacterPartInfo info{};
+            info.filename = part.filename().string();
+            info.path = part;
+            if (!data.solid.indices.empty()) info.solidMeshIndex = nextMeshIndex++;
+            if (!data.masked.indices.empty()) info.maskedMeshIndex = nextMeshIndex++;
+            info.materialNames = std::move(data.names);
+            partInfos.push_back(std::move(info));
         } catch (const std::exception& error) {
             throw std::runtime_error(part.string() + ": " + error.what());
         }
@@ -167,6 +181,31 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     Writer output;
     rig(output, files);
     saveChanged(*this, folder / (name + ".rig"), output);
+
+    const fs::path collidersPath = path / (name + ".colliders.json");
+    const fs::path groomPath = path / (name + "-groom.json");
+    const fs::path clothPath = path / (name + "-cloth.json");
+    const fs::path defaultSimCloth = path / (name + "-cloth.glb");
+    require(!fs::is_regular_file(defaultSimCloth) || fs::is_regular_file(clothPath),
+            defaultSimCloth.string() + ": Missing " + clothPath.filename().string() + " beside simulation cloth GLB");
+
+    std::vector<BodyCapsule> colliders;
+    if (fs::is_regular_file(collidersPath)) {
+        colliders = loadCharacterColliders(collidersPath, skeleton);
+    }
+    if (fs::is_regular_file(groomPath)) {
+        auto cookedGroom = cookGroom(groomPath, name, skeleton, partInfos, colliders);
+        Writer outGroom;
+        groom(outGroom, cookedGroom);
+        saveChanged(*this, folder / (name + ".groom"), outGroom);
+    }
+    if (fs::is_regular_file(clothPath)) {
+        auto cookedCloth = cookCloth(clothPath, skeleton, partInfos, colliders);
+        Writer outCloth;
+        cloth(outCloth, cookedCloth);
+        saveChanged(*this, folder / (name + ".cloth"), outCloth);
+    }
+
     std::cout << name << ": " << skeleton.size() << " joints, " << parts.size() << " meshes, "
               << clips.size() << " clips\n";
 }

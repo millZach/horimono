@@ -22,7 +22,8 @@ In the art repo, each place or character has an `export/` folder:
 ## Meshes
 
 - Triangles only, with normals, tangents and one UV set.
-- Vertex colour is optional and means wind: red is how far the vertex sways (0 none, 1 full), green is its phase. Cloth, needles and thin branches use it.
+- Vertex colour (`COLOR_0`) is optional and is a tint: it multiplies the base colour. White changes nothing. Use it for variation no tiling texture can give: damp and dry patches of earth, grime at the foot of a wall, sun-bleached boards.
+- Wind is optional and is a custom attribute named `_WIND` with two numbers a vertex: how far it sways (0 none, 1 full) and its phase. Cloth, needles and thin branches use it. Blender's exporter writes it when the mesh has an attribute of that name and "Attributes" is on.
 - Repeated pieces share mesh data, so an asset is exported once and placed many times by the scene file.
 - **Collision** is separate, simple and convex: mesh objects named `col.<name>` in the same file, 64 triangles or fewer each. They are not drawn.
 

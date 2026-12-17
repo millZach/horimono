@@ -1,0 +1,73 @@
+# The art export contract
+
+What Blender hands to the cooker (`docs/adr/0008-art-is-cooked-from-gltf.md`). Art builders export to this, and the cooker fails anything that breaks it. Change it only in a commit that changes the cooker and the exporters together.
+
+## Files
+
+In the art repo, each place or character has an `export/` folder:
+
+| File | Holds |
+|---|---|
+| `<asset>.glb` | One asset: glTF 2.0 binary with its textures embedded |
+| `<scene>.scene.json` | A place: where each asset sits, plus cameras, markers and the sun |
+| `<scene>.budget.json` | The triangle and texture limits the cooker enforces for that scene |
+| `<clip>.glb` | One animation clip on a character's skeleton, with no mesh |
+
+## Space and scale
+
+- One unit is one metre. Sizes are real.
+- glTF's axes: +Y up, right-handed, a character faces +Z. Blender's exporter converts from Z up when "+Y Up" is on.
+- Object scale and rotation are applied before export. An asset's origin is the centre of where it meets the ground.
+
+## Meshes
+
+- Triangles only, with normals, tangents and one UV set.
+- Vertex colour is optional and means wind: red is how far the vertex sways (0 none, 1 full), green is its phase. Cloth, needles and thin branches use it.
+- Repeated pieces share mesh data, so an asset is exported once and placed many times by the scene file.
+- **Collision** is separate, simple and convex: mesh objects named `col.<name>` in the same file, 64 triangles or fewer each. They are not drawn.
+
+## Materials and textures
+
+- The glTF metallic-roughness model, with nothing a glTF file cannot carry.
+- Three textures per material, PNG, 8 bits a channel, square, a power of two, 2048 at most unless the brief names an asset for 4096:
+  - base colour, sRGB, with alpha only for cut-outs;
+  - normal, tangent space, glTF's convention (green is up);
+  - occlusion in red, roughness in green, metalness in blue, packed in one texture.
+- Emissive colour and texture where something gives light, such as a lantern.
+- **Cut-outs** (needles, hair cards, cloth edges) use alpha mode MASK with a cutoff of 0.5, and are marked double-sided. Alpha blending is not used.
+- Material names are stable and say what the surface is: `m.cedar-post`, `m.plaster-white`, `m.roof-tile`.
+
+## Skinned characters
+
+- One skeleton of 128 joints or fewer, with a joint named `root` on the ground under the hips. Movement over the ground is animated on `root`.
+- Four weights a vertex at most, normalised.
+- A clip file holds the skeleton and one animation, sampled at 30 frames a second. Its name is the clip's name: `walk.glb`, `jump-takeoff.glb`.
+
+## The scene file
+
+```json
+{
+  "name": "yard",
+  "assets": { "hall": "hall.glb", "cedar-post": "cedar-post.glb" },
+  "placements": [
+    { "asset": "cedar-post", "position": [3.2, 0.0, -1.5], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] }
+  ],
+  "cameras": [
+    { "name": "ref-yard", "position": [0, 1.6, 0], "rotation": [0, 0, 0, 1], "vertical_fov_degrees": 40.0 }
+  ],
+  "markers": [
+    { "name": "player-start", "position": [0, 0, 0], "rotation": [0, 0, 0, 1] }
+  ],
+  "sun": { "hour": 7.5, "direction_to_sun": [0.6, 0.45, 0.66] }
+}
+```
+
+Positions are metres and rotations are quaternions (x, y, z, w), both in glTF's axes. A place the player walks must have a `player-start` marker.
+
+## The budget file
+
+```json
+{ "triangles": 2500000, "texture_megabytes": 2500, "largest_texture": 4096 }
+```
+
+`texture_megabytes` counts the cooked, compressed textures with their mip chains.

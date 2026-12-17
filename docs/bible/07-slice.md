@@ -9,6 +9,7 @@
 - The slice has two tattoos.
 - Key scenes are voiced and the rest is text.
 - It is built in about six milestones. One Fable 5.2 judge and one Astra 6.3 judge score each against a written rubric, and nothing moves on until Zach has played that build on his laptop. There are no fixed dates.
+- Zach views only builds made of real art that matches the look references, and each one is a large step. Test scenes and placeholder geometry are checked by the overseer and not sent to him. He decided this on 2026-12-16, after milestone 1's test yard.
 
 Everything below this line is draft.
 
@@ -121,7 +122,7 @@ Each milestone ends with a build Zach plays on his laptop. Each has a rubric wri
 | # | Milestone | Done when |
 |---|---|---|
 | 1 | A lit scene on screen | The engine opens a window on Windows and on Linux and shows a ray-traced test scene at 60 frames a second on the RTX 4060. The build, the shader build and the checks all run from one command. |
-| 2 | The hero moves and looks right | The man walks, runs, jumps and turns in a test yard under the third-person camera. He holds up to a close look in sunlight and in shade. Animation is clip-based and blended. |
+| 2 | The hero moves and looks right | The man walks, runs, jumps and turns in the Shiromine training yard, built as real art from its look reference, under the third-person camera. He holds up to a close look in sunlight and in shade. Animation is clip-based and blended. Zach sees one art check before the build. |
 | 3 | Sword combat | The full katana moveset against ronin and one dueling bearer: strings, launcher, air combo, deflect, dodge, lock-on, finishers with severing. The trial duel and the terrace fight are playable. |
 | 4 | The map | All of Shiromine Vale, streamed with no loading, with time of day and weather. The player can walk from the stronghold to the valley mouth. |
 | 5 | Ink and scars | Both tattoos, reserves, Zanshin, the on-body display, the overdraw and the scar. Mozu fights with scar arts. Missions 3, 5 and 6 are playable. |

@@ -1,0 +1,9 @@
+# Art is exported from Blender as glTF and cooked into engine files
+
+Milestone 1 built its scene in code and loaded nothing from disk. From milestone 2 the game shows real art, made in Blender and kept in the private art repo. The engine never reads Blender's or glTF's formats while the game runs: parsing, texture compression and checking all happen before the game starts, so a broken asset fails a build step and not a play session.
+
+- **Source.** Blender exports one glTF 2.0 binary file per asset, and one JSON scene file that lists where each asset is placed, with the scene's named cameras, markers and sun. `docs/art-export.md` is the contract both sides keep.
+- **Cooker.** `tatara-cook`, a command-line program built by the same one command, turns a folder of exports into cooked files: meshes in the vertex layout the renderer draws, and textures block-compressed with full mip chains (BC7 for colour and for the packed occlusion, roughness and metalness texture, BC5 for normals). It fails, naming the asset, on a missing texture, a missing named marker, more than four bone weights on a vertex, or an asset over the triangle or texture budget written beside the scene.
+- **Cooked files are a cache.** They are rebuilt when a source file's contents change and are never committed. They live in an ignored folder of the art checkout.
+- **Loading.** The engine reads cooked files into its scene and names no game concept while doing it. The game chooses the scene. `--art <folder>` names the art checkout and defaults to `../horimono-art` beside this repo.
+- **Without the art.** This repo holds a few small assets of its own under `tests/assets/`, made by a script that is also in the repo. The cooker's tests and one frame-check view run on them, so GitHub's runners and anyone without the art repo can build, cook and load. The milestone 1 test scene stays, as `--scene test`, for the picture checks that were recorded on it.

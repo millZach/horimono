@@ -4,6 +4,7 @@
 
 - The look is hyper-realistic. The game has to look very good.
 - All models are made in Blender. Meshy is not used for models or animation.
+- Photo-scanned CC0 surface textures (Poly Haven, ambientCG) may be used on those models. Scanned models are not used. Zach decided this on 2026-12-16.
 - The hero starts with no tattoos, in a plain gi, with a basic sword. Tattoos, scars, armor and the exosuit are all visible on the body as they are earned.
 - The tone is brutal but beautiful: blades maim and kill, and the world between fights is vivid and gorgeous.
 - The in-game display lives on the hero's body. Each tattoo glows on the skin, dims as its reserve drains, and flickers when it is ready to overdraw. Only health and a small lock-on marker sit on the screen.

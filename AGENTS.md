@@ -1,6 +1,6 @@
 # Horimono
 
-Horimono is a single-player, open-world action game: far-future samurai whose power comes from living ink tattooed into the skin. It runs on Tatara, a C++20 and Vulkan engine built in this repo. The design is finished and the code has not started. The current target is the first slice in `docs/bible/07-slice.md`.
+Horimono is a single-player, open-world action game: far-future samurai whose power comes from living ink tattooed into the skin. It runs on Tatara, a C++20 and Vulkan engine built in this repo. The design is finished and milestone 1, the engine's first lit scene, is merged. The current target is milestone 2 of the first slice: `docs/milestones/02-arata-in-the-training-yard.md`.
 
 Astra 6.3 builders write the code. Claude oversees and reviews. Zach, the owner, plays each milestone build before the next one starts.
 
@@ -8,6 +8,7 @@ Astra 6.3 builders write the code. Claude oversees and reviews. Zach, the owner,
 
 - **This repo is public and the art is private.** Models, textures, animation clips, audio, and anything taken from Mixamo or another licensed source go in the private art repo, checked out beside this one as `../horimono-art`. This repo holds code, tools, docs and small placeholder assets that are ours to publish. It builds and passes its checks with the placeholders alone.
 - **Settled design is Zach's.** In `docs/bible/`, a section marked Settled changes only on his word. A section marked Draft can be revised: say which in the pull request.
+- **Zach views real art only.** A test scene, placeholder geometry or a tech demo is checked by the overseer and is never sent to him. Art is built from the look references in the art repo's `refs/`, which every art and scene brief names by path, and it is judged beside them. Nobody invents a palette.
 - **What Zach sees or plays goes to him before it is built.** Engine-level choices (libraries, renderer design, physics, file formats) are the overseer's: each gets a decision record in `docs/adr/` before anything is built on it.
 - **Tatara is a library that the game depends on.** Engine code lives in `engine/` and names no game concept. Game code lives in `game/`.
 - **Every outside asset and library is logged** with its source and licence, in the repo where it lands.
@@ -22,6 +23,7 @@ Astra 6.3 builders write the code. Claude oversees and reviews. Zach, the owner,
   - `08-look-and-sound.md` for anything visible or audible;
   - `09-production.md` for the engine plan, what Tatara takes from Undertow, and the risks.
 - `docs/adr/` for decisions that touch your area.
+- `docs/art-export.md` for anything that crosses from Blender into the engine.
 
 ## Run, test, prove
 

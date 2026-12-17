@@ -34,7 +34,8 @@ In the art repo, each place or character has an `export/` folder:
   - base colour, sRGB, with alpha only for cut-outs;
   - normal, tangent space, glTF's convention (green is up);
   - occlusion in red, roughness in green, metalness in blue, packed in one texture.
-- Emissive colour and texture where something gives light, such as a lantern.
+- Emissive colour and texture where something gives light, such as a lantern. A strength above 1 is carried by glTF's `KHR_materials_emissive_strength`, in the units Blender's emission strength uses. The cooker makes a light from each emissive surface (`docs/adr/0011-indirect-light-is-one-traced-bounce.md`).
+- A material whose name begins `m.lantern-` is a lamp: the game lights it from dusk to dawn and leaves it dark by day. Export it with its night strength.
 - **Cut-outs** (needles, hair cards, cloth edges) use alpha mode MASK with a cutoff of 0.5, and are marked double-sided. Alpha blending is not used.
 - Material names are stable and say what the surface is: `m.cedar-post`, `m.plaster-white`, `m.roof-tile`.
 

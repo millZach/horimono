@@ -1,0 +1,9 @@
+# The picture is shown through one neutral curve at one exposure
+
+Milestone 1 turned the lit picture into screen colour with a film-like curve, which darkens and greys strong colour. The art for milestone 2 is checked in Blender before it reaches the engine, and both have to show the same surface under the same light as the same colour, or a wall approved in one is wrong in the other. The first Blender set-up used Blender's default film-like transform and showed sunlit white plaster at 215 of 255 where the yard's reference picture has 251. Art builders made their materials paler to make up for it. The Khronos PBR Neutral transform at +0.9 stops put the same plaster at 250 in sun and 145 in shade against the reference's 251 and 146, with no material changed.
+
+- **The display transform is Khronos PBR Neutral,** as published by Khronos, applied after exposure and bloom and before the screen's encoding. It keeps a surface's own colour up to bright values and rolls off only the highlights.
+- **Exposure is one number,** +0.9 stops, the same at every hour. There is no automatic exposure in this milestone, so a frame check gives the same picture every run and a still from Blender and a frame from the game can be put side by side. Night is made bright enough by its lights.
+- **Blender uses the same two settings.** The art repo's light set-up for a place fixes the transform and the exposure, and art builders add no exposure of their own.
+- **The sun and sky at the reference hour are the art's.** At the hour a place's reference was painted, the game's sun direction, sun colour and strength, and sky colours are the ones in that place's Blender light set-up. A white card and a grey card rendered in both must agree.
+- **Changing either means changing both** in the same piece of work, with the calibration cards rendered again.

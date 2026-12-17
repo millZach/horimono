@@ -1,18 +1,26 @@
 #pragma once
 #include <tatara/camera.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <vector>
 
 namespace tatara {
+// Values at either end of the scene's daylight transition. Equal endpoints
+// keep an emitter at constant power regardless of the hour.
+struct Brightness {
+    float night{}, day{};
+};
+
 // Linear material factors. The three texture indices address independent
 // layers for albedo, tangent-space normals and roughness/metalness.
 struct Material {
     glm::vec3 color{1};
     float reflectance = .04f;
-    float roughness = .5f, metallic = 0, normalScale = 1, emission = 0;
-    uint32_t albedoMap{}, normalMap{}, surfaceMap{};
-    float transmission = 0;
+    float roughness = .5f, metallic = 0, normalScale = 1, transmission = 0;
+    uint32_t albedoMap{}, normalMap{}, surfaceMap{}, padding{};
+    Brightness emission{};
+    glm::vec2 reserved{};
 };
 
 struct Vertex {
@@ -39,6 +47,24 @@ struct Light {
     float range;
     glm::vec3 intensity;
     float radius{};
+    Brightness gain{1, 1};
+    float minimumGain{};
+};
+
+// Direction follows the cosine/sine basis over a 24-hour cycle. Heights are
+// the cosine of the hour angle, measured from noon. Radii are in radians.
+struct DirectionalLight {
+    glm::vec3 color{1};
+    float irradiance{}, fullHeight{1}, radius{};
+};
+
+struct Environment {
+    glm::vec3 noon{0, 1, 0}, evening{1, 0, 0};
+    glm::vec2 daylight{0, 1};
+    DirectionalLight sun, moon;
+    glm::vec3 horizonTint{1};
+    float tintHeight{1};
+    glm::vec3 skyNight{}, skyDay{}, groundNight{}, groundDay{};
 };
 
 struct Scene {
@@ -47,8 +73,9 @@ struct Scene {
     uint32_t textureSize{};
     std::vector<uint32_t> texturePixels;
     std::vector<Light> lights;
-    // XYZ is the plane normal on a sky shell. W is its half width, zero disables it.
-    glm::vec4 orbitalBand{};
+    Environment environment;
+    // The game supplies the constant buffer and matching sky shader together.
+    std::vector<std::byte> sky;
     std::function<Camera(float)> camera;
 };
 } // namespace tatara

@@ -13,7 +13,7 @@ constexpr std::array surfaceFormats{VK_FORMAT_R8G8B8A8_SRGB, half4, half4, VK_FO
 
 struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
-    glm::vec4 eyeHours, sun, sunTint, size, outputSize, jitter, orbitalBand;
+    glm::vec4 eyeHours, sun, sunTint, size, outputSize, jitter, skyLight, groundLight;
     glm::uvec4 controls;
     glm::vec4 lights[12], intensity[12];
 };
@@ -67,6 +67,7 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     programs.buffer(Binding::indices, world.indices);
     programs.buffer(Binding::objects, world.instances);
     programs.buffer(Binding::materials, world.materials);
+    programs.buffer(Binding::sky, world.sky);
     programs.image(Binding::textures, world.textures);
     programs.sampler(Binding::sampler, world.sampler);
     programs.acceleration(acceleration.handle());
@@ -98,6 +99,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->input("Geometry", Access::buffer);
     graph->input("Objects", Access::buffer);
     graph->input("Materials", Access::buffer);
+    graph->input("Sky", Access::buffer);
     graph->input("Textures", Access::sample);
     graph->transient("Base", surfaceFormats[0]);
     graph->transient("Normal", half4);
@@ -152,7 +154,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
         {"Optics", Access::sample}, {"Ambient", Access::sample}, {"Reflection", Access::sample},
-        {"Scene", Access::query}, {"HDR", Access::storage}},
+        {"Scene", Access::query}, {"Sky", Access::buffer}, {"HDR", Access::storage}},
         [this](auto cmd) { dispatch(cmd, lightPass); });
     graph->add("Sun shadows", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Optics", Access::sample}, {"Scene", Access::query}, {"Shadow", Access::storage}},
@@ -161,7 +163,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         {"Scene", Access::query}, {"Ambient", Access::storage}}, [this](auto cmd) { dispatch(cmd, ambientPass, 2); });
     graph->add("Reflections", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Geometry", Access::buffer}, {"Objects", Access::buffer}, {"Materials", Access::buffer},
-        {"Textures", Access::sample}, {"Scene", Access::query}, {"Reflection", Access::storage},
+        {"Textures", Access::sample}, {"Scene", Access::query}, {"Sky", Access::buffer},
+        {"Reflection", Access::storage},
         {"Reflection motion", Access::storage}},
         [this](auto cmd) { dispatch(cmd, reflectionPass); });
     graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
@@ -210,22 +213,21 @@ void Renderer::parameters(const Camera& camera) {
     data.vp = shift * projection;
     data.inverseVP = glm::inverse(data.vp);
     data.eyeHours = {camera.eye, settings.hours};
-    data.orbitalBand = scene_.orbitalBand;
+    const auto& env = scene_.environment;
     float angle = (settings.hours - 12) * glm::pi<float>() / 12;
     float altitude = std::cos(angle);
-    float day = glm::smoothstep(-.106f, .31f, altitude);
-    float east = std::sin(angle);
-    glm::vec3 direction = glm::normalize(glm::vec3(.46f * east - .73f * altitude,
-                                                 .78f * altitude, .32f * altitude - .91f * east));
-    // Use the same horizon test as the sky shader. Cosine can round just
-    // below zero at exactly six hours on either side of noon.
-    if (std::abs(settings.hours - 12) > 6) direction = -direction;
-    float sun = glm::smoothstep(0.f, .25f, altitude);
-    float moon = glm::smoothstep(.0f, .24f, -altitude);
-    data.sun = {direction, 4.55f * sun + 1.14f * moon};
-    glm::vec3 warm = glm::mix(glm::vec3(1, .29f, .072f), glm::vec3(1, .91f, .775f),
-                              glm::smoothstep(0.f, .75f, altitude));
-    data.sunTint = {glm::mix(warm, glm::vec3(.48f, .69f, 1), moon), day};
+    float day = glm::smoothstep(env.daylight.x, env.daylight.y, altitude);
+    glm::vec3 direction = glm::normalize(env.evening * std::sin(angle) + env.noon * altitude);
+    // Cosine can round just below zero at the horizon. Use the hour to
+    // select the active light at sunrise and sunset.
+    bool night = std::abs(settings.hours - 12) > 6;
+    float sun = glm::smoothstep(0.f, env.sun.fullHeight, altitude);
+    float moon = glm::smoothstep(0.f, env.moon.fullHeight, -altitude);
+    data.sun = {night ? -direction : direction, env.sun.irradiance * sun + env.moon.irradiance * moon};
+    auto tint = glm::mix(env.horizonTint, env.sun.color, glm::smoothstep(0.f, env.tintHeight, altitude));
+    data.sunTint = {glm::mix(tint, env.moon.color, moon), day};
+    data.skyLight = {glm::mix(env.skyNight, env.skyDay, day), night ? env.moon.radius : env.sun.radius};
+    data.groundLight = {glm::mix(env.groundNight, env.groundDay, day), 0};
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
     uint32_t effects = (settings.shadows ? 1u : 0u) | (settings.ambient ? 2u : 0u) |
@@ -237,10 +239,13 @@ void Renderer::parameters(const Camera& camera) {
     data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
     data.jitter.z = delta > 0 ? .32f : 0.f;
     previousSettings = settings;
-    for (size_t i = 0; i < scene_.lights.size(); ++i) {
-        auto& light = scene_.lights[i];
+    size_t i = 0;
+    for (const auto& light : scene_.lights) {
+        float gain = glm::mix(light.gain.night, light.gain.day, day);
+        if (gain <= light.minimumGain) continue;
         data.lights[i] = {light.position, 1.f / (light.range * light.range)};
-        data.intensity[i] = {light.intensity * (1 - day), light.radius};
+        data.intensity[i] = {light.intensity * gain, light.radius};
+        ++i;
     }
     frame.write(&data, sizeof(data));
 }

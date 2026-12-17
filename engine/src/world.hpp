@@ -19,7 +19,7 @@ public:
     void load(Scene& scene);
     void update(const Scene& scene, float seconds);
 
-    Buffer vertices, indices, materials, instances;
+    Buffer vertices, indices, materials, instances, sky;
     std::vector<ObjectData> draws;
     Image textures;
     VkSampler sampler{};

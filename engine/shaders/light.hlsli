@@ -26,7 +26,10 @@ float3 brdf(Surface s, float3 v, float3 l) {
     return (diffuse + F * distribution * visibility) * nl;
 }
 
-#include "sky.hlsli"
+// The application's sky model supplies SkyData, sky() and haze().
+#include <sky_data.h>
+[[vk::binding(30)]] ConstantBuffer<SkyData> skyData;
+#include <sky.hlsli>
 
 float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
     float3 sum = 0;
@@ -61,24 +64,12 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
 }
 
 float3 hemisphere(float3 direction) {
-    float day = frame.sunTint.w;
-    float3 irradiance = lerp(float3(.115, .179, .328), float3(.38, .55, .83), day);
-    float3 bounce = lerp(float3(.071, .078, .106), float3(.31, .24, .15), day);
-    return lerp(bounce, irradiance, saturate(.5 + .5 * direction.y));
+    return lerp(frame.groundLight.rgb, frame.skyLight.rgb, saturate(.5 + .5 * direction.y));
 }
 
 float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient, uint2 pixel) {
-    float day = frame.sunTint.w;
     float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
     float3 indirect = hemisphere(s.normal) * s.albedo * (1 - s.metallic) * ambient;
     if ((frame.controls.y & 2) == 0) indirect = 0;
-    float3 emission = s.albedo * s.emission * (1 - day);
-    float3 local = day < .99 ? localLights(p, s, v, pixel) : 0;
-    return direct + indirect + emission + local;
-}
-
-float3 haze(float3 color, float3 d, float distance) {
-    float density = lerp(.006, .0038, frame.sunTint.w);
-    float amount = 1 - exp(-density * max(0, distance - 14));
-    return lerp(color, atmosphere(normalize(float3(d.x, .16, d.z))) * .69, amount);
+    return direct + indirect + s.albedo * s.emission + localLights(p, s, v, pixel);
 }

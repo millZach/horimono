@@ -11,31 +11,40 @@ target_link_libraries(tatara
     PRIVATE SDL3::SDL3 volk::volk Vulkan::Headers GPUOpen::VulkanMemoryAllocator
             imgui::imgui nlohmann_json::nlohmann_json)
 
-function(shader source entry profile)
+function(tatara_shader source entry profile)
     set(out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders/${entry}.spv")
+    set(code "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders")
     add_custom_command(OUTPUT "${out}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders"
         COMMAND "${DIRECTX_DXC_TOOL}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout
                 -T "${profile}_6_6" -E "${entry}" -O3 -Ges -WX -Fo "${out}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}.hlsl"
-        DEPENDS "shaders/${source}.hlsl" ${ARGN} "${DIRECTX_DXC_TOOL}"
+                -I "${sky_dir}" "${code}/${source}.hlsl"
+        DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli" ${ARGN} "${DIRECTX_DXC_TOOL}"
         VERBATIM)
     set(outputs ${outputs} "${out}" PARENT_SCOPE)
 endfunction()
 
-shader(surface surfaceVS vs shaders/scene.hlsli)
-shader(surface surfacePS ps shaders/scene.hlsli)
-shader(shadow shadowCS cs shaders/scene.hlsli shaders/ray.hlsli)
-shader(ambient ambientCS cs shaders/scene.hlsli shaders/ray.hlsli)
-shader(reflection reflectionCS cs shaders/scene.hlsli shaders/light.hlsli shaders/sky.hlsli shaders/ray.hlsli)
-shader(lighting lightingCS cs shaders/scene.hlsli shaders/light.hlsli shaders/sky.hlsli shaders/ray.hlsli shaders/filter.hlsli)
-shader(temporal temporalCS cs shaders/scene.hlsli)
-shader(bloom bloomCS cs shaders/scene.hlsli)
-shader(display displayVS vs shaders/scene.hlsli shaders/filter.hlsli)
-shader(display displayPS ps shaders/scene.hlsli shaders/filter.hlsli)
-shader(scale scalePS ps shaders/scene.hlsli)
-shader(overlay overlayVS vs shaders/scene.hlsli)
-shader(overlay overlayPS ps shaders/scene.hlsli)
-add_custom_target(shaders DEPENDS ${outputs})
-add_dependencies(tatara shaders)
-install(FILES ${outputs} DESTINATION shaders)
+# The executable supplies its sky model, shared by primary and reflected rays.
+function(tatara_shaders target sky_dir)
+    set(outputs)
+    set(code "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders")
+    set(rays "${code}/ray.hlsli")
+    set(filter "${code}/filter.hlsli")
+    set(light ${rays} "${code}/light.hlsli" "${sky_dir}/sky_data.h" "${sky_dir}/sky.hlsli")
+    tatara_shader(surface surfaceVS vs)
+    tatara_shader(surface surfacePS ps)
+    tatara_shader(shadow shadowCS cs ${rays})
+    tatara_shader(ambient ambientCS cs ${rays})
+    tatara_shader(reflection reflectionCS cs ${light})
+    tatara_shader(lighting lightingCS cs ${light} ${filter})
+    tatara_shader(temporal temporalCS cs)
+    tatara_shader(bloom bloomCS cs)
+    tatara_shader(display displayVS vs ${filter})
+    tatara_shader(display displayPS ps ${filter})
+    tatara_shader(scale scalePS ps)
+    tatara_shader(overlay overlayVS vs)
+    tatara_shader(overlay overlayPS ps)
+    add_custom_target(shaders DEPENDS ${outputs})
+    add_dependencies(${target} shaders)
+    install(FILES ${outputs} DESTINATION shaders)
+endfunction()

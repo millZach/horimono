@@ -133,7 +133,7 @@ void paint(tatara::Scene& scene) {
     for (uint32_t k = 0; k < patternCount; ++k) pattern(scene, static_cast<Pattern>(k));
     scene.materials.resize(finishCount);
     auto add = [&](Finish name, uint32_t rgb, float roughness, float metallic, Pattern map,
-                   float bump = 1.f, float emission = 0.f) {
+                   float bump = 1.f, tatara::Brightness emission = {}) {
         vec3 srgb{rgb >> 16, (rgb >> 8) & 255u, rgb & 255u};
         auto& m = scene.materials[name];
         m.color = glm::pow(srgb / 255.f, vec3(2.2f));
@@ -159,7 +159,7 @@ void paint(tatara::Scene& scene) {
     add(steel,     0xcad7e5, .08f, 1, metal, .1f);
     add(silver,    0xf5faff, .17f, .91f, metal, .24f);
     add(water,     0x103f3d, .042f, 0, pool, .052f);
-    add(paper,     0xffae58, .65f, 0, fiber, .08f, 4.2f);
+    add(paper,     0xffae58, .65f, 0, fiber, .08f, {4.2f, 0});
     add(leather,   0xd1ad77, .63f, 0, stucco, .81f);
     add(rope,      0xd6994b, .8f, 0, fiber, 1.2f);
     add(green,     0x709e3b, .88f, 0, foliage);

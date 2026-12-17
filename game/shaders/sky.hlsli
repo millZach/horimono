@@ -11,12 +11,12 @@ float3 atmosphere(float3 ray) {
     float day = frame.sunTint.w;
     float alignment = saturate(dot(ray, solarDirection()));
     float height = saturate(ray.y);
-    float3 zenith = lerp(float3(.004, .012, .054), float3(.028, .175, .57), day);
-    float3 horizon = lerp(float3(.105, .193, .345), float3(1.02, 1.38, 1.85), day);
-    float fade = exp(-4.55 * height);
+    float3 zenith = lerp(skyData.zenithNight, skyData.zenithDay, day);
+    float3 horizon = lerp(skyData.horizonNight, skyData.horizonDay, day);
+    float fade = exp(-skyData.fade * height);
     float3 daylight = lerp(zenith, horizon, fade);
-    float3 dusk = lerp(float3(.053,.039,.148), float3(.81,.193,.10) + float3(2,.69,.146)*alignment,
-                       exp(-4.3 * height));
+    float3 dusk = lerp(skyData.zenithDusk, skyData.horizonDusk + skyData.duskGlow*alignment,
+                       exp(-skyData.duskFade * height));
     return lerp(daylight, dusk, twilight());
 }
 
@@ -45,10 +45,10 @@ float cloudField(float2 p) {
 }
 
 float3 band(float3 ray, float3 skyColor) {
-    if (frame.orbitalBand.w <= 0) return skyColor;
+    if (skyData.orbitalBand.w <= 0) return skyColor;
     // Intersect a shell of radius 1.4 from a point on a unit sphere.
     float3 onShell = float3(0,1,0) + (sqrt(ray.y*ray.y + .96) - ray.y)*ray;
-    float s = dot(frame.orbitalBand.xyz, onShell) / frame.orbitalBand.w;
+    float s = dot(skyData.orbitalBand.xyz, onShell) / skyData.orbitalBand.w;
     float u = abs(s);
     float day = frame.sunTint.w;
     float rim = exp(-32*abs(u-.87));
@@ -69,7 +69,7 @@ float3 sky(float3 ray, bool includeSun = true) {
     float align = saturate(dot(ray,frame.sun.xyz));
     float3 color = atmosphere(ray);
     if (ray.y <= 0) return color;
-    float3 stars = ray*116;
+    float3 stars = ray*skyData.starScale;
     float seed = hash21(floor(stars.xy) + floor(stars.z)*54);
     float glint = 1-smoothstep(.015,.165,length(frac(stars)-.5));
     color += smoothstep(.72,1,seed) * glint * (1-day) * (1-twilight());
@@ -83,14 +83,20 @@ float3 sky(float3 ray, bool includeSun = true) {
 
     // Project onto a cloud layer. The density slope along the light gives
     // each bank a bright edge and a shaded underside.
-    float2 p = ray.xz / (ray.y + .09) * float2(1.14,1.65) + float2(7.72,2.43);
-    p += .28 * (float2(noise(p*2.1), noise(p*2.1+5.2)) - .5);
+    float2 p = ray.xz / (ray.y + skyData.cloudHeight) * skyData.cloudScaleOffset.xy + skyData.cloudScaleOffset.zw;
+    p += skyData.distortion * (float2(noise(p*2.1), noise(p*2.1+5.2)) - .5);
     float cover = cloudField(p);
     float side = cloudField(p + solarDirection().xz*.13);
-    float thickness = smoothstep(.471,.657,cover) * smoothstep(.01,.145,ray.y);
+    float thickness = smoothstep(skyData.coverLow,skyData.coverHigh,cover) * smoothstep(.01,.145,ray.y);
     float light = saturate(.52 + (cover - side)*4);
-    float3 cloud = lerp(float3(.49,.67,.91), float3(2.25,2.28,2.33), light);
-    cloud = lerp(float3(.045,.087,.16) * (.5 + light), cloud, day);
-    cloud = lerp(cloud, lerp(float3(.21,.074,.143),float3(2.34,.63,.19),light),twilight());
-    return lerp(color, cloud, thickness*.87);
+    float3 cloud = lerp(skyData.cloudShade, skyData.cloudLight, light);
+    cloud = lerp(skyData.cloudNight * (.5 + light), cloud, day);
+    cloud = lerp(cloud, lerp(skyData.duskShade,skyData.duskLight,light),twilight());
+    return lerp(color, cloud, thickness*skyData.opacity);
+}
+
+float3 haze(float3 color, float3 d, float distance) {
+    float density = lerp(skyData.nightDensity, skyData.dayDensity, frame.sunTint.w);
+    float amount = 1 - exp(-density * max(0, distance - skyData.hazeStart));
+    return lerp(color, atmosphere(normalize(float3(d.x, .16, d.z))) * skyData.hazeStrength, amount);
 }

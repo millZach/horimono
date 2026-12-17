@@ -6,7 +6,7 @@
 
 namespace tatara {
 static_assert(sizeof(Vertex) == 64 && offsetof(Vertex, tangent) == 32);
-static_assert(sizeof(Material) == 48 && offsetof(Material, albedoMap) == 32);
+static_assert(sizeof(Material) == 64 && offsetof(Material, albedoMap) == 32 && offsetof(Material, emission) == 48);
 static_assert(sizeof(ObjectData) == 144);
 
 World::~World() {
@@ -50,6 +50,9 @@ void World::load(Scene& scene) {
     vertices.upload(gpu_, points, geometry);
     indices.upload(gpu_, elements, geometry | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     materials.upload(gpu_, std::as_bytes(std::span(scene.materials)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    if (scene.sky.empty() || scene.sky.size() > gpu_.properties.limits.maxUniformBufferRange)
+        throw std::logic_error("Invalid sky parameter size");
+    sky.upload(gpu_, scene.sky, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     instances.create(gpu_, sizeof(ObjectData) * draws.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
     std::cout << "Scene: " << objects << " objects, " << triangles << " triangles, "
               << scene.materials.size() << " materials, " << draws.size() << " batches" << std::endl;

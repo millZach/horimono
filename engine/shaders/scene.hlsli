@@ -10,7 +10,8 @@ struct Frame {
     float4 size;      // Dimensions and reciprocals
     float4 outputSize; // Window or PNG dimensions and reciprocals
     float4 jitter;    // XY subpixel offset in UV space, Z minimum current weight
-    float4 orbitalBand;
+    float4 skyLight;  // Upper hemisphere irradiance, angular light radius
+    float4 groundLight;
     uint4 controls;   // Frame number, enabled effects, debug view, valid history
     float4 lights[12];    // position, inverse squared range
     float4 intensity[12]; // radiant intensity, emitter radius
@@ -32,9 +33,10 @@ struct Object {
 struct Material {
     float3 color;
     float reflectance;
-    float roughness, metallic, normalScale, emission;
-    uint albedoMap, normalMap, surfaceMap;
-    float transmission;
+    float roughness, metallic, normalScale, transmission;
+    uint albedoMap, normalMap, surfaceMap, padding;
+    float2 emission; // Night, day
+    float2 reserved;
 };
 struct Surface {
     float3 albedo;
@@ -89,7 +91,7 @@ Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, flo
     s.albedo = saturate(mat.color.rgb * tint * (2 * base));
     s.roughness = clamp(mat.roughness * (2 * rm.x), 0.036, 1.0);
     s.metallic = saturate(mat.metallic * rm.y);
-    s.emission = mat.emission;
+    s.emission = lerp(mat.emission.x, mat.emission.y, frame.sunTint.w);
     s.reflectance = mat.reflectance;
     s.transmission = mat.transmission;
     return s;

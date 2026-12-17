@@ -4,4 +4,5 @@
 
 namespace yard {
 tatara::Scene create(const std::string& camera);
+void lightYard(tatara::Scene& scene);
 } // namespace yard

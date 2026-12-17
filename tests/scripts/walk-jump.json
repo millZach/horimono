@@ -1,0 +1,16 @@
+[
+  {"frame": 0, "hold": ["W"]},
+  {"frame": 100, "hold": ["W", "Shift"]},
+  {"frame": 120, "hold": ["W", "Shift", "Space"]},
+  {"frame": 123, "hold": ["W", "Shift"]},
+  {"frame": 178, "hold": ["W"]},
+  {"frame": 200},
+  {"frame": 226, "look": [45, 0]},
+  {"frame": 231, "look": [45, 0]},
+  {"frame": 236, "look": [45, 0]},
+  {"frame": 241, "look": [45, 0]},
+  {"frame": 306, "move": [0, 1]},
+  {"frame": 425, "hold": ["W", "Space"]},
+  {"frame": 428, "hold": ["W"]},
+  {"frame": 530}
+]

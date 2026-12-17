@@ -1,4 +1,4 @@
-# Usage: blender -b --factory-startup --python-exit-code 1 -P tools/make_playground.py
+# Usage: blender -b -t 1 --factory-startup --python-exit-code 1 -P tools/make_playground.py
 """Original motion, skin and collision fixtures. Coordinates here follow glTF (+Y up, +Z forward)."""
 from math import acos, atan2, cos, hypot, pi, sin, sqrt
 from pathlib import Path
@@ -65,10 +65,10 @@ def playground(surface):
         block(f"post-{i}", (.35, 3.5, .35), (4.25, 1.75, -6 + i*2), timber)
     export("course", WORLD)
     scene = dict(name="playground", assets={"course": "course.glb"}, placements=[place("course")],
-                 cameras=[camera("stride", [-3.1, 1.31, -5.25], [.84, .90, -2.12], 34),
+                 cameras=[camera("stride", [-3.8, 1.64, -5.5], [1.2, .90, -2], 32),
                           camera("side", [-4, 1, -1.5], [0, .9, -1.5], 38)],
                  markers=[dict(name="player-start", position=[0, 0, -3.5], rotation=[0, 0, 0, 1])],
-                 sun=dict(hour=7.5, direction_to_sun=[.45, .85, .52]))
+                 sun=dict(hour=7.5, direction_to_sun=[-.56, .83, .37]))
     budget = dict(triangles=1000, texture_megabytes=1, largest_texture=256)
     for suffix, data in (("scene", scene), ("budget", budget)):
         (WORLD / f"playground.{suffix}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -158,6 +158,47 @@ def figure(surface):
     mesh.parent = obj
     mesh.modifiers.new("Pose", "ARMATURE").object = obj
     export("figure", BODY)
+    stabilize(BODY / "figure.glb")
+
+
+def stabilize(path):
+    """Blender varies the triangle order and smooth-normal sums of joined meshes across exports."""
+    raw = bytearray(path.read_bytes())
+    end = 20 + struct.unpack_from("<I", raw, 12)[0]
+    doc = json.loads(raw[20:end])
+    primitive, = doc["meshes"][0]["primitives"]
+
+    def data(index, kind):
+        accessor = doc["accessors"][index]
+        view = doc["bufferViews"][accessor["bufferView"]]
+        assert accessor["componentType"] == kind and not accessor.get("byteOffset", 0)
+        start = end + 8 + view.get("byteOffset", 0)
+        return memoryview(raw)[start:start + view["byteLength"]]
+
+    attrs = primitive["attributes"]
+    positions = list(struct.iter_unpack("<3f", data(attrs["POSITION"], 5126)))
+    uv = [Vector(t) for t in struct.iter_unpack("<2f", data(attrs["TEXCOORD_0"], 5126))]
+    indices = data(primitive["indices"], 5123)
+    normals = data(attrs["NORMAL"], 5126)
+    tangents = data(attrs["TANGENT"], 5126)
+    along = [Vector() for _ in positions]
+    accumulated = {p: Vector() for p in positions}  # shared across UV seams
+    for i, tri in enumerate(sorted(struct.iter_unpack("<3H", indices))):
+        struct.pack_into("<3H", indices, 6*i, *tri)
+        a, b, c = (Vector(positions[v]) for v in tri)
+        normal = (b-a).cross(c-a)
+        u, v, w = (uv[k] for k in tri)
+        du, dv = v - u, w - u
+        tangent = ((b-a) * dv.y - (c-a) * du.y) / du.cross(dv)
+        for v in tri:
+            accumulated[positions[v]] += normal
+            along[v] += tangent
+    for i, point in enumerate(positions):
+        normal = accumulated[point].normalized()
+        tangent = along[i] - normal * along[i].dot(normal)
+        struct.pack_into("<3f", normals, 12*i, *normal)
+        struct.pack_into("<3f", tangents, 16*i, *tangent.normalized())  # keep the handedness
+    path.write_bytes(raw)
 
 
 # A 30 Hz clip stores one sample at each end, including the last pose of

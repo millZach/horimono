@@ -20,7 +20,7 @@ template<class T> T number(std::string_view input, T low, T high) {
 
 int main(int argc, char** argv) try {
     tatara::Options options{"Horimono"};
-    std::filesystem::path art;
+    std::filesystem::path art, script;
     std::string scene;
     bool requestedScale = false, timeSet = false;
     for (int i = 1; i < argc; ++i) {
@@ -31,16 +31,19 @@ int main(int argc, char** argv) try {
         };
         if (arg == "--help") {
             std::cout << "Horimono [--validate] [--selftest window] [--dump-graph FILE]\n"
-                      << "  [--capture PNG --frames N --size WIDTHxHEIGHT --timings JSON --warmup N]\n"
+                      << "  [--capture PNG --frames N --size WIDTHxHEIGHT --timings JSON --warmup N --script FILE]\n"
                       << "  [--render-scale auto|0.5..1] [--frame-budget MS]\n"
                       << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME]\n"
+                      << "  --scene yard: follow or authored camera. --scene playground: follow|stride|side\n"
                       << "  --scene fixture: wide|cutout. --scene test: wide|spheres|gate|basin|blade|drum|path\n"
                       << "  [--view ";
             for (auto& view : tatara::viewNames)
                 std::cout << (&view == tatara::viewNames.data() ? "" : "|") << view.argument;
             std::cout << "]\n"
                       << "Window mode uses auto (14 ms). Captures use 1 unless a scale or budget is set.\n"
-                      << "Fly with mouse, WASD, Q/E and Shift. Use [ and ] to move the sun.\n"
+                      << "WASD or left stick moves, Shift or RT runs, Space or south button jumps.\n"
+                      << "Orbit with mouse or right stick. Hold right mouse or LT for a close look.\n"
+                      << "F2 toggles fly mode (mouse, WASD, Q/E and Shift). [ and ] move the sun.\n"
                       << "F1 inspector and pointer, F11 fullscreen, Esc quit.\n";
             return 0;
         }
@@ -53,6 +56,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--scene") scene = value();
         else if (arg == "--dump-graph") options.dumpGraph = value();
         else if (arg == "--capture") options.capture = value();
+        else if (arg == "--script") script = value();
         else if (arg == "--timings") options.timings = value();
         else if (arg == "--camera") options.camera = value();
         else if (arg == "--warmup") options.warmup = number(value(), 0u, 1'000'000u);
@@ -88,6 +92,10 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--capture and --selftest window are mutually exclusive");
     if (options.capture.empty() && (!options.timings.empty() || options.warmup))
         throw std::runtime_error("--timings and --warmup need --capture");
+    if (!script.empty()) {
+        if (options.capture.empty()) throw std::runtime_error("--script needs --capture");
+        options.script = yard::readScript(script);
+    }
     if (!options.capture.empty() && !requestedScale) options.renderScale.automatic = false;
     auto world = yard::open(options, art, scene, timeSet);
     tatara::run(options, std::move(world));

@@ -9,6 +9,10 @@ add_executable(tatara_tests tests.cpp device.cpp graph.cpp flight.cpp resolution
     animation.cpp physics.cpp)
 target_include_directories(tatara_tests PRIVATE ../engine/src)
 target_link_libraries(tatara_tests PRIVATE tatara doctest::doctest Vulkan::Headers SDL3::SDL3)
+if(TARGET player)
+    target_sources(tatara_tests PRIVATE player.cpp)
+    target_link_libraries(tatara_tests PRIVATE player)
+endif()
 add_dependencies(tatara_tests cook_fixtures)
 add_test(NAME tatara_tests COMMAND tatara_tests WORKING_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 

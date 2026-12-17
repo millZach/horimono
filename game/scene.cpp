@@ -1,9 +1,11 @@
 #include "yard.hpp"
+#include "player.hpp"
 #include <tatara/assets.hpp>
 #include <glm/gtc/constants.hpp>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 
 namespace yard {
@@ -53,14 +55,29 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
     const bool automatic = art.empty();
     if (automatic) art = siblingArt(base);
     if (name.empty())
-        name = automatic && !fs::exists(art / "cooked" / "yard.scene") ? "fixture" : "yard";
+        name = automatic && !fs::exists(art / "cooked" / "yard.scene") ? "playground" : "yard";
     if (fs::path(name).filename() != name) throw std::runtime_error("Expected a scene name, not a path");
-    auto folder = automatic && name == "fixture" ? base / "fixtures" : art / "cooked";
+    auto folder = automatic && (name == "fixture" || name == "playground") ? base / "fixtures" : art / "cooked";
     auto path = folder / (name + ".scene");
     if (!fs::exists(path)) throw std::runtime_error("Missing " + path.string() + ". Run tatara-cook first.");
     std::cout << "Loading " << path.string() << '\n';
     auto scene = tatara::loadScene(path);
-    scene.camera = [view = camera(scene, options.camera)](float) { return view; };
+    if (name == "yard" || name == "playground") {
+        auto start = std::ranges::find(scene.markers, "player-start", &tatara::Pose::name);
+        if (start == scene.markers.end()) throw std::runtime_error("Missing player-start in " + name);
+        auto model = folder / "arata.rig";
+        if (!fs::exists(model) || tatara::clipNames(model).empty()) model = base / "fixtures" / "figure.rig";
+        std::cout << "Loading " << model.string() << '\n';
+        auto rig = tatara::loadRig(scene, model);
+        auto player = std::make_shared<Player>(scene, std::move(rig), *start);
+        scene.update = [player](tatara::Frame frame) { player->update(frame); };
+        if (options.camera.empty() || options.camera == "follow") {
+            scene.followCamera = true;
+            options.camera = "follow";
+            scene.camera = [player](float) { return player->camera(); };
+        }
+    }
+    if (!scene.camera) scene.camera = [view = camera(scene, options.camera)](float) { return view; };
     lightYard(scene);
     if (!timeSet) options.settings.hours = scene.sun.hour;
     // Orient the whole time-of-day path to pass through the authored direction.

@@ -1,9 +1,21 @@
 #pragma once
 #include <tatara/controls.h>
 #include <tatara/scene.hpp>
+#include <array>
 #include <string>
+#include <string_view>
 
 namespace tatara {
+struct ViewName {
+    std::string_view argument;
+    const char* label;
+};
+inline constexpr auto viewNames = std::to_array<ViewName>({
+    {"lit", "Lit"}, {"base", "Base colour"}, {"normals", "Normals"}, {"roughness", "Roughness"},
+    {"shadow", "Shadow"}, {"ambient", "Ambient"}, {"reflection", "Reflection"}, {"motion", "Motion"}
+});
+static_assert(viewNames.size() == static_cast<size_t>(View::motion) + 1);
+
 struct Settings {
     float hours = 12;
     View view = View::lit;

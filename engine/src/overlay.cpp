@@ -72,14 +72,14 @@ void resolutionControls(VkExtent2D size, RenderScale& scale, float unit) {
 }
 
 void controls(Settings& settings, float unit) {
-    constexpr const char* names[]{"Lit", "Base colour", "Normals", "Roughness", "Shadow", "Ambient",
-                                  "Reflection", "Motion"};
+    auto label = [](void*, int i) { return viewNames[i].label; };
     int view = static_cast<int>(settings.view);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("View");
     ImGui::SameLine(91 * unit);
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::Combo("##View", &view, names, IM_ARRAYSIZE(names))) settings.view = static_cast<View>(view);
+    if (ImGui::Combo("##View", &view, label, nullptr, static_cast<int>(viewNames.size())))
+        settings.view = static_cast<View>(view);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Time");
     ImGui::SameLine(91 * unit);

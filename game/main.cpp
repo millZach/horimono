@@ -1,7 +1,6 @@
 #include "yard.hpp"
 #include <tatara/application.hpp>
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cmath>
 #include <iostream>
@@ -34,7 +33,10 @@ int main(int argc, char** argv) try {
                       << "  [--capture PNG --frames N --size WIDTHxHEIGHT --timings JSON --warmup N]\n"
                       << "  [--render-scale auto|0.5..1] [--frame-budget MS]\n"
                       << "  [--time HOURS] [--camera wide|spheres|gate|basin|blade|drum|path]\n"
-                      << "  [--view lit|base|normals|roughness|shadow|ambient|reflection|motion]\n"
+                      << "  [--view ";
+            for (auto& view : tatara::viewNames)
+                std::cout << (&view == tatara::viewNames.data() ? "" : "|") << view.argument;
+            std::cout << "]\n"
                       << "Window mode uses auto (14 ms). Captures use 1 unless a scale or budget is set.\n"
                       << "Fly with mouse, WASD, Q/E and Shift. Use [ and ] to move the sun.\n"
                       << "F1 inspector and pointer, F11 fullscreen, Esc quit.\n";
@@ -68,9 +70,9 @@ int main(int argc, char** argv) try {
             options.width = number(dimensions.substr(0, split), 1u, 16384u);
             options.height = number(dimensions.substr(split + 1), 1u, 16384u);
         } else if (arg == "--view") {
-            constexpr std::array names{"lit", "base", "normals", "roughness", "shadow", "ambient", "reflection", "motion"};
+            const auto& names = tatara::viewNames;
             auto name = value();
-            auto found = std::find(names.begin(), names.end(), name);
+            auto found = std::ranges::find(names, name, &tatara::ViewName::argument);
             if (found == names.end()) throw std::runtime_error("Unknown view: " + std::string(name));
             options.settings.view = static_cast<tatara::View>(found - names.begin());
         } else if (arg == "--selftest" && value() == "window") options.testWindow = true;

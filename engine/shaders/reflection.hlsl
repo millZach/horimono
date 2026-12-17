@@ -5,7 +5,7 @@
 float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pixel,
                        out float distance, out float3 previousDelta, out uint3 bounce) {
     RayDesc ray;
-    ray.Origin = rayOrigin(p,n,normalize(frame.eyeHours.xyz - p));
+    ray.Origin = rayOrigin(p, n, safeNormalize(frame.eyeHours.xyz - p, n));
     ray.Direction = dir;
     ray.TMin = 0;
     ray.TMax = rayLimit;
@@ -41,7 +41,9 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
     if (roughness < .105 && (frame.controls.y & Effect::filter)) {
         float3 response = indirectDiffuse(s, 1, -dir);
         response = aerial(response, dir, t) - aerial(0, dir, t);
-        bounce = f32tof16(diffuse) | (f32tof16(response) << 16);
+        float3 safeDiffuse = all(isfinite(diffuse)) ? clamp(diffuse, 0, maxHalf) : 0;
+        float3 safeResponse = all(isfinite(response)) ? clamp(response, 0, maxHalf) : 0;
+        bounce = f32tof16(safeDiffuse) | (f32tof16(safeResponse) << 16);
         diffuse = 0;
     }
     float3 color = illuminate(s, hit, -dir, sun, diffuse, pixel);
@@ -50,8 +52,10 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
         // A conductor reflects another direction. Only a ray that escapes
         // the scene sees the environment, even inside another reflection.
         float3 r = reflect(dir, s.normal);
-        float3 l = normalize(r + s.roughness * s.roughness * disk(r, sample2D(pixel, 5)));
-        color += incoming(hit, s.normal, l, -dir) * fresnel(s.albedo, dot(s.normal, -dir)) * mirror;
+        float3 l = safeNormalize(r + s.roughness * s.roughness * disk(r, sample2D(pixel, 5)), r);
+        float3 bounceSpec = incoming(hit, s.normal, l, -dir);
+        if (all(isfinite(bounceSpec)))
+            color += clamp(bounceSpec, 0, maxHalf) * fresnel(s.albedo, dot(s.normal, -dir)) * mirror;
     }
     return aerial(color, dir, t);
 }
@@ -79,26 +83,33 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
         }
     }
     float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
-    float3 normal = normalize(n.xyz);
-    float3 dir = reflect(normalize(p - frame.eyeHours.xyz), normal);
+    float3 normal = safeNormalize(n.xyz);
+    float3 view = safeNormalize(p - frame.eyeHours.xyz, -normal);
+    float3 dir = reflect(view, normal);
     float spread = max(0,n.w*n.w - .0025) * .54;
-    float3 direction = normalize(dir + spread * disk(dir, sample2D(pixel, 3)));
+    float3 direction = safeNormalize(dir + spread * disk(dir, sample2D(pixel, 3)), dir);
     float distance;
     float3 previousDelta;
     uint3 bounce;
     float3 color = traceReflection(p, normal, direction, n.w, pixel, distance, previousDelta, bounce);
     bool polished = n.w < .105;
-    if (polished) {
-        // Mirror the hit's displacement across the plane. This follows its
-        // virtual image when either the camera or the reflected mesh moves.
-        float3 virtualPoint = p + abs(distance) * normalize(p - frame.eyeHours.xyz);
-        float3 previousPoint = virtualPoint + reflect(previousDelta, normal);
-        float4 prev = mul(frame.previousVP, float4(previousPoint,1));
-        float2 uv = (pixel + .5) * frame.size.zw - frame.jitter.xy;
-        float2 velocity = .5 * prev.xy / max(.001, prev.w) + .5 - uv;
-        uint2 bits = f32tof16(velocity);
-        mirrorOut[pixel] = uint4(bits.x | (bits.y << 16), bounce);
+    if (all(isfinite(color)) && isfinite(distance)) {
+        if (polished) {
+            // Mirror the hit's displacement across the plane. This follows its
+            // virtual image when either the camera or the reflected mesh moves.
+            float3 virtualPoint = p + abs(distance) * view;
+            float3 previousPoint = virtualPoint + reflect(previousDelta, normal);
+            float4 prev = mul(frame.previousVP, float4(previousPoint,1));
+            float2 uv = (pixel + .5) * frame.size.zw - frame.jitter.xy;
+            float2 velocity = .5 * prev.xy / max(.001, prev.w) + .5 - uv;
+            velocity = all(isfinite(velocity)) ? clamp(velocity, -64, 64) : 0;
+            uint2 bits = f32tof16(velocity);
+            mirrorOut[pixel] = uint4(bits.x | (bits.y << 16), bounce);
+        }
+        // Nonzero alpha identifies a mirror and carries the signed hit distance.
+        reflectionOut[pixel] = float4(clamp(color, 0, 8), polished ? clamp(distance, -maxHalf, maxHalf) : 0);
+    } else {
+        if (polished) mirrorOut[pixel] = 0;
+        reflectionOut[pixel] = !polished && n.w >= .105 ? float4(-1, -1, -1, 0) : 0;
     }
-    // Nonzero alpha identifies a mirror and carries the signed hit distance.
-    reflectionOut[pixel] = float4(min(color, 8), polished ? distance : 0);
 }

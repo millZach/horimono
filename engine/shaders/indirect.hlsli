@@ -29,6 +29,8 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     float2 uv = a.uv*w.x + b.uv*w.y + c.uv*w.z;
     float3 tint = unpackTint(a.tint)*w.x + unpackTint(b.tint)*w.y + unpackTint(c.tint)*w.z;
     float3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
+    if (!isfinite(dot(n, n)) || dot(n, n) <= 1e-12)
+        n = cross(b.position - a.position, c.position - a.position);
     float4 t = a.tangent*w.x + b.tangent*w.y + c.tangent*w.z;
     transformBasis((float3x3)obj.transform, n, t);
     Material mat = materials[a.material];
@@ -37,7 +39,8 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     if (mat.emissiveMap != 0xffffffffu) glow = sampleHit(mat.emissiveMap, uv, lod);
     Surface s = evaluate(mat, tint, n, t, sampleHit(mat.albedoMap, uv, lod),
         sampleHit(mat.normalMap, uv, lod), sampleHit(mat.surfaceMap, uv, lod), glow);
-    if (mat.doubleSided && dot(n, dir) > 0) s.normal = -s.normal;
+    float3 geo = safeNormalize(n, s.normal);
+    if (mat.doubleSided && dot(geo, dir) > 0) s.normal = -s.normal;
     return s;
 #else
     return evaluate(mat, tint, n, t,
@@ -65,14 +68,15 @@ float footprint(float t, float spread) {
 float4 previousLight(float3 at, float3 n, bool skinned) {
     if (!frame.controls.w || !(frame.controls.y & Effect::filter) || dot(frame.eyeHours.xyz - at, n) <= 0) return 0;
     float4 clip = mul(frame.previousVP, float4(at, 1));
-    if (clip.w <= 0 || any(abs(clip.xy) >= clip.w)) return 0;
+    if (!all(isfinite(clip)) || clip.w <= 0 || any(abs(clip.xy) >= clip.w)) return 0;
     uint2 size;
     previousIndirect.GetDimensions(size.x, size.y);
     float2 uv = .5 * clip.xy / clip.w + .5;
     float2 edge = .5 / float2(size);
     float4 sample = previousIndirect.SampleLevel(repeatSampler, clamp(uv, edge, 1-edge), 0);
+    if (!all(isfinite(sample))) return 0;
     float expected = skinned ? -clip.w : clip.w;
-    return abs(sample.w - expected) < .008 * clip.w ? float4(sample.rgb, 1) : 0;
+    return abs(sample.w - expected) < .008 * clip.w ? float4(clamp(sample.rgb, 0, maxHalf), 1) : 0;
 }
 
 // Small emitters are also sampled explicitly. Use the balance between

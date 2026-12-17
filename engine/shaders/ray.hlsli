@@ -20,7 +20,7 @@ float2 sample2D(uint2 p, uint salt) {
 }
 
 float3 disk(float3 n, float2 sampleUV) {
-    float3 x = normalize(cross(abs(n.y) > .99 ? float3(0,0,1) : float3(0,1,0), n));
+    float3 x = safeNormalize(cross(abs(n.y) > .99 ? float3(0,0,1) : float3(0,1,0), n), float3(1,0,0));
     float sine, cosine;
     sincos(2 * PI * sampleUV.y, sine, cosine);
     return sqrt(sampleUV.x) * (x * cosine + cross(n, x) * sine);
@@ -60,6 +60,9 @@ bool covered(uint instance, uint primitive, float2 bary) {
 #endif
 
 Hit trace(RayDesc ray, uint flags) {
+    if (!all(isfinite(ray.Origin)) || !all(isfinite(ray.Direction)) || dot(ray.Direction, ray.Direction) <= 1e-12 ||
+        !isfinite(ray.TMin) || !isfinite(ray.TMax) || ray.TMin < 0 || ray.TMax < ray.TMin)
+        return (Hit)0;
 #ifdef TATARA_COOKED
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene, flags, 0xff, ray);

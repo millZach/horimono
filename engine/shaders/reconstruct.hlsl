@@ -9,6 +9,7 @@ float3 accumulate(int2 cell, int2 pixel, float3 value, out uint age) {
     age = 0;
     if (frame.controls.w == 0 || (frame.controls.y & Effect::filter) == 0) return value;
     float3 motion = motionMap[pixel].xyz;
+    if (!all(isfinite(motion))) return value;
     uint2 dimensions;
     previousIndirect.GetDimensions(dimensions.x, dimensions.y);
     float2 uv = (cell + .5) / ceil(frame.size.xy * .5) + motion.xy;
@@ -16,6 +17,7 @@ float3 accumulate(int2 cell, int2 pixel, float3 value, out uint age) {
     // Its zero-mean cycle shares samples on flat surfaces, never across depth steps.
     float2 phase = float2(frame.controls.x & 1, (frame.controls.x >> 1) & 1) - .5;
     float2 previous = uv * float2(dimensions) - .5 + phase * .42;
+    if (!all(isfinite(previous))) return value;
     int2 corner = int2(floor(previous));
     float2 f = frac(previous);
     float3 total = 0;
@@ -25,24 +27,29 @@ float3 accumulate(int2 cell, int2 pixel, float3 value, out uint age) {
     [unroll] for (int y = 0; y <= 1; ++y) {
         [unroll] for (int x = 0; x <= 1; ++x) {
             int2 q = corner + int2(x,y);
+            bool inBounds = !any(q < 0) && !any(q >= int2(dimensions));
             float4 old = previousIndirect[clamp(q, 0, int2(dimensions)-1)];
             float w = (x ? f.x : 1-f.x) * (y ? f.y : 1-f.y);
             uint bits = f32tof16(old.w);
             float z = f16tof32((bits & ~7u) | 4u);
-            if (abs(z - motion.z) > tolerance || old.w == 0 || any(q < 0) || any(q >= int2(dimensions))) w = 0;
-            total += old.rgb * w;
-            ages += (bits & 7u) * w;
-            weight += w;
+            bool ok = inBounds && all(isfinite(old)) && old.w != 0 && isfinite(z) &&
+                      abs(z - motion.z) <= tolerance && w > 0;
+            if (ok) {
+                total += old.rgb * w;
+                ages += (bits & 7u) * w;
+                weight += w;
+            }
         }
     }
-    if (weight < .1) return value;
+    if (weight < .1 || !all(isfinite(total))) return value;
     float travel = length(motion.xy * frame.size.xy);
     // A newly exposed wall has one sample no matter how long the game
     // has run. Average its first frames before trusting its history.
     age = min(7u, 1u + uint(round(ages / weight)));
     float blend = max(frame.jitter.z, .035 + .065 * saturate(travel*.25));
     if (age < 7) blend = max(blend, 1.0 / (age+1));
-    return lerp(total / weight, value, blend);
+    float3 blended = lerp(total / weight, value, blend);
+    return all(isfinite(blended)) ? blended : value;
 }
 
 // Denoise before updating history, so a newly revealed surface already
@@ -54,7 +61,7 @@ struct Tap {
 };
 groupshared Tap tile[16][16];
 
-float3 reconstruct(uint2 coord, Tap center) {
+float3 reconstruct(uint2 coord, Tap center, out bool valid) {
     float3 sum = 0;
     float weight = 0;
     float tolerance = .008 + abs(center.light.w) * .004;
@@ -65,12 +72,15 @@ float3 reconstruct(uint2 coord, Tap center) {
             float plane = dot(sample.position - center.position, center.normal) / tolerance;
             float w = align * align;
             w = w * w * w * w * exp2(-.04 * (x*x + y*y) - plane * plane);
-            if (center.light.w * sample.light.w <= 0) w = 0;
-            sum += sample.light.rgb * w;
-            weight += w;
+            bool ok = center.light.w * sample.light.w > 0 && isfinite(w) && w > 0;
+            if (ok) {
+                sum += sample.light.rgb * w;
+                weight += w;
+            }
         }
     }
-    return sum / max(.001, weight);
+    valid = weight > 0 && all(isfinite(sum));
+    return valid ? sum / max(.001, weight) : 0;
 }
 
 [numthreads(8,8,1)]
@@ -84,6 +94,11 @@ void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThread
         tap.light = bounceMap[cell];
         tap.normal = normalMap[pixel].xyz;
         tap.position = tap.light.w == 0 ? 0 : worldPoint((pixel + .5) * frame.size.zw, depthMap[pixel]);
+        if (!all(isfinite(tap.light)) || !all(isfinite(tap.normal)) || !all(isfinite(tap.position))) {
+            tap.light = 0;
+            tap.normal = 0;
+            tap.position = 0;
+        }
         tile[thread.y + offset.y][thread.x + offset.x] = tap;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -92,12 +107,20 @@ void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThread
     Tap center = tile[coord.y][coord.x];
     float4 result = center.light;
     if (result.w != 0 && (frame.controls.y & Effect::filter)) {
-        float3 light = reconstruct(coord, center);
-        uint age;
-        result.rgb = accumulate(id.xy, indirectPixel(id.xy), light, age);
-        // Three low bits in the half-depth hold age. The remaining seven
-        // fraction bits give <0.4% midpoint error for a 2.5% depth test.
-        result.w = f16tof32((f32tof16(result.w) & ~7u) | age);
+        bool valid;
+        float3 light = reconstruct(coord, center, valid);
+        if (valid) {
+            uint age;
+            float3 accumulated = accumulate(id.xy, indirectPixel(id.xy), light, age);
+            // Three low bits in the half-depth hold age. The remaining seven
+            // fraction bits give <0.4% midpoint error for a 2.5% depth test.
+            float clampedZ = clamp(result.w, -maxHalf, maxHalf);
+            result = float4(clamp(accumulated, 0, maxHalf), f16tof32((f32tof16(clampedZ) & ~7u) | age));
+        } else {
+            result = 0;
+        }
+    } else if (result.w != 0) {
+        result = float4(clamp(result.rgb, 0, maxHalf), clamp(result.w, -maxHalf, maxHalf));
     }
-    indirectOut[id.xy] = result;
+    indirectOut[id.xy] = all(isfinite(result)) ? result : 0;
 }

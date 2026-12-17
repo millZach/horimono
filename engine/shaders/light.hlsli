@@ -7,7 +7,7 @@ float3 fresnel(float3 f0, float cosine) {
 
 // Cook-Torrance with GGX distribution and height-correlated Smith visibility.
 float3 brdf(Surface s, float3 v, float3 l) {
-    float3 n = s.normal, h = normalize(v + l);
+    float3 n = s.normal, h = safeNormalize(v + l, n);
     // Thin, double-sided surfaces transmit a diffuse fraction into the
     // opposite hemisphere. Opaque surfaces have zero transmission.
     if (s.transmission > 0 && dot(n,v) < 0) n = -n;
@@ -72,8 +72,8 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
                 float3 n = dot(s.normal,l) < 0 ? -s.normal : s.normal;
                 float3 origin = rayOrigin(p,n,v);
                 float3 span = .4 * frame.intensity[i].w * disk(l, sample2D(pixel, 4+i));
-                if (occluded(origin, normalize(delta + span), reach)) visible -= .5;
-                if (occluded(origin, normalize(delta - span), reach)) visible -= .5;
+                if (occluded(origin, safeNormalize(delta + span, l), reach)) visible -= .5;
+                if (occluded(origin, safeNormalize(delta - span, l), reach)) visible -= .5;
             }
             sum += visible * unshadowed;
         }

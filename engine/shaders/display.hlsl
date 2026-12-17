@@ -5,7 +5,7 @@
 [[vk::binding(26)]] Texture2D<float4> bloom;
 
 float3 tonemap(float3 x) {
-    return pbrNeutral(max(0, x) * frame.jitter.w);
+    return pbrNeutral(all(isfinite(x)) ? clamp(x, 0, maxHalf) * frame.jitter.w : 0);
 }
 
 float3 encodeSRGB(float3 x) {

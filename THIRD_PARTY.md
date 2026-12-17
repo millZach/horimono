@@ -17,6 +17,11 @@ Package archives include the port notices under `licenses/`.
 | [doctest](https://github.com/doctest/doctest) (tests) | 2.5.3 | MIT |
 | [stb](https://github.com/nothings/stb/tree/2c980bb59875b0d32144a71867fbdebb2f77cd20) | 2026-08-02 | MIT or public domain |
 | [JSON for Modern C++](https://github.com/nlohmann/json) | 3.12.0#2 | MIT |
+| [cgltf](https://github.com/jkuhlmann/cgltf/tree/v1.15) (cooker) | 1.15 | MIT |
+| [DirectXTex](https://github.com/microsoft/DirectXTex/tree/may2026) (CPU texture compression) | 2026-05-07 | MIT |
+| [DirectXMath](https://github.com/microsoft/DirectXMath/tree/jun2026) (DirectXTex) | 2026-06-12 | MIT |
+| [DirectX headers](https://github.com/microsoft/DirectX-Headers/tree/v1.619.5) (Linux, DirectXTex) | 1.619.5 | MIT |
+| [xxHash](https://github.com/Cyan4973/xxHash/tree/v0.8.4) (cooker cache keys) | 0.8.4 | BSD-2-Clause |
 | [vcpkg](https://github.com/microsoft/vcpkg) (build only) | 2026.10.16, tool 2026-09-26, vcpkg-cmake 2025-08-07, vcpkg-cmake-config 2026-07-21 | MIT |
 
 ProggyForever Regular minimal is Copyright (c) 2026 Disco Hello and Copyright (c) 2019, 2023 Tristan Grimmer.

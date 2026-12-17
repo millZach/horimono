@@ -127,11 +127,13 @@ Clip importClip(Bytes glb, const Skeleton& skeleton) {
     // complete named joint tree is still required, even for sparse keys.
     if (data->skins_count) match(skeleton, bindPose(*data).skeleton);
     std::map<const cgltf_node*, size_t> joints;
+    std::set<uint32_t> assigned;
     auto visit = [&](auto& self, const cgltf_node* node, uint32_t parent) -> void {
         std::string name = node->name ? node->name : "";
         auto it = std::ranges::find(skeleton, name, &Joint::name);
         require(it != skeleton.end() && it->parent == parent, "Clip joint does not match skeleton: " + name);
         auto i = static_cast<uint32_t>(it - skeleton.begin());
+        require(assigned.insert(i).second, "Duplicate clip joint: " + name);
         joints.emplace(node, i);
         for (auto child : std::span(node->children, node->children_count)) self(self, child, i);
     };

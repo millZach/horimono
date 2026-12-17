@@ -171,6 +171,18 @@ class Cooker(unittest.TestCase):
                    lambda doc, _: next(n for n in doc["nodes"] if n["name"] == "hips").update(name="wrong"))
         self.cook("walk.glb", "does not match skeleton")
 
+    def test_clip_without_skin_must_name_each_joint_once(self):
+        def duplicate(doc, _):
+            next(n for n in doc["nodes"] if n["name"] == "elbow.L")["name"] = "forearm.L"
+
+        self.character()
+        path = self.source / "anim/figure/walk.glb"
+        change_glb(path, lambda doc, _: doc.pop("skins"))
+        self.cook()
+        # A repeated sibling has a valid name, parent and total node count.
+        change_glb(path, duplicate)
+        self.cook("walk.glb", "Duplicate clip joint", "forearm.L")
+
     def test_wind_type(self):
         def change(doc, _):
             attrs = doc["meshes"][0]["primitives"][0]["attributes"]

@@ -91,6 +91,23 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     lastFrame.GetDimensions(dimensions.x, dimensions.y);
     float2 texel = 1.0 / float2(dimensions);
     float2 historyUV = withinImage(prevUV, texel);
+#ifdef TATARA_COOKED
+    // The outer taps of the Catmull-Rom filter can carry a silhouette
+    // into the background even when the centre sample is clear. Check
+    // signed coverage across its full 4x4 footprint before mixing colours.
+    bool mixed = false;
+    [unroll] for (int y = -1; y <= 1; y += 2) {
+        [unroll] for (int x = -1; x <= 1; x += 2) {
+            float2 tap = withinImage(historyUV + float2(x,y) * texel, texel);
+            float4 z = lastFrame.GatherAlpha(repeatSampler, tap);
+            mixed |= any((z < 0) != skinned);
+        }
+    }
+    if (mixed) {
+        resolvedOut[pixel] = current;
+        return;
+    }
+#endif
     float4 history = lastFrame.SampleLevel(repeatSampler, historyUV, 0);
     float3 low = current.rgb, high = current.rgb;
     float3 mean = 0, squares = 0;
@@ -119,17 +136,11 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     prior = clamp(prior, low, high);
     float weight = max(1.0 / (frame.controls.x + 1), lerp(.042, .19, moving));
     float tolerance = .025 * max(1, motion.z);
-    // A walking figure can uncover a stationary background. Reject only
-    // changes of coverage by a skinned surface here: ordinary subpixel
-    // edges (leaves, wires) rely on accumulating the jittered samples.
-    if (skinned != (history.w < 0)) {
-        weight = 1;
-    } else if (travel > .035 && abs(abs(history.w) - motion.z) > tolerance) {
+    if (travel > .035 && abs(abs(history.w) - motion.z) > tolerance) {
         // Bilinear depth straddles silhouettes. Only treat the surface as
         // newly revealed if none of the four underlying samples match.
         float4 depths = lastFrame.GatherAlpha(repeatSampler, historyUV);
-        bool mixed = any((depths < 0) != skinned);
-        weight = !mixed && any(abs(abs(depths) - motion.z) <= tolerance) ? .42 : 1;
+        weight = any(abs(abs(depths) - motion.z) <= tolerance) ? .42 : 1;
         // Newly exposed pixels have no temporal coverage. Reconstruct
         // their unjittered location from this frame instead.
         float2 centered = withinImage(uv + frame.jitter.xy, frame.size.zw);

@@ -1,5 +1,5 @@
 # Usage: python tools/perf.py
-"""Run the uncapped 1080p path in the release build. Keep the untrimmed samples."""
+"""Measure the uncapped release path at both output sizes by day and night."""
 import json
 import math
 import os
@@ -20,33 +20,49 @@ def distribution(values):
             ordered[math.ceil(.99 * count) - 1], ordered[-1])
 
 
-def main():
-    OUT.mkdir(parents=True, exist_ok=True)
-    log = OUT / "timings.json"
-    subprocess.run([EXE, "--capture", OUT / "path.png", "--camera", "path",
-                    "--size", "1920x1080", "--time", "12", "--warmup", "60",
+def measure(width, height, hour):
+    size = f"{width}x{height}"
+    folder = OUT / f"{size}-{hour}"
+    folder.mkdir(parents=True, exist_ok=True)
+    log = folder / "timings.json"
+    print(f"\n{size} at {hour}:00, auto, all effects on, 60 warm-up + 600 measured, no frame cap", flush=True)
+    subprocess.run([EXE, "--capture", folder / "path.png", "--camera", "path",
+                    "--size", size, "--time", str(hour), "--render-scale", "auto", "--warmup", "60",
                     "--frames", "600", "--timings", log], check=True)
     data = json.loads(log.read_text())
     frames = data["frames"]
     if (len(frames) != 600 or data["warmup"] != 60 or data["camera"] != "path"
-            or (data["width"], data["height"]) != (1920, 1080)
+            or (data["width"], data["height"], data["hours"]) != (width, height, hour)
+            or data["render_scale"] != "auto" or data["frame_budget_ms"] != 14
             or not all(data["effects"][k] for k in ("shadows", "ambient", "reflections", "filter"))
-            or not all(0 < s["gpu_ms"] and 0 < s["frame_ms"] and 0 < s["cpu_ms"] for s in frames)):
+            or not all(0 < s[k] < math.inf for k in ("gpu_ms", "frame_ms", "cpu_ms") for s in frames)):
         sys.exit("Incomplete measurement")
+    sizes = sorted({(s["render_width"], s["render_height"]) for s in frames})
     print(f'{data["gpu"]} / {data["driver"]} / peak {data["peak_graphics_bytes"] / 2**20:.1f} MiB')
-    print("1920x1080, all effects on, 60 warm-up + 600 measured, no frame cap")
+    print("Render sizes " + ", ".join(f"{w}x{h}" for w, h in sizes))
     print(f'{"ms":<16}{"mean":>9}{"median":>9}{"p99":>9}{"max":>9}')
     for title in ("Frame", "CPU", "GPU"):
         values = distribution(s[title.lower() + "_ms"] for s in frames)
         print(f'{title:<16}' + ''.join(f'{v:9.3f}' for v in values))
-    for name in frames[0]["gpu_pass_ms"]:
-        average = statistics.fmean(s["gpu_pass_ms"][name] for s in frames)
+    # A frame at native size has no separate tone mapping pass.
+    for name in sorted({k for s in frames for k in s["gpu_pass_ms"]}):
+        average = statistics.fmean(s["gpu_pass_ms"].get(name, 0) for s in frames)
         print(f'  {name:<14}{average:9.3f}')
     average, _, p99, slowest = distribution(s["frame_ms"] for s in frames)
     print(f"{1000 / average:.1f} fps, samples in {log}")
-    if average > 13.3 or p99 > 16.6 or slowest > 25:
-        sys.exit("FAIL (frame mean <= 13.3, p99 <= 16.6, max <= 25 ms)")
-    print("PASS (frame mean <= 13.3, p99 <= 16.6, max <= 25 ms)")
+    passed = average <= 13.3 and p99 <= 16.6 and slowest <= 25
+    print(("PASS" if passed else "FAIL") + " (frame mean <= 13.3, p99 <= 16.6, max <= 25 ms)")
+    return passed
+
+
+def main():
+    failed = []
+    for width, height in ((1920, 1080), (2560, 1600)):
+        for hour in (12, 22):
+            if not measure(width, height, hour):
+                failed.append(f"{width}x{height} at {hour}:00")
+    if failed:
+        sys.exit("Over limit for " + ", ".join(failed))
 
 
 if __name__ == "__main__":

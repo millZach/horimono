@@ -26,18 +26,18 @@ float3 disk(float3 n, float2 sampleUV) {
     return sqrt(sampleUV.x) * (x * cosine + cross(n, x) * sine);
 }
 
-float offsetFor(float3 p) {
+float offsetFor(float3 p, float baseBias = .00125) {
     // Reversed depth makes the position error proportional to coordinate
     // magnitude. A squared-distance bias would detach far shadows by metres.
     float3 scale = max(abs(p), abs(frame.eyeHours.xyz));
-    return .00125 + .000002 * max(scale.x, max(scale.y, scale.z));
+    return baseBias + .000002 * max(scale.x, max(scale.y, scale.z));
 }
 
 // At an inside corner even a small normal offset can cross the adjacent
 // wall. Pull back along the known clear incident segment as well. Keep
 // TMin at zero so a nearby second wall cannot fall in a blind interval.
-float3 rayOrigin(float3 p, float3 n, float3 toSource) {
-    return p + (n + .5 * toSource) * offsetFor(p);
+float3 rayOrigin(float3 p, float3 n, float3 toSource, float baseBias = .00125) {
+    return p + (n + .5 * toSource) * offsetFor(p, baseBias);
 }
 
 struct Hit {

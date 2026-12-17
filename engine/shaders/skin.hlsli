@@ -1,0 +1,137 @@
+#pragma once
+// Shared Christensen-Burley separable diffusion and dual-lobe GGX helpers for skin.
+#ifdef TATARA_COOKED
+[[vk::binding(39)]] StructuredBuffer<float4> skinLut;
+[[vk::binding(41)]] Texture2D<float4> skinDMap;
+[[vk::binding(43)]] Texture2D<float4> skinXMap;
+[[vk::binding(45)]] Texture2D<float4> skinSharpMap;
+
+static const uint SKIN_GGX_BASE = 514u;
+static const uint SKIN_EBAR_BASE = 514u + 4096u;
+
+float3 skinBurleyD(int profile) {
+    if (profile == Profile::skinFine) return float3(0.001350, 0.000420, 0.000180);
+    if (profile == Profile::skin) return float3(0.001600, 0.000500, 0.000220);
+    return float3(0.000560, 0.000560, 0.000560); // eyeGlobe sclera
+}
+
+float skinScatterWeight(int profile) {
+    if (profile == Profile::skinFine) return 0.35;
+    if (profile == Profile::skin) return 0.38;
+    return 0.072; // eyeGlobe sclera
+}
+
+void skinBurleyWeights1D(float dpx, out float w[7]) {
+    float x = clamp(dpx, 0.0, 4.0) * 64.0;
+    uint i0 = min(255u, uint(x));
+    uint i1 = i0 + 1u;
+    float f = x - float(i0);
+    float4 a = lerp(skinLut[i0 * 2u], skinLut[i1 * 2u], f);
+    float4 b = lerp(skinLut[i0 * 2u + 1u], skinLut[i1 * 2u + 1u], f);
+    w[0] = a.x; w[1] = a.y; w[2] = a.z; w[3] = a.w;
+    w[4] = b.x; w[5] = b.y; w[6] = b.z;
+}
+
+void skinBurleyWeightsRGB(float3 dpx, out float3 w[7]) {
+    float wr[7], wg[7], wb[7];
+    skinBurleyWeights1D(dpx.r, wr);
+    skinBurleyWeights1D(dpx.g, wg);
+    skinBurleyWeights1D(dpx.b, wb);
+    [unroll] for (int i = 0; i < 7; ++i) w[i] = float3(wr[i], wg[i], wb[i]);
+}
+
+void skinDirAlbedo(float mu, float roughness, float f0, out float e1, out float e2, out float e, out float ebar) {
+    float fr = saturate(roughness) * 63.0;
+    float fm = saturate(mu) * 63.0;
+    uint r0 = min(62u, uint(fr)), r1 = r0 + 1u;
+    uint m0 = min(62u, uint(fm)), m1 = m0 + 1u;
+    float tr = fr - float(r0), tm = fm - float(m0);
+    float4 v00 = skinLut[SKIN_GGX_BASE + r0 * 64u + m0];
+    float4 v01 = skinLut[SKIN_GGX_BASE + r0 * 64u + m1];
+    float4 v10 = skinLut[SKIN_GGX_BASE + r1 * 64u + m0];
+    float4 v11 = skinLut[SKIN_GGX_BASE + r1 * 64u + m1];
+    float4 v = lerp(lerp(v00, v01, tm), lerp(v10, v11, tm), tr);
+    e1 = f0 * v.x + v.y;
+    e2 = f0 * v.z + v.w;
+    e = 0.65 * e1 + 0.35 * e2;
+    float2 ab = lerp(skinLut[SKIN_EBAR_BASE + r0].xy, skinLut[SKIN_EBAR_BASE + r1].xy, tr);
+    ebar = f0 * ab.x + ab.y;
+}
+
+float skinDualGGX(float3 n, float3 v, float3 l, float r, float f0) {
+    float nv = max(.001, dot(n, v));
+    float nl = saturate(dot(n, l));
+    float3 hVec = v + l;
+    float hLen2 = dot(hVec, hVec);
+    if (nl <= 0 || hLen2 < 1e-8) return 0;
+    float3 h = hVec * rsqrt(hLen2);
+    float nh = saturate(dot(n, h));
+    float vh = saturate(dot(v, h));
+    float k = 1 - vh;
+    float k2 = k * k;
+    float F = f0 + (1 - f0) * (k2 * k2 * k);
+
+    float r1 = max(.26, .90 * r);
+    float r2 = min(1.0, sqrt(r * r + .24));
+    float a1 = r1 * r1; a1 *= a1;
+    float a2 = r2 * r2; a2 *= a2;
+    float q1 = nh * nh * (a1 - 1) + 1;
+    float q2 = nh * nh * (a2 - 1) + 1;
+    float d1 = a1 / (PI * q1 * q1);
+    float d2 = a2 / (PI * q2 * q2);
+    float v1 = .5 / max(1e-5, nl * sqrt(nv * nv * (1 - a1) + a1) + nv * sqrt(nl * nl * (1 - a1) + a1));
+    float v2 = .5 / max(1e-5, nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2));
+    return F * (0.65 * d1 * v1 + 0.35 * d2 * v2);
+}
+
+// 13-tap separable Christensen-Burley gather with profile, geometric-normal and
+// tangent-plane depth gating plus intervening-sample discontinuity rejection.
+float3 skinBurleyAxis(Texture2D<float4> src, int2 pixel, int2 axis, int profile, float3 P, float3 Gp, float viewZ) {
+    float3 center = src[pixel].rgb;
+    float3 dpx = skinBurleyD(profile) * (frame.projInfo.x / max(0.05, viewZ));
+    if (max(dpx.r, max(dpx.g, dpx.b)) < 0.02) return center;
+
+    float3 w[7];
+    skinBurleyWeightsRGB(dpx, w);
+    float3 sum = center * w[0];
+    float3 total = w[0];
+    int2 limit = int2(frame.size.xy) - 1;
+    float sigma = max(0.0012, 1.8 * viewZ / max(1.0, frame.projInfo.x));
+    static const int offsets[6] = {1, 2, 3, 5, 8, 12};
+
+    [unroll] for (int dir = -1; dir <= 1; dir += 2) {
+        int prevOff = 0;
+        [loop] for (int k = 0; k < 6; ++k) {
+            float3 wk = w[k + 1];
+            if (max(wk.r, max(wk.g, wk.b)) < 1e-4) break;
+            int off = offsets[k];
+            // On sparse jumps (3->5, 5->8, 8->12), probe the midpoint so thin
+            // hair strands or finger gaps cannot be bridged across.
+            if (off - prevOff > 1) {
+                int midOff = (off + prevOff) / 2;
+                int2 mq = pixel + axis * (dir * midOff);
+                if (any(mq < 0) || any(mq > limit)) break;
+                if (depthMap[mq] == 0 || surfaceProfile(motionMap[mq].w) != profile) break;
+            }
+            int2 q = pixel + axis * (dir * off);
+            if (any(q < 0) || any(q > limit)) break;
+            float dq = depthMap[q];
+            if (dq == 0 || surfaceProfile(motionMap[q].w) != profile) break;
+            float3 Q = worldPoint((q + .5) * frame.size.zw, dq);
+            float3 Gq = isSkinProfile(profile)
+                      ? decodeOctUnorm(float2(baseMap[q].a, opticsMap[q].x))
+                      : normalize(normalMap[q].xyz);
+            float3 delta = Q - P;
+            float h = max(abs(dot(delta, Gp)), abs(dot(delta, Gq)));
+            if (h > 4.0 * sigma) break;
+            float ng = smoothstep(0.05, 0.65, dot(Gp, Gq));
+            if (ng <= 0.001) break;
+            float gate = ng * exp2(-(h / sigma) * (h / sigma));
+            sum += src[q].rgb * (wk * gate);
+            total += wk * gate;
+            prevOff = off;
+        }
+    }
+    return sum / max(total, 1e-6);
+}
+#endif

@@ -19,6 +19,8 @@ struct Frame {
     float4 intensity[12]; // radiant intensity, emitter radius
     uint4 sources[3]; // owning instances, four per vector
     float4 air; // linear colour, number of distance stops
+    float4 projInfo; // fy_px, fx_px, nearPlane, windTime
+    uint4 clearBounds; // minX, minY, maxX, maxY (empty when minX >= maxX)
 };
 struct Vertex {
     float3 position;
@@ -52,6 +54,8 @@ struct Surface {
     float roughness, metallic, emission, reflectance, transmission;
 #ifdef TATARA_COOKED
     float4 glow; // RGB emissive radiance, material occlusion
+    int profile;
+    float3 geoNormal;
 #endif
 };
 [[vk::binding(0)]] ConstantBuffer<Frame> frame;
@@ -98,6 +102,51 @@ float3 worldRay(float2 uv) {
     return mul(frame.inverseVP, float4(uv * 2 - 1, 0, 1)).xyz;
 }
 
+float2 signNotZero(float2 v) {
+    return float2(v.x >= 0 ? 1 : -1, v.y >= 0 ? 1 : -1);
+}
+
+float2 encodeOct(float3 n) {
+    float invL1 = 1.0 / max(1e-7, abs(n.x) + abs(n.y) + abs(n.z));
+    float2 p = n.xy * invL1;
+    if (n.z < 0) p = (1 - abs(p.yx)) * signNotZero(p);
+    return p;
+}
+
+float3 decodeOct(float2 e) {
+    float3 n = float3(e.x, e.y, 1 - abs(e.x) - abs(e.y));
+    if (n.z < 0) n.xy = (1 - abs(n.yx)) * signNotZero(n.xy);
+    return normalize(n);
+}
+
+float2 encodeOctUnorm(float3 n) {
+    return saturate(encodeOct(n) * .5 + .5);
+}
+
+float3 decodeOctUnorm(float2 e) {
+    return decodeOct(e * 2 - 1);
+}
+
+int surfaceProfile(float motionW) {
+    return motionW < -.5 ? int(round(motionW)) : Profile::ordinary;
+}
+
+bool isSkinProfile(int profile) {
+    return profile == Profile::skinFine || profile == Profile::skin;
+}
+
+int materialProfile(uint flags) {
+    uint kind = flags & MaterialFlag::kindMask;
+    if (kind == SurfaceKind::skinFine) return Profile::skinFine;
+    if (kind == SurfaceKind::skin) return Profile::skin;
+    if (kind == SurfaceKind::eyeGlobe) return Profile::eyeGlobe;
+    if (kind == SurfaceKind::hair) return Profile::hair;
+    if (kind == SurfaceKind::hairShort) return Profile::hairShort;
+    if (kind == SurfaceKind::cloth) return Profile::cloth;
+    if (kind == SurfaceKind::clothThin) return Profile::clothThin;
+    return Profile::ordinary;
+}
+
 Surface loadSurface(int2 pixel) {
     float4 base = baseMap[pixel], normal = normalMap[pixel];
     Surface s;
@@ -106,11 +155,20 @@ Surface loadSurface(int2 pixel) {
     s.normal = normalize(normal.xyz);
     s.roughness = normal.w;
     s.emission = motionMap[pixel].w;
-#ifdef TATARA_COOKED
-    s.glow = emissionMap[pixel];
-#endif
     s.reflectance = opticsMap[pixel].x;
     s.transmission = opticsMap[pixel].y;
+#ifdef TATARA_COOKED
+    s.glow = emissionMap[pixel];
+    s.profile = surfaceProfile(s.emission);
+    s.geoNormal = s.normal;
+    if (s.profile < 0) s.emission = 0;
+    if (isSkinProfile(s.profile)) {
+        s.geoNormal = decodeOctUnorm(float2(base.a, s.reflectance));
+        s.metallic = 0;
+        s.reflectance = s.profile == Profile::skinFine ? 0.03612116 : 0.03096099;
+        s.transmission = 0;
+    }
+#endif
     return s;
 }
 
@@ -142,6 +200,8 @@ Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, flo
     s.roughness = clamp(mat.roughness * orm.g, .036, 1.0);
     s.metallic = saturate(mat.metallic * orm.b);
     s.glow = float4(mat.emissiveColor * emissive, lerp(1, orm.r, mat.occlusionStrength));
+    s.profile = materialProfile(mat.flags);
+    s.geoNormal = normal;
 #else
     s.albedo = saturate(mat.color.rgb * tint * (2 * base));
     s.roughness = clamp(mat.roughness * (2 * orm.x), 0.036, 1.0);

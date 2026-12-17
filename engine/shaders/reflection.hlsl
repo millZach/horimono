@@ -62,17 +62,27 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     if (any(pixel >= frame.size.xy)) return;
     float depth = depthMap[pixel];
     float4 n = normalMap[pixel];
-    if (depth == 0 || (frame.controls.y & Effect::reflections) == 0 || n.w >= .65) {
+    bool skin = false;
+#ifdef TATARA_COOKED
+    skin = isSkinProfile(surfaceProfile(motionMap[pixel].w));
+#endif
+    float rTrace = skin ? max(.26, n.w) : n.w;
+    if (depth == 0 || (frame.controls.y & Effect::reflections) == 0 || rTrace >= .65) {
         reflectionOut[pixel] = 0;
         return;
     }
     // Smooth mirrors need a ray at every pixel. Broad lobes already
     // gather nearby rays. Reuse the 2x2 representative only when the
     // filter has a strong matching tap, tracing creases at full rate.
-    if (n.w >= .26 && (frame.controls.y & Effect::filter)) {
+    if (rTrace >= .26 && (frame.controls.y & Effect::filter)) {
         int2 q = indirectPixel(pixel / 2);
         float4 other = normalMap[q];
-        if (any(q != pixel) && other.w < .65 && abs(n.w - other.w) < .06 &&
+        bool otherSkin = false;
+#ifdef TATARA_COOKED
+        otherSkin = isSkinProfile(surfaceProfile(motionMap[q].w));
+#endif
+        float otherR = otherSkin ? max(.26, other.w) : other.w;
+        if (any(q != pixel) && otherSkin == skin && otherR < .65 && abs(rTrace - otherR) < .06 &&
             dot(n.xyz, other.xyz) > .985 && abs(depth - depthMap[q]) < .00016) {
             reflectionOut[pixel] = float4(-1,-1,-1,0);
             return;
@@ -81,13 +91,13 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
     float3 normal = normalize(n.xyz);
     float3 dir = reflect(normalize(p - frame.eyeHours.xyz), normal);
-    float spread = max(0,n.w*n.w - .0025) * .54;
+    float spread = max(0, rTrace*rTrace - .0025) * .54;
     float3 direction = normalize(dir + spread * disk(dir, sample2D(pixel, 3)));
     float distance;
     float3 previousDelta;
     uint3 bounce;
-    float3 color = traceReflection(p, normal, direction, n.w, pixel, distance, previousDelta, bounce);
-    bool polished = n.w < .105;
+    float3 color = traceReflection(p, normal, direction, rTrace, pixel, distance, previousDelta, bounce);
+    bool polished = !skin && rTrace < .105;
     if (polished) {
         // Mirror the hit's displacement across the plane. This follows its
         // virtual image when either the camera or the reflected mesh moves.

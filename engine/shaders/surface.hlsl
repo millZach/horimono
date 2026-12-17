@@ -10,6 +10,9 @@ struct Varyings {
     float4 tangent : TANGENT;
     float2 uv : TEXCOORD;
     float3 tint : COLOR;
+#ifdef TATARA_COOKED
+    float3 worldPos : WORLDPOS;
+#endif
     nointerpolation uint material : MATERIAL;
 };
 
@@ -17,9 +20,11 @@ Varyings surfaceVS(uint id : SV_VertexID) {
     Vertex v = vertices[id];
     Object obj = objects[draw.index];
     float4 p = float4(v.position, 1);
+    float4 world = mul(obj.transform, p);
     Varyings o;
-    o.position = mul(frame.vp, mul(obj.transform, p));
+    o.position = mul(frame.vp, world);
 #ifdef TATARA_COOKED
+    o.worldPos = world.xyz;
     if (obj.range.w != 0xffffffffu) p = previousPositions[id - obj.range.w];
 #endif
     o.previous = mul(frame.previousVP, mul(obj.previous, p));
@@ -50,6 +55,11 @@ struct GBuffer {
 GBuffer shade(Varyings v, bool front, bool masked) {
     Material mat = materials[v.material];
 #ifdef TATARA_COOKED
+    // Compute triangle geometric normal from screen derivatives before any divergent discard.
+    float3 faceN = cross(ddx(v.worldPos), ddy(v.worldPos));
+    float3 vNorm = normalize(v.normal);
+    float3 geoN = dot(faceN, faceN) > 1e-16 ? normalize(faceN) : vNorm;
+    if (dot(geoN, vNorm) < 0) geoN = -geoN;
     float4 base = MAP(mat.albedoMap).Sample(repeatSampler, v.uv);
     if (masked) clip(base.a * mat.opacity - alphaCutoff);
     float3 glow = 1;
@@ -75,6 +85,12 @@ GBuffer shade(Varyings v, bool front, bool masked) {
     o.motion = float4(prevUV - (v.position.xy * frame.size.zw - frame.jitter.xy), v.previous.w, s.emission);
 #ifdef TATARA_COOKED
     o.motion.z = v.previous.z;
+    if (isSkinProfile(s.profile)) {
+        float2 octG = encodeOctUnorm(geoN);
+        o.base.a = octG.x;
+        o.optics = float2(octG.y, 0);
+        o.motion.w = float(s.profile);
+    }
 #endif
     return o;
 }

@@ -35,10 +35,11 @@ private:
     std::unique_ptr<Overlay> inspector;
     VkPipeline skinPass{}, surfacePass{}, maskedPass{}, shadowPass{};
     VkPipeline indirectPass{}, reconstructPass{}, reflectionPass{};
+    VkPipeline skinLightPass{}, skinBlurXPass{};
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
-    Buffer frame, pixels, air;
+    Buffer frame, pixels, air, skinLut;
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory;
     Settings previousSettings{};

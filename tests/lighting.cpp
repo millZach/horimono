@@ -2,6 +2,7 @@
 #include "../engine/shaders/neutral.h"
 #include "daylight.hpp"
 #include "lights.hpp"
+#include "skin_lut.hpp"
 
 TEST_CASE("a camera turn fades light slots between two sets of visible sources") {
     tatara::Scene scene;
@@ -67,4 +68,46 @@ TEST_CASE("authored sunlight at the reference hour leaves neighbouring time keys
     }
     sun.strength = 0;
     CHECK(tatara::lightingAt(env, sun, 7.5f).irradiance == 0);
+}
+
+TEST_CASE("tabulated Burley diffusion and dual-lobe GGX skin LUTs match numerical controls") {
+    auto lut = tatara::buildSkinLut();
+    REQUIRE(lut.size() == 514 + 64 * 64 + 64);
+    // Zero scale gives exact identity impulse.
+    CHECK(lut[0] == glm::vec4(1, 0, 0, 0));
+    CHECK(lut[1] == glm::vec4(0, 0, 0, 0));
+    // Interpolated row at dpx = 1.476 matches 8192-angle midpoint quadrature.
+    const float x = 1.476f * 64.f;
+    const size_t i0 = static_cast<size_t>(x);
+    const float f = x - static_cast<float>(i0);
+    const auto a = glm::mix(lut[i0 * 2], lut[(i0 + 1) * 2], f);
+    const auto b = glm::mix(lut[i0 * 2 + 1], lut[(i0 + 1) * 2 + 1], f);
+    CHECK(a.x == doctest::Approx(0.301050f).epsilon(0.002f));
+    CHECK(a.y == doctest::Approx(0.131693f).epsilon(0.002f));
+    CHECK(a.z == doctest::Approx(0.070287f).epsilon(0.002f));
+    CHECK(a.w == doctest::Approx(0.059746f).epsilon(0.002f));
+    CHECK(b.x == doctest::Approx(0.048475f).epsilon(0.002f));
+    CHECK(b.y == doctest::Approx(0.027356f).epsilon(0.002f));
+    CHECK(b.z == doctest::Approx(0.011918f).epsilon(0.002f));
+    const float sum = a.x + 2.f * (a.y + a.z + a.w + b.x + b.y + b.z);
+    CHECK(sum == doctest::Approx(1.f).epsilon(1e-4f));
+    // Dual-lobe GGX directional albedo at r = 0.50, IOR 1.425 (F0 = 0.03071527).
+    const float f0 = 0.03071527f;
+    auto eval = [&](float mu) {
+        const float fr = 0.50f * 63.f, fm = mu * 63.f;
+        const size_t r0 = std::min<size_t>(62, static_cast<size_t>(fr));
+        const size_t m0 = std::min<size_t>(62, static_cast<size_t>(fm));
+        const float tr = fr - static_cast<float>(r0), tm = fm - static_cast<float>(m0);
+        const auto v00 = lut[514 + r0 * 64 + m0], v01 = lut[514 + r0 * 64 + m0 + 1];
+        const auto v10 = lut[514 + (r0 + 1) * 64 + m0], v11 = lut[514 + (r0 + 1) * 64 + m0 + 1];
+        const auto v = glm::mix(glm::mix(v00, v01, tm), glm::mix(v10, v11, tm), tr);
+        return 0.65f * (f0 * v.x + v.y) + 0.35f * (f0 * v.z + v.w);
+    };
+    CHECK(eval(1.0f) == doctest::Approx(0.02642f).epsilon(0.01f));
+    CHECK(eval(0.5f) == doctest::Approx(0.04523f).epsilon(0.01f));
+    CHECK(eval(0.2f) == doctest::Approx(0.11689f).epsilon(0.01f));
+    const float fr = 0.50f * 63.f;
+    const size_t r0 = static_cast<size_t>(fr);
+    const auto ab = glm::mix(lut[514 + 4096 + r0], lut[514 + 4096 + r0 + 1], fr - static_cast<float>(r0));
+    CHECK((f0 * ab.x + ab.y) == doctest::Approx(0.04287f).epsilon(0.01f));
 }

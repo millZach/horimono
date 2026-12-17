@@ -1,4 +1,5 @@
 #include "renderer.hpp"
+#include "skin_lut.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -18,6 +19,8 @@ struct FrameData {
     glm::vec4 lights[LightPicker::capacity], intensity[LightPicker::capacity];
     glm::uvec4 sources[LightPicker::capacity / 4];
     glm::vec4 air;
+    glm::vec4 projInfo;
+    glm::uvec4 clearBounds;
 };
 
 VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
@@ -71,6 +74,16 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     if (stops.empty()) stops = {&clear, 1};
     air.upload(gpu, std::as_bytes(stops), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     programs.buffer(Binding::air, air);
+    if (world.hasSkin) {
+        auto lut = buildSkinLut();
+        skinLut.upload(gpu, std::as_bytes(std::span(lut)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        skinLightPass = programs.compute("skinLightCS");
+        skinBlurXPass = programs.compute("skinBlurXCS");
+    } else {
+        const glm::vec4 zero{};
+        skinLut.upload(gpu, std::as_bytes(std::span(&zero, 1)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    }
+    programs.buffer(Binding::skinLut, skinLut);
     for (uint32_t i = 0; i < world.textures.size(); ++i)
         programs.image(Binding::textures, *world.textures[i], i);
     programs.sampler(Binding::sampler, world.sampler);
@@ -194,18 +207,43 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         surfaceUses.push_back({"Emission", Access::color});
         lightUses.push_back({"Emission", Access::sample});
     }
+    if (world.hasSkin) {
+        graph->input("Skin LUT", Access::buffer);
+        graph->transient("Skin D", half4);
+        graph->transient("Skin X", half4);
+        graph->transient("Skin sharp", half4);
+        auto skinLightUses = rayInputs({{"Base", Access::sample}, {"Motion", Access::sample},
+            {"Shadow", Access::sample}, {"Optics", Access::sample}, {"Indirect", Access::sample},
+            {"Reflection", Access::sample}, {"Mirror", Access::sample}, {"Sky", Access::buffer},
+            {"Air", Access::buffer}, {"Previous indirect", Access::sample}, {"Emission", Access::sample},
+            {"Skin LUT", Access::buffer}, {"Skin D", Access::storage}, {"Skin sharp", Access::storage}});
+        graph->add("Skin light", std::move(skinLightUses), [this](auto cmd) { dispatch(cmd, skinLightPass); });
+        graph->add("Skin X", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
+            {"Normal", Access::sample}, {"Motion", Access::sample}, {"Optics", Access::sample},
+            {"Skin LUT", Access::buffer}, {"Skin D", Access::sample}, {"Skin X", Access::storage}},
+            [this](auto cmd) { dispatch(cmd, skinBlurXPass); });
+        lightUses.push_back({"Skin LUT", Access::buffer});
+        lightUses.push_back({"Skin D", Access::sample});
+        lightUses.push_back({"Skin X", Access::sample});
+        lightUses.push_back({"Skin sharp", Access::sample});
+    }
     graph->add("Lighting", std::move(lightUses), [this](auto cmd) { dispatch(cmd, lightPass); });
-    graph->add("Sun shadows", rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}}),
-        [this](auto cmd) { dispatch(cmd, shadowPass); });
+    auto shadowUses = rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}});
+    if (world.compressedBytes) {
+        shadowUses.push_back({"Motion", Access::sample});
+        shadowUses.push_back({"Base", Access::sample});
+    }
+    graph->add("Sun shadows", std::move(shadowUses), [this](auto cmd) { dispatch(cmd, shadowPass); });
     graph->add("Indirect", rayInputs({{"Sky", Access::buffer}, {"Motion", Access::sample},
         {"Previous indirect", Access::sample}, {"Bounce", Access::storage}}),
         [this](auto cmd) { dispatch(cmd, indirectPass, 2); });
     graph->add("Reconstruct", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Motion", Access::sample}, {"Previous indirect", Access::sample}, {"Bounce", Access::sample},
         {"Indirect", Access::storage}}, [this](auto cmd) { dispatch(cmd, reconstructPass, 2); });
-    graph->add("Reflections", rayInputs({{"Sky", Access::buffer}, {"Air", Access::buffer}, {"Reflection", Access::storage},
-        {"Previous indirect", Access::sample}, {"Mirror", Access::storage}}),
-        [this](auto cmd) { dispatch(cmd, reflectionPass); });
+    auto reflectionUses = rayInputs({{"Sky", Access::buffer}, {"Air", Access::buffer},
+        {"Reflection", Access::storage}, {"Previous indirect", Access::sample}, {"Mirror", Access::storage}});
+    if (world.compressedBytes) reflectionUses.push_back({"Motion", Access::sample});
+    graph->add("Reflections", std::move(reflectionUses), [this](auto cmd) { dispatch(cmd, reflectionPass); });
     graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
         [this](auto cmd) { acceleration.update(cmd, world); });
     graph->add("Surfaces", std::move(surfaceUses), [this](auto cmd) { surfaces(cmd); });
@@ -230,6 +268,20 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::hdr, graph->image("HDR"));
     programs.image(Binding::bloomWrite, graph->image("Bloom"));
     programs.image(Binding::bloom, graph->image("Bloom"));
+    if (world.hasSkin) {
+        programs.image(Binding::skinDWrite, graph->image("Skin D"));
+        programs.image(Binding::skinD, graph->image("Skin D"));
+        programs.image(Binding::skinXWrite, graph->image("Skin X"));
+        programs.image(Binding::skinX, graph->image("Skin X"));
+        programs.image(Binding::skinSharpWrite, graph->image("Skin sharp"));
+        programs.image(Binding::skinSharp, graph->image("Skin sharp"));
+    } else {
+        // Bind valid sampled images so cooked shaders never reference an unbound descriptor.
+        auto dummy = graph->image("Base");
+        programs.image(Binding::skinD, dummy);
+        programs.image(Binding::skinX, dummy);
+        programs.image(Binding::skinSharp, dummy);
+    }
 }
 
 void Renderer::parameters(const Camera& camera, float dt) {
@@ -262,6 +314,9 @@ void Renderer::parameters(const Camera& camera, float dt) {
     data.skyLight = {glm::mix(env.skyNight, env.skyDay, day), daylight.radius};
     data.groundLight = {glm::mix(env.groundNight, env.groundDay, day), daylight.reference};
     data.air = {scene_.air.color, static_cast<float>(scene_.air.stops.size())};
+    const float projScale = 1.f / std::tan(.5f * glm::radians(camera.verticalFov));
+    data.projInfo = {.5f * h * projScale, .5f * w * projScale / (outW / outH), .045f, 0.f};
+    data.clearBounds = {size.width, size.height, 0u, 0u};
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
     uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.indirect ? Effect::indirect : 0u) |

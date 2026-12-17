@@ -142,3 +142,30 @@ float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v) {
     float3 direction = n * sqrt(1 - xi.x) + disk(n, xi);
     return incoming(p, n, direction, v);
 }
+
+// Reconstruct the half-size ray samples using full-size depth and normal.
+float3 indirectAt(int2 p, float3 position) {
+    if ((frame.controls.y & Effect::indirect) == 0) return 0;
+    int2 cell = p / 2;
+    if ((frame.controls.y & Effect::filter) == 0) return indirectMap[cell].rgb;
+    float3 n = normalize(normalMap[p].xyz);
+    float depth = depthMap[p];
+    float3 total = 0;
+    float weight = 0;
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            int2 tap = clamp(cell + int2(x,y), 0, (int2(frame.size.xy) - 1) / 2);
+            int2 q = indirectPixel(tap);
+            float2 distance = q - p;
+            float delta = abs(depthMap[q] - depth);
+            float w = saturate(dot(n, normalMap[q].xyz));
+            w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
+            total += indirectMap[tap].rgb * w;
+            weight += w;
+        }
+    }
+    // Thin surfaces may have no matching neighbour. Trace their own
+    // radiance instead of borrowing the background or leaving a black gap.
+    if (weight < .025) return traceIndirect(p,position,n,normalize(frame.eyeHours.xyz - position));
+    return total / weight;
+}

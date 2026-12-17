@@ -111,7 +111,8 @@ struct BenchImage {
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
         viewInfo.format = fmt;
         viewInfo.subresourceRange = {
-            fmt == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            static_cast<VkImageAspectFlags>(fmt == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
+            0, 1, 0, 1};
         VK_CHECK(vkCreateImageView(g.device, &viewInfo, nullptr, &view));
     }
 };
@@ -130,7 +131,8 @@ inline void imageBarrier(VkCommandBuffer cmd, const BenchImage& img,
     b.dstStageMask = dstStage;
     b.dstAccessMask = dstAccess;
     b.subresourceRange = {
-        img.format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        static_cast<VkImageAspectFlags>(img.format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
+        0, 1, 0, 1};
     auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
     dep.imageMemoryBarrierCount = 1;
     dep.pImageMemoryBarriers = &b;

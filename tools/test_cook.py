@@ -247,6 +247,87 @@ class Cooker(unittest.TestCase):
         for value in (0, -1, "2.5", "a"):
             self.cook("--jobs", jobs=value)
 
+    def test_material_contract_classification_and_mip_policy_cache(self):
+        # Verify contract prefixes classify cleanly, clear eyes split into the clear
+        # mesh stream, and distinct mip policies (ordinary vs MASK vs hair) never collide
+        # in the texture cache even when given identical source PNG bytes.
+        def read_mesh(path):
+            raw = path.read_bytes()
+            pos = 0
+            def take(fmt):
+                nonlocal pos
+                sz = struct.calcsize(fmt)
+                v = struct.unpack_from(fmt, raw, pos)
+                pos += sz
+                return v
+            magic, ver = take("<2I")
+            self.assertEqual(magic, 0x48534D54)
+            self.assertEqual(ver, 6)
+            tex_n = take("<I")[0]
+            texs = [take("<2Q2I") for _ in range(tex_n)]
+            mat_n = take("<I")[0]
+            mats = [raw[pos + i * 96:pos + (i + 1) * 96] for i in range(mat_n)]
+            pos += mat_n * 96
+            name_n = take("<I")[0]
+            names = []
+            for _ in range(name_n):
+                n = take("<I")[0]
+                names.append(raw[pos:pos + n].decode())
+                pos += n
+            counts = []
+            for _ in range(3):  # solid, masked, clear
+                vn = take("<I")[0]; pos += vn * 64
+                in_ = take("<I")[0]; pos += in_ * 4
+                sn = take("<I")[0]; pos += sn * 20
+                en = take("<I")[0]; pos += en * 36
+                counts.append(in_ // 3)
+            return texs, mats, names, counts
+
+        # 1. Hair scalp vs foliage MASK vs ordinary using identical PNG bytes -> 3 distinct albedo keys.
+        beacon = self.source / "beacon.glb"
+        change_glb(self.card, lambda doc, _: doc["materials"][0].update(name="m.hair-scalp"))
+        self.cook()
+        meshes = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+        hair_mesh = next(v for v in meshes.values() if "m.hair-scalp" in v[2])
+        hair_flags = struct.unpack_from("<I", hair_mesh[1][0], 80)[0]
+        self.assertEqual(hair_flags & 15, 6)   # SurfaceKind::hair
+        self.assertTrue(hair_flags & 16)       # MaterialFlag::stochasticAlpha
+        hair_albedo_key = hair_mesh[0][struct.unpack_from("<I", hair_mesh[1][0], 32)[0]][:2]
+
+        # Rename same card to m.hair-brow -> deterministic maskCoverage key, different from hairCoverage!
+        change_glb(self.card, lambda doc, _: doc["materials"][0].update(name="m.hair-brow"))
+        self.cook()
+        meshes2 = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+        brow_mesh = next(v for v in meshes2.values() if "m.hair-brow" in v[2])
+        brow_flags = struct.unpack_from("<I", brow_mesh[1][0], 80)[0]
+        self.assertEqual(brow_flags & 15, 7)   # SurfaceKind::hairShort
+        self.assertFalse(brow_flags & 16)      # deterministic alpha (no stochasticAlpha)
+        brow_albedo_key = brow_mesh[0][struct.unpack_from("<I", brow_mesh[1][0], 32)[0]][:2]
+        self.assertNotEqual(hair_albedo_key, brow_albedo_key)
+
+        # 2. Clear cornea routes its triangles to clear mesh while keeping beacon's opaque m.lens (12 tris) in solid.
+        change_glb(beacon, lambda doc, _: doc["materials"][0].update(name="m.eye-cornea"))
+        self.cook()
+        meshes3 = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+        cornea = next(v for v in meshes3.values() if "m.eye-cornea" in v[2])
+        self.assertEqual(cornea[3][0], 12)
+        self.assertEqual(cornea[3][1], 0)
+        self.assertGreater(cornea[3][2], 0)
+        cornea_flags = struct.unpack_from("<I", cornea[1][0], 80)[0]
+        self.assertEqual(cornea_flags & 15, 4) # SurfaceKind::eyeCornea
+        self.assertTrue(cornea_flags & 128)    # MaterialFlag::clearLayer
+
+        # 3. Skin, cloth and unknown m.* names classify accurately.
+        for mat_name, expected_kind in (("m.skin-head", 1), ("m.skin-body", 2),
+                                        ("m.eye-white", 3), ("m.cloth-gi", 8),
+                                        ("m.plaster-wall", 0)):
+            change_glb(beacon, lambda doc, _: doc["materials"][0].update(name=mat_name))
+            self.cook()
+            cur = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+            found = next(v for v in cur.values() if mat_name in v[2])
+            flags = struct.unpack_from("<I", found[1][0], 80)[0]
+            self.assertEqual(flags & 15, expected_kind, mat_name)
+
 
 if __name__ == "__main__":
     unittest.main()

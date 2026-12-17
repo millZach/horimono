@@ -18,7 +18,8 @@ void afterBuild(VkCommandBuffer cmd) {
 } // namespace
 Acceleration::~Acceleration() {
     vkDestroyAccelerationStructureKHR(gpu_.device, top.handle, nullptr);
-    for (auto& s : bottoms) vkDestroyAccelerationStructureKHR(gpu_.device, s->handle, nullptr);
+    for (auto& s : bottoms)
+        if (s) vkDestroyAccelerationStructureKHR(gpu_.device, s->handle, nullptr);
 }
 
 VkDeviceSize Acceleration::Structure::allocate(Gpu& gpu, VkAccelerationStructureTypeKHR type, uint32_t count,
@@ -70,10 +71,14 @@ void Acceleration::create(const World& world) {
     // vertex/index buffers, so a hit's primitive ID identifies its material.
     VkDeviceSize largest{};
     for (auto& draw : world.ranges) {
+        if (draw.clear) {
+            bottoms.emplace_back();
+            continue;
+        }
         auto& s = *bottoms.emplace_back(std::make_unique<Structure>());
         s.geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
         s.geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-        s.geometry.flags = draw.masked ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR;
+        s.geometry.flags = draw.masked ? VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR : VK_GEOMETRY_OPAQUE_BIT_KHR;
         auto& triangles = s.geometry.geometry.triangles;
         triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
         triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
@@ -91,12 +96,14 @@ void Acceleration::create(const World& world) {
     temporary.create(gpu_, largest + alignment, work);
     auto cmd = gpu_.begin();
     for (auto& s : bottoms) {
+        if (!s) continue;
         s->record(cmd, aligned(temporary), false);
         afterBuild(cmd);
     }
     gpu_.finish();
 
     for (auto& s : bottoms) {
+        if (!s) continue;
         auto info = vkInfo<VkAccelerationStructureDeviceAddressInfoKHR>(
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR);
         info.accelerationStructure = s->handle;
@@ -127,20 +134,19 @@ void Acceleration::reserve(uint32_t capacity) {
 void Acceleration::update(VkCommandBuffer cmd, const World& world) {
     if (refitBytes) {
         for (size_t i = 0; i < bottoms.size(); ++i) {
-            if (world.ranges[i].staticBefore == UINT32_MAX) continue;
+            if (!bottoms[i] || world.ranges[i].staticBefore == UINT32_MAX) continue;
             bottoms[i]->record(cmd, aligned(scratch), true);
             afterBuild(cmd);
         }
     }
     // The refit path requires an unchanged primitive count. A different
     // number of placements needs a fresh build, but reuses reserved storage.
-    const auto count = static_cast<uint32_t>(world.draws.size());
-    const bool refit = built && count == top.range.primitiveCount;
-    top.range.primitiveCount = count;
-    instances.resize(count);
-    for (uint32_t i = 0; i < count; ++i) {
+    instances.clear();
+    instances.reserve(world.draws.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(world.draws.size()); ++i) {
         const auto& draw = world.draws[i];
-        auto& instance = instances[i];
+        if (!bottoms[draw.mesh]) continue;
+        auto& instance = instances.emplace_back();
         instance.instanceCustomIndex = i & 0xffffffu;
         instance.mask = 0xff;
         instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
@@ -149,6 +155,9 @@ void Acceleration::update(VkCommandBuffer cmd, const World& world) {
             for (int col = 0; col < 4; ++col)
                 instance.transform.matrix[row][col] = draw.transform[col][row];
     }
+    const auto count = static_cast<uint32_t>(instances.size());
+    const bool refit = built && count == top.range.primitiveCount;
+    top.range.primitiveCount = count;
     if (count) instanceData.write(instances.data(), instances.size() * sizeof(instances.front()));
     top.record(cmd, aligned(scratch), refit);
     built = true;

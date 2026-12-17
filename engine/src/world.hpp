@@ -10,6 +10,7 @@ struct MeshRange {
     // Rigid vertices omitted from the compact previous-position buffer.
     uint32_t staticBefore = UINT32_MAX;
     bool masked{};
+    bool clear{};
 };
 
 struct ObjectData {
@@ -31,6 +32,7 @@ public:
     Buffer vertices, indices, materials, instances, sky;
     Buffer bindPose, palette, previousPositions;
     uint32_t skinCount{};
+    bool hasSkin{}, hasClear{}, hasHair{};
     std::vector<MeshRange> ranges;
     std::vector<ObjectData> draws;
     std::vector<std::unique_ptr<Image>> textures;

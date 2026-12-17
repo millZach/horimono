@@ -43,6 +43,8 @@ struct Material {
     float opacity, occlusionStrength;
     float3 emissiveColor;
     uint doubleSided;
+    uint flags;
+    float scatterWeight, scatterScale, aux;
 };
 struct Surface {
     float3 albedo;

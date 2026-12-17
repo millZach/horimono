@@ -1,11 +1,13 @@
 #include "world.hpp"
+#include <tatara/controls.h>
 #include <algorithm>
 #include <bit>
 #include <iostream>
 
 namespace tatara {
 static_assert(sizeof(Vertex) == 64 && offsetof(Vertex, tangent) == 32);
-static_assert(sizeof(Material) == 80 && offsetof(Material, albedoMap) == 32 && offsetof(Material, emission) == 48);
+static_assert(sizeof(Material) == 96 && offsetof(Material, albedoMap) == 32 &&
+              offsetof(Material, emission) == 48 && offsetof(Material, flags) == 80);
 static_assert(sizeof(ObjectData) == 144);
 
 struct SkinVertex {
@@ -24,10 +26,19 @@ void World::load(Scene& scene) {
     scene.texturePixels = std::vector<uint32_t>{};
     uint32_t pointCount = 0, indexCount = 0;
     std::vector<SkinVertex> skin;
+    for (const auto& mat : scene.materials) {
+        const uint32_t kind = mat.flags & MaterialFlag::kindMask;
+        if (kind == SurfaceKind::skinFine || kind == SurfaceKind::skin || kind == SurfaceKind::eyeGlobe)
+            hasSkin = true;
+        if (kind == SurfaceKind::hair || kind == SurfaceKind::hairShort)
+            hasHair = true;
+    }
     for (const auto& mesh : scene.meshes) {
         MeshRange part;
         part.firstIndex = indexCount;
         part.masked = mesh.masked;
+        part.clear = mesh.clear;
+        if (mesh.clear) hasClear = true;
         part.firstVertex = pointCount;
         part.indexCount = static_cast<uint32_t>(mesh.indices.size());
         part.vertexCount = static_cast<uint32_t>(mesh.vertices.size());

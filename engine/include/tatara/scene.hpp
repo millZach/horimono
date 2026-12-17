@@ -35,6 +35,8 @@ struct Material {
     float opacity = 1, occlusionStrength = 1;
     glm::vec3 emissiveColor{};
     uint32_t doubleSided{};
+    uint32_t flags{};
+    float scatterWeight{}, scatterScale{}, aux{};
 };
 
 struct Vertex {
@@ -69,6 +71,7 @@ struct Mesh {
     std::vector<uint32_t> indices;
     uint32_t objectCount{};
     bool masked{};
+    bool clear{};
     std::vector<Influences> influences;
     uint32_t firstJoint{};
     std::vector<Emitter> emitters;

@@ -11,11 +11,11 @@
 // to the layout or the cooking rules to invalidate old content keys.
 namespace tatara::cooked {
 namespace fs = std::filesystem;
-inline constexpr uint32_t version = 5;
+inline constexpr uint32_t version = 6;
 // A new manifest or mesh layout need not invalidate compressed mip chains.
 inline constexpr uint32_t textureVersion = 2;
 static_assert(std::endian::native == std::endian::little);
-static_assert(sizeof(Vertex) == 64 && sizeof(Material) == 80 && sizeof(glm::mat4) == 64);
+static_assert(sizeof(Vertex) == 64 && sizeof(Material) == 96 && sizeof(glm::mat4) == 64);
 static_assert(sizeof(Influences) == 20 && sizeof(Transform) == 40 && sizeof(Motion) == 28);
 static_assert(sizeof(Emitter) == 36);
 
@@ -40,11 +40,11 @@ struct Model {
     std::vector<TextureRef> textures;
     std::vector<Material> materials;
     std::vector<std::string> names;
-    Mesh solid, masked;
+    Mesh solid, masked, clear;
     Skeleton skeleton;
     std::vector<CollisionMesh> hulls;
     uint32_t triangles() const {
-        return static_cast<uint32_t>((solid.indices.size() + masked.indices.size()) / 3);
+        return static_cast<uint32_t>((solid.indices.size() + masked.indices.size() + clear.indices.size()) / 3);
     }
 };
 
@@ -126,7 +126,7 @@ template<class IO> void model(IO& io, Model& data) {
     io.array(data.textures);
     io.array(data.materials);
     io.list(data.names, [&](std::string& name) { io.array(name); });
-    for (auto mesh : {&data.solid, &data.masked}) {
+    for (auto mesh : {&data.solid, &data.masked, &data.clear}) {
         io.array(mesh->vertices);
         io.array(mesh->indices);
         io.array(mesh->influences);

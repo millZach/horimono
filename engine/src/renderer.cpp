@@ -295,6 +295,7 @@ void Renderer::surfaces(VkCommandBuffer cmd) {
     vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
     for (uint32_t i = 0; i < world.draws.size(); ++i) {
         auto& draw = world.draws[i];
+        if (world.ranges[draw.mesh].clear) continue;
         auto pipeline = world.ranges[draw.mesh].masked ? maskedPass : surfacePass;
         if (pipeline != bound) {
             programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);

@@ -13,6 +13,18 @@ inline void require(bool condition, const std::string& rule) {
     if (!condition) throw std::runtime_error(rule);
 }
 
+enum class MipPolicy : uint32_t {
+    standard = 0,
+    maskCoverage = 1,
+    hairCoverage = 2,
+};
+
+struct AlphaImage {
+    uint32_t width{}, height{};
+    std::vector<uint8_t> alpha;
+};
+AlphaImage decodeAlpha(Bytes png);
+
 struct Cache {
     explicit Cache(fs::path output) : folder(std::move(output)) {}
     fs::path folder;
@@ -26,7 +38,8 @@ struct Cache {
 
     Key hash(Bytes input, uint32_t kind, uint32_t revision = version) const;
     void save(const fs::path& path, Bytes bytes) const;
-    TextureRef texture(Bytes png, TextureFormat format, glm::vec3* mean = nullptr);
+    TextureRef texture(Bytes png, TextureFormat format, glm::vec3* mean = nullptr,
+                       MipPolicy mipPolicy = MipPolicy::standard, float alphaRef = .5f);
     Model importModel(Bytes glb);
     Key asset(const fs::path& path, Model& data);
     void character(const fs::path& path, const std::vector<fs::path>& clips);

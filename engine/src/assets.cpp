@@ -78,7 +78,7 @@ struct Loader {
             require(!mesh.indices.empty() && mesh.indices.size() % 3 == 0 &&
                     std::ranges::max(mesh.indices) < mesh.vertices.size(), "Invalid cooked triangle indices");
         };
-        for (auto mesh : {&data.solid, &data.masked}) {
+        for (auto mesh : {&data.solid, &data.masked, &data.clear}) {
             if (mesh->indices.empty()) continue;
             checkTriangles(*mesh);
             require(mesh->influences.size() == (count ? mesh->vertices.size() : 0), "Missing skin weights");
@@ -99,6 +99,7 @@ struct Loader {
                 light.material += firstMaterial;
             }
             mesh->masked = mesh == &data.masked;
+            mesh->clear = mesh == &data.clear;
             mesh->objectCount = scene.meshes.size() == firstMesh ? 1u : 0u;
             scene.meshes.push_back(std::move(*mesh));
         }

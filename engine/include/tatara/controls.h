@@ -12,6 +12,39 @@ static const unsigned int reflections = 4u;
 static const unsigned int filter = 8u;
 }
 
+namespace SurfaceKind {
+static const unsigned int ordinary = 0u;
+static const unsigned int skinFine = 1u;
+static const unsigned int skin = 2u;
+static const unsigned int eyeGlobe = 3u;
+static const unsigned int eyeCornea = 4u;
+static const unsigned int eyeMeniscus = 5u;
+static const unsigned int hair = 6u;
+static const unsigned int hairShort = 7u;
+static const unsigned int cloth = 8u;
+static const unsigned int clothThin = 9u;
+}
+
+namespace MaterialFlag {
+static const unsigned int kindMask = 15u;
+static const unsigned int stochasticAlpha = 16u;
+static const unsigned int windTree = 32u;
+static const unsigned int windCloth = 64u;
+static const unsigned int clearLayer = 128u;
+}
+
+// Negative exact FP16 integers in cooked Motion.w identify special shading profiles.
+namespace Profile {
+static const int ordinary = 0;
+static const int skinFine = -1;
+static const int skin = -2;
+static const int eyeGlobe = -3;
+static const int hair = -4;
+static const int hairShort = -5;
+static const int cloth = -6;
+static const int clothThin = -7;
+}
+
 #ifdef __cplusplus
 enum class View : uint32_t {
 #define TATARA_VIEW(name, id) name = id,

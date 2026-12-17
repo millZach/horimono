@@ -10,6 +10,7 @@ struct MeshRange {
     // Rigid vertices omitted from the compact previous-position buffer.
     uint32_t staticBefore = UINT32_MAX;
     bool masked{};
+    glm::vec3 minBounds{0}, maxBounds{0};
 };
 
 struct ObjectData {

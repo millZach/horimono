@@ -11,7 +11,10 @@ enum class Binding : uint32_t {
     scene, shadowWrite, shadow, bounceWrite, indirect, reflectionWrite, reflection,
     history, resolvedWrite, resolved, font, optics, bloomWrite, bloom, picture,
     mirrorWrite, mirror, sky, emission, bindPose, palette, previousPositions,
-    previousIndirect, bounce, indirectWrite, air, count
+    previousIndirect, bounce, indirectWrite, air,
+    shadowRawWrite, shadowRaw, shadowGuideWrite, shadowGuide,
+    previousShadowGuide, previousShadowHistory, shadowHistoryWrite, shadowHistory,
+    shadowState, shadowDirty, count
 };
 
 class Programs {

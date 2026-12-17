@@ -64,11 +64,13 @@ The release executable is in `build/release/bin/`. The default is four parallel 
 The [export contract](docs/art-export.md) describes the GLB assets, scene file and budget file. From the source checkout, with the art checkout beside it, run
 
 ```sh
-build/release/bin/tatara-cook ../horimono-art ../horimono-art/cooked
+build/release/bin/tatara-cook --jobs 4 ../horimono-art ../horimono-art/cooked
 build/release/bin/horimono --art ../horimono-art --scene yard
 ```
 
-The first argument can be the whole art checkout or one scene export folder. In a checkout, the cooker reads `world/<region>/<place>/export/`, `characters/<name>/export/` and `anim/<source>/`. If a place has an assembled `<place>.scene.json`, it takes precedence over group fragments. Models may be in subfolders of the export. The cooker checks budgets, shares repeated meshes, writes BC7 and BC5 mip chains and samples joint poses and separate root movement at 30 Hz. Run it again after an edit. It reuses unchanged meshes, textures and clips. The game reads only the cooked files. Pass the parent of `cooked/` to `--art` and the scene name without an extension to `--scene`. An explicit folder or scene that cannot be loaded reports an error.
+The first path can be the whole art checkout or one scene export folder. In a checkout, the cooker reads `world/<region>/<place>/export/`, `characters/<name>/export/` and `anim/<source>/`. If a place has an assembled `<place>.scene.json`, it takes precedence over group fragments. Models may be in subfolders of the export. The cooker checks budgets, shares repeated meshes, writes BC7 and BC5 mip chains and samples joint poses and separate root movement at 30 Hz. Run it again after an edit. It reuses unchanged meshes, textures and clips. The game reads only the cooked files. Pass the parent of `cooked/` to `--art` and the scene name without an extension to `--scene`. An explicit folder or scene that cannot be loaded reports an error.
+
+The cooker processes models and compresses their textures on four workers by default. Its own `--jobs N` controls the worker count independently of the build. Lower it to save memory. Changing the count leaves the output bytes unchanged. Rerun the cooker after a format change, including the addition of surface emitters. Unchanged BC textures can be reused across mesh revisions.
 
 The yard and playground start at `player-start` with the follow camera. Use `--camera NAME` for an authored view and `--time HOURS` to override the scene's sun hour. Without an animated character the game uses the test figure. A partial clip set reports the missing source filename on startup. The required GLBs are `idle`, `walk`, `jog`, `run`, `start`, `stop`, `turn-left`, `turn-right`, `jump-takeoff`, `jump-air` and `jump-land`.
 
@@ -78,6 +80,35 @@ Use `--scene playground` for the jointed test figure, `--scene fixture` for the 
 blender -b --factory-startup --python-exit-code 1 -P tools/make_test_assets.py
 blender -b -t 1 --factory-startup --python-exit-code 1 -P tools/make_playground.py
 ```
+
+## Inspect the light
+
+Open the yard at its reference hour or inspect the indirect light alone.
+
+```sh
+build/release/bin/horimono --scene yard --camera ref-yard --time 7.5
+build/release/bin/horimono --scene yard --view indirect
+build/release/bin/horimono --scene yard --camera ref-yard --time 22 --size 1920x1080 --frames 60 --capture build/night.png
+```
+
+The scene supplies the reference sun, distance colours and a fixed exposure (default +0.9 stops). The display applies exposure to the HDR picture with bloom, then [Khronos PBR Neutral](docs/adr/0012-one-neutral-display-curve-and-one-exposure.md) and sRGB encoding. Reversed floating-point depth keeps the mountains and orbital ring in view.
+
+[One diffuse bounce](docs/adr/0011-indirect-light-is-one-traced-bounce.md) gathers light from the sky and illuminated surfaces, including in reflections. Look under the roof in **Indirect** to see light from the court without the direct sun. The cooker measures each emissive primitive. The game fades in the paper lanterns and brightens the ring’s windows between 17:30 and 18:30. The lights return to their daytime state between 05:30 and 06:30. The renderer fades between the twelve most important sources as the camera moves. The old `--view ambient` spelling still selects `indirect`.
+
+### Compare with Blender
+
+This optional check needs the art checkout with its yard light setup, Blender 5.2 and Pillow for the comparison. Use a separate output folder for the cards and enclosure.
+
+```sh
+blender -b --factory-startup --python-exit-code 1 -P tools/lighting_cards.py -- ../horimono-art build/cards
+build/release/bin/tatara-cook build/cards build/cards/cooked
+build/release/bin/horimono --art build/cards --scene cards --time 7.5 --size 640x360 --frames 120 --capture build/cards/cards.png
+build/release/bin/horimono --art build/cards --scene sky --time 7.5 --size 640x360 --frames 120 --capture build/cards/sky.png
+build/release/bin/horimono --art build/cards --scene closed --time 7.5 --size 640x360 --frames 120 --capture build/cards/closed.png
+python tools/check_lighting.py build/cards build/cards
+```
+
+The script compares a 9 × 9 patch at the centre of each of the six cards with Cycles (8/255 per channel), samples five sky heights (12/255) and checks that every pixel inside the sealed box is black. The shaded cards face open sky and a sunlit floor. Keep their roof and floor in place.
 
 ## Replay input
 

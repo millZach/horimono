@@ -1,5 +1,5 @@
 # Usage: python tools/check_lighting.py BLENDER_OUTPUT CAPTURES  (requires Pillow)
-"""Compare six projected card centres and the sky from the horizon to the top."""
+"""Compare six card centres and five sky heights, then check the sealed box."""
 import json
 import math
 from pathlib import Path
@@ -45,10 +45,9 @@ def main(source, captures):
     print("Sample         x   y       Cycles RGB            Tatara RGB       max error")
     ok = measure(source, captures, "cards", centers, 4, 8)
     ok &= measure(source, captures, "sky", sky, 1, 12)
-    if (captures / "closed.png").exists():
-        peak = max(c[1] for c in read(captures / "closed.png").getextrema())
-        print(f"Closed box maximum channel {peak}/255")
-        ok &= peak == 0
+    peak = max(c[1] for c in read(captures / "closed.png").getextrema())
+    print(f"Closed box maximum channel {peak}/255")
+    ok &= peak == 0
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

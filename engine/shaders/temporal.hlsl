@@ -7,11 +7,12 @@
 #endif
 
 float3 sceneHdrAt(int2 q) {
-    float3 c = hdr[q].rgb;
+    float3 c = clampHalfPos3(hdr[q].rgb);
 #ifdef TATARA_COOKED
     if (inClearBounds(q)) {
         float4 o = opticsTrans[q];
-        c = o.rgb + (1.0 - o.a) * c;
+        if (isFinite4(o))
+            c = clampHalfPos3(o.rgb + (1.0 - saturate(o.a)) * c);
     }
 #endif
     return c;
@@ -71,7 +72,8 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         return;
     }
     current.rgb = sceneHdrAt(pixel);
-    float3 motion = motionMap[pixel].xyz;
+    float4 motionFull = motionMap[pixel];
+    float3 motion = motionFull.xyz;
     float2 uv = (pixel + .5) * frame.size.zw;
     if (current.a == 0) {
         float3 direction = worldRay(uv);
@@ -109,6 +111,8 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     // The outer taps of the Catmull-Rom filter can carry a silhouette
     // into the background even when the centre sample is clear. Check
     // signed coverage across its full 4x4 footprint before mixing colours.
+    // On stochastic hair card edges and holes, preserve a bounded bilinear
+    // composite history instead of flashing single-frame alpha samples.
     bool mixed = false;
     [unroll] for (int y = -1; y <= 1; y += 2) {
         [unroll] for (int x = -1; x <= 1; x += 2) {
@@ -117,9 +121,41 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
             mixed |= any((z < 0) != skinned);
         }
     }
+    bool hairComposite = false;
     if (mixed) {
-        resolvedOut[pixel] = current;
-        return;
+        bool centerHair = isHairProfile(surfaceProfile(motionFull.w));
+        bool nearHair = centerHair;
+        float2 hairVel = motion.xy;
+        if (!centerHair) {
+            float bestZ = 1e9;
+            [unroll] for (int hy = -1; hy <= 1; ++hy) {
+                [unroll] for (int hx = -1; hx <= 1; ++hx) {
+                    int2 hq = clamp(pixel + int2(hx, hy), 0, int2(frame.size.xy) - 1);
+                    float4 hm = motionMap[hq];
+                    if (isHairProfile(surfaceProfile(hm.w))) {
+                        float hz = abs(hm.z);
+                        if (hz < bestZ) {
+                            bestZ = hz;
+                            hairVel = hm.xy;
+                            nearHair = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!nearHair) {
+            resolvedOut[pixel] = current;
+            return;
+        }
+        float2 hPrevUV = uv + hairVel;
+        if (any(hPrevUV <= 0) || any(hPrevUV >= 1)) {
+            resolvedOut[pixel] = current;
+            return;
+        }
+        prevUV = hPrevUV;
+        historyUV = withinImage(prevUV, texel);
+        travel = length(hairVel * frame.size.xy);
+        hairComposite = true;
     }
 #endif
     float4 history = lastFrame.SampleLevel(repeatSampler, historyUV, 0);
@@ -177,12 +213,26 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     low = max(low, mean - radius) - margin;
     high = min(high, mean + radius) + margin;
     float3 prior = history.rgb;
-    if (any(dimensions > frame.size.xy))
-        prior = shrinkHistory(prevUV, dimensions, texel);
-    else if (travel > .035 || any(dimensions < frame.size.xy))
-        prior = historyColor(prevUV, dimensions, texel);
+#ifdef TATARA_COOKED
+    if (!hairComposite)
+#endif
+    {
+        if (any(dimensions > frame.size.xy))
+            prior = shrinkHistory(prevUV, dimensions, texel);
+        else if (travel > .035 || any(dimensions < frame.size.xy))
+            prior = historyColor(prevUV, dimensions, texel);
+    }
     prior = clamp(prior, low, high);
     float weight = max(1.0 / (frame.controls.x + 1), lerp(.042, .19, moving));
+#ifdef TATARA_COOKED
+    if (hairComposite) {
+        if (!isFinite3(prior)) prior = current.rgb;
+        weight = max(1.0 / (frame.controls.x + 1), lerp(.055, .24, moving));
+        weight = max(weight, frame.jitter.z);
+        resolvedOut[pixel] = float4(clampHalfPos3(lerp(prior, current.rgb, weight)), current.a);
+        return;
+    }
+#endif
     // Avoid holding on to the first, noisy result after a camera cut.
     // At a silhouette a changing representative is expected, so retain
     // the temporal coverage there even if its lighting history is short.
@@ -205,9 +255,10 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         float3 centeredHdr = hdr.SampleLevel(repeatSampler,centered,0).rgb;
 #ifdef TATARA_COOKED
         int2 cpx = clamp(int2(centered * frame.size.xy), 0, int2(frame.size.xy) - 1);
+        centeredHdr = clampHalfPos3(centeredHdr);
         if (inClearBounds(cpx)) {
             float4 o = opticsTrans[cpx];
-            centeredHdr = o.rgb + (1.0 - o.a) * centeredHdr;
+            if (isFinite4(o)) centeredHdr = clampHalfPos3(o.rgb + (1.0 - saturate(o.a)) * centeredHdr);
         }
 #endif
         current.rgb = lerp(current.rgb,centeredHdr,.8);
@@ -216,5 +267,6 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     // Reflected objects can move independently of the reflecting surface.
     // Trust shiny surfaces less during travel to avoid dragging their image.
     if (polished) weight = max(weight, moving * .29);
-    resolvedOut[pixel] = float4(lerp(prior, current.rgb, weight), current.a);
+    if (!isFinite3(prior)) prior = current.rgb;
+    resolvedOut[pixel] = float4(clampHalfPos3(lerp(prior, current.rgb, weight)), current.a);
 }

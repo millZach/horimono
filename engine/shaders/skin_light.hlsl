@@ -49,8 +49,8 @@ float3 skinBacklight(float3 P, float3 Gp, float3 Up, float roughness, float f0,
     float3 nVert = a.normal * bw.x + b.normal * bw.y + c.normal * bw.z;
     float4 dummyT = float4(1, 0, 0, 1);
     transformBasis((float3x3)obj.transform, nVert, dummyT);
-    float3 Uq = normalize(nVert);
-    float3 Gq = dot(triN, triN) > 1e-16 ? normalize(triN) : Uq;
+    float3 Uq = safeNormalize(nVert, -Up);
+    float3 Gq = safeNormalize(triN, Uq);
     if (dot(Gq, Uq) < 0) Gq = -Gq;
 
     float mu_q = dot(Gq, L);
@@ -76,7 +76,7 @@ float3 skinBacklight(float3 P, float3 Gp, float3 Up, float roughness, float f0,
     float3 pnVert = pa.normal * pbw.x + pb.normal * pbw.y + pc.normal * pbw.z;
     float4 pDummyT = float4(1, 0, 0, 1);
     transformBasis((float3x3)obj.transform, pnVert, pDummyT);
-    float3 Uh = normalize(pnVert);
+    float3 Uh = safeNormalize(pnVert, -Up);
     float shell = smoothstep(0.45, 0.85, -dot(Up, Uh)) *
                   (1.0 - smoothstep(isHead ? 0.003 : 0.017, isHead ? 0.004 : 0.020, hProbe.distance));
     if (shell <= 0.001) return 0;
@@ -191,9 +191,10 @@ void skinLightCS(uint3 id : SV_DispatchThreadID) {
         float smith = 1 - nv * log(1 + 1 / nv);
         float specInt = lerp(1, smith, r * r);
         float3 refl = filteredReflection(pixel, float4(N, r));
+        if (!isFinite3(refl)) refl = 0;
         float3 Senv = Fv * refl * (1 - broad) + f0 * specInt * broad * I;
-        skinDOut[pixel] = float4(D, 1);
-        skinSharpOut[pixel] = float4(S + Senv + s.glow.rgb, 0);
+        skinDOut[pixel] = float4(clampHalfPos3(D), 1);
+        skinSharpOut[pixel] = float4(clampHalfPos3(S + Senv + s.glow.rgb), 0);
         return;
     }
 
@@ -255,11 +256,12 @@ void skinLightCS(uint3 id : SV_DispatchThreadID) {
     float rTrace = max(.26, r);
     float m = 1.0 - smoothstep(.32, .65, rTrace);
     float3 Lrefl = filteredReflection(pixel, float4(N, rTrace));
+    if (!isFinite3(Lrefl)) Lrefl = 0;
     float3 Senv = 0.65 * e1_v * (m * Lrefl + (1.0 - m) * I) + 0.35 * e2_v * I;
 
     // Backlit thin-tissue transmission (ears, fingers).
     float3 B = skinBacklight(P, G, s.smoothNormal, r, f0, e_v, ebar, isHead, pixel);
 
-    skinDOut[pixel] = float4(D, 1);
-    skinSharpOut[pixel] = float4(S + Senv + B + s.glow.rgb, 0);
+    skinDOut[pixel] = float4(clampHalfPos3(D), 1);
+    skinSharpOut[pixel] = float4(clampHalfPos3(S + Senv + B + s.glow.rgb), 0);
 }

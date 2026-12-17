@@ -15,24 +15,25 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
         float3 delta = frame.skyLight.w * disk(l, sample2D(pixel, 1));
         float3 v = normalize(frame.eyeHours.xyz - p);
 #ifdef TATARA_COOKED
-        int profile = surfaceProfile(motionMap[pixel].w);
-        if (isSkinProfile(profile)) {
-            // Facial brows sit 0.35-0.54 mm above skin; use a tighter local bias on skin.
+        float4 motion = motionMap[pixel];
+        int profile = surfaceProfile(motion.w);
+        float receiverW = 2.0 * abs(motion.z) / max(1.0, frame.projInfo.x);
+        float tanSun = frame.skyLight.w;
+        float3 l0 = normalize(l + delta), l1 = normalize(l - delta);
+        if (isHairProfile(profile)) {
+            shadow = .5 * (sunVisibility(p, n, l0, v, .00025, receiverW, tanSun, true)
+                         + sunVisibility(p, n, l1, v, .00025, receiverW, tanSun, true));
+        } else if (isSkinProfile(profile)) {
             float3 g = decodeOctUnorm(float2(baseMap[pixel].a, opticsMap[pixel].x));
-            float3 l0 = normalize(l + delta), l1 = normalize(l - delta);
-            float v0 = (frame.controls.y & Effect::shadows) == 0 ? 1 :
-                       (dot(g, l0) <= 0 || dot(n, l0) <= 0 ? 0 :
-                        (occluded(rayOrigin(p, g, v, .00022), l0, rayLimit) ? 0 : 1));
-            float v1 = (frame.controls.y & Effect::shadows) == 0 ? 1 :
-                       (dot(g, l1) <= 0 || dot(n, l1) <= 0 ? 0 :
-                        (occluded(rayOrigin(p, g, v, .00022), l1, rayLimit) ? 0 : 1));
+            float v0 = dot(n, l0) <= 0 ? 0 : sunVisibility(p, g, l0, v, .00022, receiverW, tanSun);
+            float v1 = dot(n, l1) <= 0 ? 0 : sunVisibility(p, g, l1, v, .00022, receiverW, tanSun);
             shadow = .5 * (v0 + v1);
         } else if (isEyeGlobeProfile(profile)) {
-            // Recessed iris sits ~2 mm behind lid margins; use 0.05 mm bias to preserve lid/lash shadow.
-            shadow = .5 * (visibility(p, n, normalize(l + delta), v, .00005)
-                         + visibility(p, n, normalize(l - delta), v, .00005));
+            shadow = .5 * (sunVisibility(p, n, l0, v, .00005, receiverW, tanSun)
+                         + sunVisibility(p, n, l1, v, .00005, receiverW, tanSun));
         } else {
-            shadow = .5 * (visibility(p,n,normalize(l+delta),v) + visibility(p,n,normalize(l-delta),v));
+            shadow = .5 * (sunVisibility(p, n, l0, v, .00125, receiverW, tanSun)
+                         + sunVisibility(p, n, l1, v, .00125, receiverW, tanSun));
         }
 #else
         shadow = .5 * (visibility(p,n,normalize(l+delta),v) + visibility(p,n,normalize(l-delta),v));

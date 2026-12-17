@@ -37,7 +37,21 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     if (mat.emissiveMap != 0xffffffffu) glow = sampleHit(mat.emissiveMap, uv, lod);
     Surface s = evaluate(mat, tint, n, t, sampleHit(mat.albedoMap, uv, lod),
         sampleHit(mat.normalMap, uv, lod), sampleHit(mat.surfaceMap, uv, lod), glow);
-    if (mat.doubleSided && dot(n, dir) > 0) s.normal = -s.normal;
+    if (isHairProfile(s.profile)) {
+        float2 flow = unpackFlow(a.tint) * w.x + unpackFlow(b.tint) * w.y + unpackFlow(c.tint) * w.z;
+        float3 T, Nf;
+        computeHairBasis(n, t, s.normal, flow, T, Nf);
+        if (mat.doubleSided && dot(n, dir) > 0) Nf = -Nf;
+        s.normal = Nf;
+        s.hairTangent = T;
+        s.hairVariance = 0.004;
+        s.glow.rgb = 0;
+        s.emission = 0;
+        s.metallic = 0;
+        s.reflectance = 0.04652057;
+    } else if (mat.doubleSided && dot(n, dir) > 0) {
+        s.normal = -s.normal;
+    }
     return s;
 #else
     return evaluate(mat, tint, n, t,
@@ -124,6 +138,16 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
     float nl = dot(s.normal, frame.sun.xyz);
     float facing = nl < 0 ? -1 : 1;
     if (dot(s.normal, direction) >= 0) return color;
+#ifdef TATARA_COOKED
+    if (isHairProfile(s.profile)) {
+        // Diffuse-bounce hair hits use broad albedo + gentle wrap rather than inlining full
+        // 3-lobe Marschner & fractional traversal into indirectCS (saves ~0.45 ms on RTX 4060).
+        if (frame.sun.w > 0) {
+            float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, .00025);
+            color += (s.albedo + 0.015) * (sun * frame.sun.w * (0.35 / PI)) * frame.sunTint.rgb;
+        }
+    } else
+#endif
     if ((nl > 0 || s.transmission > 0) && frame.sun.w > 0) {
         float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction);
         // Integrate the solar highlight over a broad lobe on a diffuse
@@ -184,8 +208,11 @@ float3 indirectAt(int2 p, float3 position) {
                 float delta = abs(depthMap[q] - depth);
                 float w = saturate(dot(n, normalMap[q].xyz));
                 w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
-                total += indirectMap[tap].rgb * w;
-                weight += w;
+                float3 tapC = indirectMap[tap].rgb;
+                if (w > 0 && isFinite3(tapC)) {
+                    total += tapC * w;
+                    weight += w;
+                }
             }
         }
         if (weight < .025) return traceIndirect(p, position, n, normalize(frame.eyeHours.xyz - position), bias);
@@ -204,8 +231,11 @@ float3 indirectAt(int2 p, float3 position) {
             float delta = abs(depthMap[q] - depth);
             float w = saturate(dot(n, normalMap[q].xyz));
             w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
-            total += indirectMap[tap].rgb * w;
-            weight += w;
+            float3 tapC = indirectMap[tap].rgb;
+            if (w > 0 && isFinite3(tapC)) {
+                total += tapC * w;
+                weight += w;
+            }
         }
     }
     // Thin surfaces may have no matching neighbour. Trace their own

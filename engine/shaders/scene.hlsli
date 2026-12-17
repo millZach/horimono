@@ -57,6 +57,8 @@ struct Surface {
     int profile;
     float3 geoNormal, smoothNormal;
     float scleraMask, irisFocusMask;
+    float3 hairTangent;
+    float hairVariance;
 #endif
 };
 [[vk::binding(0)]] ConstantBuffer<Frame> frame;
@@ -91,6 +93,13 @@ static const float alphaCutoff = .5;
 
 float3 unpackTint(uint v) {
     return float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0;
+}
+
+float2 unpackFlow(uint v) {
+    float angle = float((v >> 24) & 255u) * (2.0 * PI / 256.0);
+    float s, c;
+    sincos(angle, s, c);
+    return float2(c, s);
 }
 
 float3 worldPoint(float2 uv, float depth) {
@@ -140,8 +149,50 @@ bool isEyeGlobeProfile(int profile) {
     return profile == Profile::eyeGlobe;
 }
 
+bool isHairProfile(int profile) {
+    return profile == Profile::hair || profile == Profile::hairShort;
+}
+
+bool isHairKind(uint flags) {
+    uint kind = flags & MaterialFlag::kindMask;
+    return kind == SurfaceKind::hair || kind == SurfaceKind::hairShort;
+}
+
 bool isScatterProfile(int profile) {
     return isSkinProfile(profile) || isEyeGlobeProfile(profile);
+}
+
+static const float HALF_MAX = 65504.0;
+
+bool isFinite3(float3 v) {
+    return isfinite(v.x + v.y + v.z);
+}
+
+bool isFinite4(float4 v) {
+    return isfinite(v.x + v.y + v.z + v.w);
+}
+
+float3 clampHalfPos3(float3 v) {
+    return isFinite3(v) ? clamp(v, 0.0, HALF_MAX) : 0;
+}
+
+float3 safeNormalize(float3 v, float3 fallback = float3(0, 1, 0)) {
+    float l2 = dot(v, v);
+    return (isfinite(l2) && l2 > 1e-12) ? v * rsqrt(l2) : fallback;
+}
+
+void computeHairBasis(float3 nVert, float4 tVert, float3 bumpN, float2 flow, out float3 T, out float3 Nf) {
+    float3 Ng = safeNormalize(nVert);
+    float3 tProj = tVert.xyz - Ng * dot(Ng, tVert.xyz);
+    float3 fallbackU = safeNormalize(cross(abs(Ng.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), Ng), float3(1, 0, 0));
+    float3 U = safeNormalize(tProj, fallbackU);
+    float3 B = cross(Ng, U) * (tVert.w < 0 ? -1.0 : 1.0);
+    float2 f = (all(isfinite(flow)) && dot(flow, flow) > 1e-6) ? normalize(flow) : float2(0, -1);
+    float3 T0 = safeNormalize(f.x * U + f.y * B, U);
+    float3 bN = safeNormalize(bumpN, Ng);
+    float3 Tp = T0 - bN * dot(bN, T0);
+    T = safeNormalize(Tp, T0);
+    Nf = safeNormalize(lerp(Ng, bN, 0.25), Ng);
 }
 
 bool inClearBounds(int2 p) {
@@ -191,6 +242,8 @@ Surface loadSurface(int2 pixel) {
     s.smoothNormal = s.normal;
     s.scleraMask = 0;
     s.irisFocusMask = 0;
+    s.hairTangent = float3(0, -1, 0);
+    s.hairVariance = 0;
     if (s.profile < 0) s.emission = 0;
     if (isSkinProfile(s.profile)) {
         s.geoNormal = decodeOctUnorm(float2(base.a, s.reflectance));
@@ -208,6 +261,13 @@ Surface loadSurface(int2 pixel) {
         s.irisFocusMask = s.reflectance;
         s.metallic = 0;
         s.reflectance = 0.0192;
+        s.transmission = 0;
+    } else if (isHairProfile(s.profile)) {
+        s.hairTangent = decodeOct(s.glow.rg);
+        s.hairVariance = max(0.0, s.glow.b);
+        s.glow.rgb = 0;
+        s.metallic = 0;
+        s.reflectance = 0.04652057;
         s.transmission = 0;
     }
 #endif
@@ -247,6 +307,8 @@ Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, flo
     s.smoothNormal = normal;
     s.scleraMask = 0;
     s.irisFocusMask = 0;
+    s.hairTangent = float3(0, -1, 0);
+    s.hairVariance = 0;
 #else
     s.albedo = saturate(mat.color.rgb * tint * (2 * base));
     s.roughness = clamp(mat.roughness * (2 * orm.x), 0.036, 1.0);

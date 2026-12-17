@@ -54,7 +54,10 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     float2 uv = clamp(position.xy*.25,.5,size-.5)/size;
     float3 glint = 0;
 #ifdef TATARA_COOKED
-    if (view == View::lit && inClearBounds(p)) glint = opticsGlint[p].rgb;
+    if (view == View::lit && inClearBounds(p)) {
+        float3 g = opticsGlint[p].rgb;
+        if (isFinite3(g)) glint = max(0, g);
+    }
 #endif
     float3 c = displayColor(position.xy,p,.13*bloom.SampleLevel(repeatSampler,uv,0).rgb,glint);
     if (view == View::albedo) c = baseMap[p].rgb;

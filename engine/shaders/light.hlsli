@@ -1,4 +1,5 @@
 #include "ray.hlsli"
+#include "hair.hlsli"
 
 float3 fresnel(float3 f0, float cosine) {
     float k = 1 - saturate(cosine);
@@ -49,8 +50,21 @@ float3 aerial(float3 color, float3 direction, float distance) {
     return lerp(color, frame.air.rgb, previous.y);
 }
 
+float3 directResponse(Surface s, float3 v, float3 l) {
+#ifdef TATARA_COOKED
+    if (isHairProfile(s.profile)) {
+        HairParams hp = hairParamsFor(s.albedo, s.roughness, s.glow.a, s.hairVariance, s.profile == Profile::hairShort);
+        return hairDirect(s.hairTangent, v, l, hp);
+    }
+#endif
+    return brdf(s, v, l);
+}
+
 float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
     float3 sum = 0;
+#ifdef TATARA_COOKED
+    bool isHair = isHairProfile(s.profile);
+#endif
     [loop] for (uint i = 0; i < 12; ++i) {
         if (frame.lights[i].w <= 0) break;
         float3 delta = frame.lights[i].xyz - p;
@@ -59,10 +73,14 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
         if (cutoff > 0) {
             float distance = sqrt(max(r2, 1e-6));
             float3 l = delta / distance;
+#ifdef TATARA_COOKED
+            if (!isHair && dot(s.normal, l) < 0 && s.transmission == 0) continue;
+#else
             if (dot(s.normal,l) < 0 && s.transmission == 0) continue;
+#endif
             // Bound the visible contribution before either shadow query.
             // Testing after the BRDF protects small, bright specular glints.
-            float3 unshadowed = frame.intensity[i].rgb * (cutoff * cutoff / (.16 + r2)) * brdf(s, v, l);
+            float3 unshadowed = frame.intensity[i].rgb * (cutoff * cutoff / (.16 + r2)) * directResponse(s, v, l);
             if (all(unshadowed < .0004)) continue;
             // Stop at the emitter's surface. Its housing and any geometry
             // between the emitter and this point remain shadow casters.
@@ -70,8 +88,12 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
             float visible = 1;
             if ((frame.controls.y & Effect::shadows) && reach > .002) {
                 float3 n = dot(s.normal,l) < 0 ? -s.normal : s.normal;
-                float3 origin = rayOrigin(p,n,v);
                 float3 span = .4 * frame.intensity[i].w * disk(l, sample2D(pixel, 4+i));
+#ifdef TATARA_COOKED
+                float3 origin = isHair ? p + n * offsetFor(p, .00025) : rayOrigin(p, n, v);
+#else
+                float3 origin = rayOrigin(p,n,v);
+#endif
                 if (occluded(origin, normalize(delta + span), reach)) visible -= .5;
                 if (occluded(origin, normalize(delta - span), reach)) visible -= .5;
             }
@@ -82,6 +104,12 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
 }
 
 float3 indirectDiffuse(Surface s, float3 incident, float3 v) {
+#ifdef TATARA_COOKED
+    if (isHairProfile(s.profile)) {
+        HairParams hp = hairParamsFor(s.albedo, s.roughness, s.glow.a, s.hairVariance, s.profile == Profile::hairShort);
+        return hairIndirect(s.hairTangent, v, incident, s.glow.a, hp);
+    }
+#endif
     // The broad specular lobe shares the diffuse sample when the narrow
     // reflection pass fades out. For GGX at unit roughness the hemisphere
     // integral of the Smith term is 1 - N.V * log(1 + 1 / N.V).
@@ -99,7 +127,7 @@ float3 indirectDiffuse(Surface s, float3 incident, float3 v) {
 }
 
 float3 illuminate(Surface s, float3 p, float3 v, float shadow, float3 incident, uint2 pixel) {
-    float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
+    float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * directResponse(s, v, frame.sun.xyz);
 #ifdef TATARA_COOKED
     direct += s.glow.rgb;
 #endif

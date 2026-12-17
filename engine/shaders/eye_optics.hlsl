@@ -21,7 +21,7 @@ EyeVaryings eyeVS(uint id : SV_VertexID) {
     float3 n = v.normal;
     float4 t = v.tangent;
     transformBasis((float3x3)obj.transform, n, t);
-    o.normal = normalize(n);
+    o.normal = safeNormalize(n);
     o.material = v.material;
     return o;
 }
@@ -97,7 +97,7 @@ float3 shadeEyeReflectedHit(Hit hit, float3 origin, float3 dir, uint2 pixel) {
         if (measured.a != 0) diffuse = measured.rgb;
         else diffuse = traceIndirect(pixel, pHit, s.normal, -dir);
     }
-    float3 color = frame.sunTint.rgb * frame.sun.w * sun * brdf(s, -dir, frame.sun.xyz)
+    float3 color = frame.sunTint.rgb * frame.sun.w * sun * directResponse(s, -dir, frame.sun.xyz)
                  + s.glow.rgb + s.albedo * s.emission + indirectDiffuse(s, diffuse, -dir);
     return aerial(min(color, 12.0), dir, t);
 }
@@ -124,7 +124,7 @@ EyeOut eyePS(EyeVaryings v) {
     float3 toEye = frame.eyeHours.xyz - P;
     float distEye = max(1e-4, length(toEye));
     float3 V = toEye / distEye;
-    float3 N = normalize(v.normal);
+    float3 N = safeNormalize(v.normal);
     if (dot(N, V) < 0) {
         N = -N;
         dndxRaw = -dndxRaw;
@@ -135,7 +135,7 @@ EyeOut eyePS(EyeVaryings v) {
     // jitter never moves the pinpoint solar highlight.
     float2 shift = frame.jitter.xy * frame.size.xy;
     float3 Pc = P + dpdx * shift.x + dpdy * shift.y;
-    float3 Nc = normalize(N + dndxRaw * shift.x + dndyRaw * shift.y);
+    float3 Nc = safeNormalize(N + dndxRaw * shift.x + dndyRaw * shift.y, N);
     if (dot(Nc, V) < 0.02) Nc = N;
     float3 toEyeC = frame.eyeHours.xyz - Pc;
     float distEyeC = max(1e-4, length(toEyeC));
@@ -194,8 +194,11 @@ EyeOut eyePS(EyeVaryings v) {
                                             float3 pScreen = worldPoint((pq + 0.5) * frame.size.zw, qd);
                                             if (length(pScreen - Q) < 0.0022) {
                                                 float w = (dx == 0 ? 1.0 - f.x : f.x) * (dy == 0 ? 1.0 - f.y : f.y);
-                                                sumC += hdrMap[pq].rgb * w;
-                                                sumW += w;
+                                                float3 hc = hdrMap[pq].rgb;
+                                                if (w > 0.0 && isFinite3(hc)) {
+                                                    sumC += hc * w;
+                                                    sumW += w;
+                                                }
                                             }
                                         }
                                     }
@@ -292,7 +295,9 @@ EyeOut eyePS(EyeVaryings v) {
     // Transmitted refracted iris + environment reflection go into TAA (O) for smooth subpixel
     // anti-aliasing of the horizon line and wet margin; Tokuyoshi-filtered direct catchlights (S)
     // stay unjittered outside TAA history in G and are added before bloom & display.
-    outVal.trans = float4((1.0 - Fv) * kRefr * refrColor + Fv * reflColor, Fv + (1.0 - Fv) * kRefr);
-    outVal.glint = float4(S, Fvc);
+    float3 safeRefr = clampHalfPos3(refrColor);
+    float3 safeRefl = clampHalfPos3(reflColor);
+    outVal.trans = float4(clampHalfPos3((1.0 - Fv) * kRefr * safeRefr + Fv * safeRefl), saturate(Fv + (1.0 - Fv) * kRefr));
+    outVal.glint = float4(clampHalfPos3(S), saturate(Fvc));
     return outVal;
 }

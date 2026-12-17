@@ -48,6 +48,15 @@ struct Hit {
 };
 
 #ifdef TATARA_COOKED
+RayDesc makeRay(float3 origin, float3 direction, float tMax) {
+    RayDesc r;
+    r.Origin = origin;
+    r.TMin = 0;
+    r.Direction = direction;
+    r.TMax = tMax;
+    return r;
+}
+
 bool covered(uint instance, uint primitive, float2 bary) {
     uint first = objects[instance].range.x + primitive * 3;
     Vertex a = vertices[indices[first]];
@@ -56,6 +65,56 @@ bool covered(uint instance, uint primitive, float2 bary) {
     float2 uv = a.uv * (1 - bary.x - bary.y) + b.uv * bary.x + c.uv * bary.y;
     Material mat = materials[a.material];
     return MAP(mat.albedoMap).SampleLevel(repeatSampler, uv, 0).a * mat.opacity >= alphaCutoff;
+}
+
+// Fractional visibility query: accumulates footprint-filtered hair transmittance through
+// non-duplicate hair candidates while committing ordinary MASK and opaque blockers.
+float shadowTransmittance(RayDesc ray, float receiverWidth, float tanAngularRadius) {
+    float vis = 1.0;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xff, ray);
+    while (q.Proceed()) {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint inst = q.CandidateInstanceID();
+        uint prim = q.CandidatePrimitiveIndex();
+        float2 bary = q.CandidateTriangleBarycentrics();
+        Object obj = objects[inst];
+        uint first = obj.range.x + prim * 3u;
+        Vertex a = vertices[indices[first]];
+        Vertex b = vertices[indices[first + 1u]];
+        Vertex c = vertices[indices[first + 2u]];
+        float2 uv = a.uv * (1 - bary.x - bary.y) + b.uv * bary.x + c.uv * bary.y;
+        Material mat = materials[a.material];
+        if (!isHairKind(mat.flags)) {
+            if (MAP(mat.albedoMap).SampleLevel(repeatSampler, uv, 0).a * mat.opacity >= alphaCutoff)
+                q.CommitNonOpaqueTriangleHit();
+            continue;
+        }
+        // Compute triangle texel density in local space scaled by object basis length
+        // to avoid three 4x4 matrix multiplies inside the ray-query candidate loop.
+        float3 e1 = b.position - a.position;
+        float3 e2 = c.position - a.position;
+        float3 cr = cross(e1, e2);
+        float scale2 = dot(obj.transform[0].xyz, obj.transform[0].xyz);
+        float area2 = length(cr) * max(1e-6, scale2);
+        float2 duv1 = b.uv - a.uv;
+        float2 duv2 = c.uv - a.uv;
+        uint tw, th;
+        MAP(mat.albedoMap).GetDimensions(tw, th);
+        float density2 = float(tw) * float(th) * abs(duv1.x * duv2.y - duv1.y * duv2.x) / max(area2, 1e-14);
+        float tHit = q.CandidateTriangleRayT();
+        float cone = tHit * tanAngularRadius;
+        float w2 = receiverWidth * receiverWidth + cone * cone;
+        float lod = clamp(0.5 * log2(max(1.0, w2 * density2 * 2.0)), 0.0, 8.0);
+        float P = saturate(MAP(mat.albedoMap).SampleLevel(repeatSampler, uv, lod).a * mat.opacity);
+        float leak = (mat.flags & MaterialFlag::kindMask) == SurfaceKind::hair ? 0.04 : 0.02;
+        vis *= 1.0 - P * (1.0 - leak);
+        if (vis < (1.0 / 255.0)) {
+            q.Abort();
+            return 0.0;
+        }
+    }
+    return q.CommittedStatus() == COMMITTED_NOTHING ? vis : 0.0;
 }
 #endif
 
@@ -97,11 +156,27 @@ bool occluded(float3 origin, float3 direction, float distance) {
 
 static const float rayLimit = 65504;
 
+// Fast binary sun visibility for secondary bounces (keeps indirect/reflection VGPRs lean).
 float visibility(float3 p, float3 n, float3 l, float3 toSource, float baseBias = .00125) {
     if ((frame.controls.y & Effect::shadows) == 0) return 1;
     if (dot(n, l) <= 0) return 0;
-    return occluded(rayOrigin(p,n,toSource,baseBias), l, rayLimit) ? 0 : 1;
+    return occluded(rayOrigin(p, n, toSource, baseBias), l, rayLimit) ? 0 : 1;
 }
+
+#ifdef TATARA_COOKED
+// Primary sun visibility returning fractional hair transmittance (0..1) while keeping
+// opaque and ordinary MASK blockers exact.
+float sunVisibility(float3 p, float3 n, float3 l, float3 toSource, float baseBias = .00125,
+                    float receiverWidth = 0, float tanAngularRadius = 0, bool twoSided = false) {
+    if ((frame.controls.y & Effect::shadows) == 0) return 1;
+    if (!twoSided && dot(n, l) <= 0) return 0;
+    float3 orig = twoSided ? p + (dot(n, l) >= 0 ? n : -n) * offsetFor(p, baseBias)
+                           : rayOrigin(p, n, toSource, baseBias);
+    float rw = receiverWidth > 0 ? receiverWidth : 2.0 * length(frame.eyeHours.xyz - p) / max(1.0, frame.projInfo.x);
+    float tanR = tanAngularRadius > 0 ? tanAngularRadius : frame.skyLight.w;
+    return shadowTransmittance(makeRay(orig, l, rayLimit), rw, tanR);
+}
+#endif
 
 // Rotate the representative surface in each 2x2 cell. Reconstruction uses
 // the exact same sample coordinates, including the last odd row and column.

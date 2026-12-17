@@ -42,19 +42,24 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
             color = skinSharpMap[pixel].rgb + s.albedo * (1.0 - ev) * lerp(D, Dss, w);
         }
         float distance = length(frame.eyeHours.xyz - p);
-        hdrOut[pixel] = float4(aerial(color, -v, distance), viewZ);
+        hdrOut[pixel] = float4(clampHalfPos3(aerial(color, -v, distance)), viewZ);
         return;
     }
 #endif
     float3 indirect = indirectAt(pixel,p);
     if (frame.controls.z == View::indirect) {
-        hdrOut[pixel] = float4(indirectDiffuse(s,indirect,v),0);
+        hdrOut[pixel] = float4(clampHalfPos3(indirectDiffuse(s,indirect,v)),0);
         return;
     }
     float3 color = illuminate(s, p, v, filteredSun(pixel), indirect, pixel);
-    float3 reflected = filteredReflection(pixel, normalMap[pixel]);
-    float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(s.normal, v));
-    color += F * reflected * (1 - smoothstep(.32, .65, s.roughness));
+#ifdef TATARA_COOKED
+    if (!isHairProfile(s.profile))
+#endif
+    {
+        float3 reflected = filteredReflection(pixel, normalMap[pixel]);
+        float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(s.normal, v));
+        if (isFinite3(reflected)) color += F * reflected * (1 - smoothstep(.32, .65, s.roughness));
+    }
     float distance = length(frame.eyeHours.xyz - p);
-    hdrOut[pixel] = float4(aerial(color, -v, distance), mul(frame.vp, float4(p, 1)).w);
+    hdrOut[pixel] = float4(clampHalfPos3(aerial(color, -v, distance)), mul(frame.vp, float4(p, 1)).w);
 }

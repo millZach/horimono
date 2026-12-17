@@ -103,8 +103,9 @@ float3 skinBurleyAxisSet(Texture2D<float4> src, int2 pixel, int2 axis, int profi
     float3 center = src[pixel].rgb;
     float3 w[7];
     skinBurleyWeightsRGB(dpx, tableBase, maxD, w);
-    float3 sum = center * w[0];
-    float3 total = w[0];
+    bool centerOk = isFinite3(center);
+    float3 sum = centerOk ? center * w[0] : 0;
+    float3 total = centerOk ? w[0] : 0;
     int2 limit = int2(frame.size.xy) - 1;
     float sigma = max(0.0012, 1.8 * viewZ / max(1.0, frame.projInfo.x));
 
@@ -144,12 +145,16 @@ float3 skinBurleyAxisSet(Texture2D<float4> src, int2 pixel, int2 axis, int profi
             float h = dot(bSum, bSum) > 1e-6 ? abs(dot(Q - P, normalize(bSum))) : length(Q - P);
             if (h > 4.0 * sigma) break;
             float gate = smoothstep(-0.3, 0.35, c) * exp2(-(h / sigma) * (h / sigma));
-            sum += src[q].rgb * (wk * gate);
-            total += wk * gate;
+            float3 sc = src[q].rgb;
+            // Reject invalid or zero-weight taps by selection so NaN/Inf can never spread.
+            if (gate > 0.0 && isFinite3(sc)) {
+                sum += sc * (wk * gate);
+                total += wk * gate;
+            }
             prevOff = off;
         }
     }
-    return sum / max(total, 1e-6);
+    return any(total > 1e-6) ? clampHalfPos3(sum / max(total, 1e-6)) : 0;
 }
 
 float3 skinBurleyAxis(Texture2D<float4> src, int2 pixel, int2 axis, int profile, float3 P, float3 Up, float viewZ) {

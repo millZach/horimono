@@ -27,8 +27,14 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
     float lod = footprint(t, .002 + roughness*roughness*.18);
     Surface s = hitSurface(result.instance, result.primitive, result.bary, lod, dir, previousDelta);
     float3 toward = s.normal;
+    bool hitHair = false;
+#ifdef TATARA_COOKED
+    hitHair = isHairProfile(s.profile);
+    if ((s.transmission > 0 || hitHair) && dot(toward,frame.sun.xyz) < 0) toward = -toward;
+#else
     if (s.transmission > 0 && dot(toward,frame.sun.xyz) < 0) toward = -toward;
-    float sun = visibility(hit, toward, frame.sun.xyz, -dir);
+#endif
+    float sun = visibility(hit, toward, frame.sun.xyz, -dir, hitHair ? .00025 : .00125);
     float3 diffuse = 0;
     if ((frame.controls.y & Effect::indirect) && (s.metallic < 1 || s.roughness > .32)) {
         float4 measured = previousLight(hit + previousDelta, s.normal, skinned);
@@ -66,6 +72,10 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     bool eyeGlobe = false;
 #ifdef TATARA_COOKED
     int profile = surfaceProfile(motionMap[pixel].w);
+    if (isHairProfile(profile)) {
+        reflectionOut[pixel] = 0;
+        return;
+    }
     skin = isSkinProfile(profile);
     eyeGlobe = isEyeGlobeProfile(profile);
 #endif
@@ -82,13 +92,15 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
         float4 other = normalMap[q];
         bool otherSkin = false;
         bool otherGlobe = false;
+        bool otherHair = false;
 #ifdef TATARA_COOKED
         int otherProfile = surfaceProfile(motionMap[q].w);
         otherSkin = isSkinProfile(otherProfile);
         otherGlobe = isEyeGlobeProfile(otherProfile);
+        otherHair = isHairProfile(otherProfile);
 #endif
         float otherR = otherSkin ? max(.26, other.w) : other.w;
-        if (any(q != pixel) && otherSkin == skin && otherGlobe == eyeGlobe && otherR < .65 && abs(rTrace - otherR) < .06 &&
+        if (any(q != pixel) && !otherHair && otherSkin == skin && otherGlobe == eyeGlobe && otherR < .65 && abs(rTrace - otherR) < .06 &&
             dot(n.xyz, other.xyz) > .985 && abs(depth - depthMap[q]) < .00016) {
             reflectionOut[pixel] = float4(-1,-1,-1,0);
             return;

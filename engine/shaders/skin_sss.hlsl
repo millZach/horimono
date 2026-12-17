@@ -11,7 +11,7 @@ void skinBlurXCS(uint3 id : SV_DispatchThreadID) {
     float depth = depthMap[pixel];
     if (depth == 0) return;
     if (isEyeGlobeProfile(profile) && baseMap[pixel].a <= 0.25) {
-        skinXOut[pixel] = skinDMap[pixel];
+        skinXOut[pixel] = float4(clampHalfPos3(skinDMap[pixel].rgb), 1);
         return;
     }
 
@@ -20,5 +20,5 @@ void skinBlurXCS(uint3 id : SV_DispatchThreadID) {
     float3 Up = skinSmoothNormalAt(pixel, profile);
     float viewZ = mul(frame.vp, float4(P, 1)).w;
     float3 blurred = skinBurleyAxis(skinDMap, pixel, int2(1, 0), profile, P, Up, viewZ);
-    skinXOut[pixel] = float4(blurred, 1);
+    skinXOut[pixel] = float4(clampHalfPos3(blurred), 1);
 }

@@ -34,14 +34,18 @@ float3 accumulate(int2 cell, int2 pixel, float3 value, bool eyeGlobe, out uint a
             bool oldSkinned = (bits & 0x8000u) != 0;
             bool oldGlobe = oldSkinned && ((bits & 8u) != 0);
             float z = oldSkinned ? f16tof32((bits & ~15u) | 8u) : f16tof32((bits & ~7u) | 4u);
-            if (oldGlobe != eyeGlobe || abs(z - motion.z) > tolerance || old.w == 0 || any(q < 0) || any(q >= int2(dimensions))) w = 0;
+            bool valid = oldGlobe == eyeGlobe && abs(z - motion.z) <= tolerance && old.w != 0 &&
+                         all(q >= 0) && all(q < int2(dimensions)) && isFinite3(old.rgb);
 #else
             float z = f16tof32((bits & ~7u) | 4u);
-            if (abs(z - motion.z) > tolerance || old.w == 0 || any(q < 0) || any(q >= int2(dimensions))) w = 0;
+            bool valid = abs(z - motion.z) <= tolerance && old.w != 0 &&
+                         all(q >= 0) && all(q < int2(dimensions)) && isFinite3(old.rgb);
 #endif
-            total += old.rgb * w;
-            ages += (bits & 7u) * w;
-            weight += w;
+            if (valid && w > 0) {
+                total += old.rgb * w;
+                ages += (bits & 7u) * w;
+                weight += w;
+            }
         }
     }
     if (weight < .1) return value;
@@ -80,12 +84,14 @@ float3 reconstruct(uint2 coord, Tap center) {
             float plane = dot(sample.position - center.position, center.normal) / tolerance;
             float w = align * align;
             w = w * w * w * w * exp2(-.04 * (x*x + y*y) - plane * plane);
-            if (center.light.w * sample.light.w <= 0) w = 0;
+            if (center.light.w * sample.light.w > 0
 #ifdef TATARA_COOKED
-            if (center.eyeGlobe != sample.eyeGlobe) w = 0;
+                && center.eyeGlobe == sample.eyeGlobe
 #endif
-            sum += sample.light.rgb * w;
-            weight += w;
+                && w > 0 && isFinite3(sample.light.rgb)) {
+                sum += sample.light.rgb * w;
+                weight += w;
+            }
         }
     }
     return sum / max(.001, weight);
@@ -140,5 +146,6 @@ void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThread
         result.w = f16tof32((packed & ~7u) | age);
 #endif
     }
+    result.rgb = clampHalfPos3(result.rgb);
     indirectOut[id.xy] = result;
 }

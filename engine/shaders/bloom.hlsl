@@ -18,8 +18,11 @@ float3 highlights(int2 p) {
 
 #ifdef TATARA_COOKED
 float3 highlightsWithGlint(int2 p) {
-    float3 c = resolved[p].rgb;
-    if (inClearBounds(p)) c += opticsGlint[p].rgb;
+    float3 c = clampHalfPos3(resolved[p].rgb);
+    if (inClearBounds(p)) {
+        float3 g = opticsGlint[p].rgb;
+        if (isFinite3(g)) c += max(0, g);
+    }
     return highlightColor(c);
 }
 #endif

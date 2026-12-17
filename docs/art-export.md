@@ -66,6 +66,21 @@ In the art repo, each place or character has an `export/` folder:
 
 Positions are metres and rotations are quaternions (x, y, z, w), both in glTF's axes. A place the player walks must have a `player-start` marker.
 
+A place's scene file also carries the light its art was checked under (`docs/adr/0012-one-neutral-display-curve-and-one-exposure.md`). These fields are optional, and a scene without them uses the game's own values:
+
+```json
+{
+  "sun": { "hour": 7.5, "direction_to_sun": [0.6, 0.45, 0.66],
+           "color": [1.0, 0.65, 0.4], "strength": 13.2, "angle_degrees": 0.48 },
+  "exposure_stops": 0.9,
+  "air": { "color": [0.02, 0.103, 0.267], "stops": [[0, 0.0], [850, 0.062], [9500, 0.65]] }
+}
+```
+
+- `sun.color` and `sun.strength` are Blender's sun colour and strength (watts a square metre: a white matte surface facing a sun of strength 1 gives off 1/π). `angle_degrees` is the sun's width.
+- `exposure_stops` is the exposure the place's pictures were approved at.
+- `air` is colour by distance: at each distance in metres, that fraction of `color` is mixed into what is seen there, with straight lines between stops.
+
 ## The budget file
 
 ```json

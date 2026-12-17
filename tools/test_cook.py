@@ -1,6 +1,7 @@
 # Usage: python tools/test_cook.py build/release/bin/tatara-cook tests/assets
 """Exercise the offline cooker against real, locally mutated Blender exports."""
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -246,6 +247,125 @@ class Cooker(unittest.TestCase):
     def test_jobs_needs_positive_integer(self):
         for value in (0, -1, "2.5", "a"):
             self.cook("--jobs", jobs=value)
+
+    @staticmethod
+    def read_cooked_vertices(mesh_path):
+        raw = mesh_path.read_bytes()
+        off = 0
+        magic, _version = struct.unpack_from("<2I", raw, off)
+        assert magic == 0x48534D54
+        off += 8
+        tex_n, = struct.unpack_from("<I", raw, off); off += 4 + tex_n * 24
+        mat_n, = struct.unpack_from("<I", raw, off); off += 4 + mat_n * 80
+        name_n, = struct.unpack_from("<I", raw, off); off += 4
+        for _ in range(name_n):
+            slen, = struct.unpack_from("<I", raw, off); off += 4 + slen
+        vertices = []
+        for _ in range(2):  # solid, masked
+            vn, = struct.unpack_from("<I", raw, off); off += 4
+            for _ in range(vn):
+                px, py, pz, _m, nx, ny, nz, _t, tx, ty, tz, tw, u, v, _wx, _wy = struct.unpack_from("<3fI3fI4f2f2f", raw, off)
+                vertices.append(((px, py, pz), (nx, ny, nz), (tx, ty, tz, tw), (u, v)))
+                off += 64
+            in_n, = struct.unpack_from("<I", raw, off); off += 4 + in_n * 4
+            inf_n, = struct.unpack_from("<I", raw, off); off += 4 + inf_n * 20
+            em_n, = struct.unpack_from("<I", raw, off); off += 4 + em_n * 36
+        return vertices
+
+    def set_attribute(self, path, name, values, fmt, acc_type):
+        def edit(doc, add):
+            attrs = doc["meshes"][0]["primitives"][0]["attributes"]
+            view = add(b"".join(struct.pack(fmt, *v) for v in values))
+            attrs[name] = len(doc["accessors"])
+            doc["accessors"].append(dict(bufferView=view, componentType=5126, count=len(values), type=acc_type))
+        change_glb(path, edit)
+
+    def assert_valid_basis(self, vertices):
+        self.assertTrue(vertices)
+        for _pos, n, t, _uv in vertices:
+            self.assertTrue(all(math.isfinite(c) for c in n + t))
+            nlen = math.sqrt(sum(c * c for c in n))
+            tlen = math.sqrt(t[0] ** 2 + t[1] ** 2 + t[2] ** 2)
+            self.assertAlmostEqual(nlen, 1.0, places=4)
+            self.assertAlmostEqual(tlen, 1.0, places=4)
+            self.assertAlmostEqual(sum(a * b for a, b in zip(n, t[:3])), 0.0, places=4)
+            self.assertIn(t[3], (-1.0, 1.0))
+
+    def test_zero_tangent_repaired(self):
+        self.cook()
+        before = set(self.out.glob("*.mesh"))
+        self.set_attribute(self.card, "TANGENT", [(0.0, 0.0, 0.0, 1.0)] * 4, "<4f", "VEC4")
+        out = self.cook()
+        self.assertIn("card.glb", out)
+        self.assertIn("Plane", out)
+        self.assertIn("4", out)
+        added = list(set(self.out.glob("*.mesh")) - before)
+        self.assertEqual(len(added), 1)
+        verts = self.read_cooked_vertices(added[0])
+        self.assert_valid_basis(verts)
+        # Card lies in the XY plane with U along +X; UV-derived tangent must point along +X.
+        for _pos, _n, t, _uv in verts:
+            self.assertGreater(abs(t[0]), 0.99)
+
+    def test_parallel_tangent_repaired(self):
+        self.cook()
+        before = set(self.out.glob("*.mesh"))
+        # Card normals are along +Z (0, 0, 1).
+        self.set_attribute(self.card, "TANGENT", [(0.0, 0.0, 1.0, 1.0)] * 4, "<4f", "VEC4")
+        out = self.cook()
+        self.assertIn("card.glb", out)
+        self.assertIn("Plane", out)
+        self.assertIn("4", out)
+        added = list(set(self.out.glob("*.mesh")) - before)
+        self.assertEqual(len(added), 1)
+        self.assert_valid_basis(self.read_cooked_vertices(added[0]))
+
+    def test_non_finite_tangent_repaired(self):
+        self.cook()
+        before = set(self.out.glob("*.mesh"))
+        nan, inf = float("nan"), float("inf")
+        self.set_attribute(self.card, "TANGENT",
+                           [(nan, 0.0, 0.0, 1.0), (inf, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, nan), (1.0, 0.0, 0.0, 0.0)],
+                           "<4f", "VEC4")
+        out = self.cook()
+        self.assertIn("card.glb", out)
+        self.assertIn("Plane", out)
+        self.assertIn("4", out)
+        added = list(set(self.out.glob("*.mesh")) - before)
+        self.assertEqual(len(added), 1)
+        self.assert_valid_basis(self.read_cooked_vertices(added[0]))
+
+    def test_degenerate_uv_tangent_falls_back_to_perpendicular(self):
+        self.cook()
+        before = set(self.out.glob("*.mesh"))
+        self.set_attribute(self.card, "TANGENT", [(0.0, 0.0, 0.0, 1.0)] * 4, "<4f", "VEC4")
+        self.set_attribute(self.card, "TEXCOORD_0", [(0.5, 0.5)] * 4, "<2f", "VEC2")
+        out = self.cook()
+        self.assertIn("card.glb", out)
+        self.assertIn("Plane", out)
+        added = list(set(self.out.glob("*.mesh")) - before)
+        self.assertEqual(len(added), 1)
+        self.assert_valid_basis(self.read_cooked_vertices(added[0]))
+
+    def test_invalid_normals_rejected(self):
+        self.set_attribute(self.card, "NORMAL",
+                           [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0)],
+                           "<3f", "VEC3")
+        self.cook("card.glb", "Plane", "2", "normal")
+        self.set_attribute(self.card, "NORMAL",
+                           [(float("nan"), 0.0, 1.0), (0.0, float("inf"), 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0)],
+                           "<3f", "VEC3")
+        self.cook("card.glb", "Plane", "2", "normal")
+
+    def test_non_finite_positions_and_uvs_rejected(self):
+        self.set_attribute(self.card, "TEXCOORD_0",
+                           [(float("nan"), 0.0), (float("inf"), 0.0), (1.0, 0.0), (1.0, 1.0)],
+                           "<2f", "VEC2")
+        self.cook("card.glb", "Plane", "2", "UV")
+        self.set_attribute(self.card, "POSITION",
+                           [(float("nan"), 0.0, 0.0), (0.0, float("inf"), 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0)],
+                           "<3f", "VEC3")
+        self.cook("card.glb", "Plane", "2", "position")
 
 
 if __name__ == "__main__":

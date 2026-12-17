@@ -2,6 +2,7 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <string_view>
@@ -26,10 +27,27 @@ Emitter measure(const Mesh& mesh, size_t first, uint32_t material, glm::vec3 mea
     }
     require(area > 0 && std::isfinite(static_cast<float>(area)), "Invalid emissive surface area");
     auto center = moment / area;
+    require(std::isfinite(glm::dot(center, center)), "Invalid emissive surface center");
     double radius = 0;
     for (size_t i = first; i < mesh.indices.size(); ++i)
         radius = std::max(radius, glm::distance(point(i), center));
+    require(radius > 0 && std::isfinite(static_cast<float>(radius)), "Invalid emissive surface radius");
     return {glm::vec3(center), static_cast<float>(radius), mean, static_cast<float>(area), material};
+}
+
+glm::vec4 readRaw(const cgltf_accessor& data, size_t i) {
+    glm::vec4 value{};
+    require(cgltf_accessor_read_float(&data, i, glm::value_ptr(value), 4), "Invalid attribute or key");
+    return value;
+}
+
+bool finiteVec(glm::vec2 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(glm::dot(v, v)); }
+bool finiteVec(glm::vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(glm::dot(v, v)); }
+bool finiteVec(glm::vec4 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w); }
+
+glm::vec3 perpendicular(glm::vec3 n) {
+    glm::vec3 ref = std::abs(n.y) < .99f ? glm::vec3(0, 1, 0) : glm::vec3(0, 0, 1);
+    return glm::normalize(glm::cross(ref, n));
 }
 
 struct Importer {
@@ -89,6 +107,7 @@ struct Importer {
     }
 
     std::vector<uint32_t> palette;
+    std::map<std::string, size_t> repairedTangents;
 
     void influences(const cgltf_primitive& prim, size_t count, Mesh& mesh) const {
         struct Set { const cgltf_accessor* weights; const cgltf_accessor* joints; };
@@ -142,15 +161,21 @@ struct Importer {
         }
     }
 
-    void primitive(const cgltf_primitive& prim, glm::mat4 transform, CollisionMesh* hull) {
+    void primitive(const cgltf_primitive& prim, glm::mat4 transform, CollisionMesh* hull, const std::string& meshName) {
         require(prim.type == cgltf_primitive_type_triangles, "Only triangles are supported");
         auto pos = cgltf_find_accessor(&prim, cgltf_attribute_type_position, 0);
         require(pos && pos->type == cgltf_type_vec3, "Missing vertex positions");
-        auto position = [&](size_t i) { return glm::vec3(transform * glm::vec4(glm::vec3(read(*pos, i)), 1)); };
+        auto position = [&](size_t i) { return glm::vec3(transform * glm::vec4(glm::vec3(readRaw(*pos, i)), 1)); };
         if (hull) {
             indices(prim, pos->count, hull->vertices.size(), hull->indices);
             require(hull->indices.size() <= 64 * 3, hull->name + " exceeds 64 collision triangles");
-            for (size_t i = 0; i < pos->count; ++i) hull->vertices.push_back(position(i));
+            size_t badPositions = 0;
+            for (size_t i = 0; i < pos->count; ++i) {
+                auto p = position(i);
+                if (!finiteVec(p)) ++badPositions;
+                hull->vertices.push_back(p);
+            }
+            require(!badPositions, meshName + ": " + std::to_string(badPositions) + " non-finite vertex positions");
             return;
         }
         auto normal = cgltf_find_accessor(&prim, cgltf_attribute_type_normal, 0);
@@ -170,22 +195,109 @@ struct Importer {
         auto row = material(*prim.material);
         auto& mesh = prim.material->alpha_mode == cgltf_alpha_mode_mask ? model.masked : model.solid;
         influences(prim, pos->count, mesh);
+        const auto firstVertex = mesh.vertices.size();
         const auto first = mesh.indices.size();
-        indices(prim, pos->count, mesh.vertices.size(), mesh.indices);
+        indices(prim, pos->count, firstVertex, mesh.indices);
         const glm::mat3 basis(transform);
         float determinant = glm::determinant(basis);
-        require(std::abs(determinant) > 1e-12f, "Singular node transform");
+        require(std::isfinite(determinant) && std::abs(determinant) > 1e-12f, "Singular node transform");
         auto normals = glm::transpose(glm::inverse(basis));
+        size_t badPositions = 0, badNormals = 0, badUvs = 0, badColors = 0, badWind = 0, repaired = 0;
+        std::vector<uint8_t> repair(pos->count, 0);
         for (size_t i = 0; i < pos->count; ++i) {
             auto& v = mesh.vertices.emplace_back();
             v.position = position(i);
+            if (!finiteVec(v.position)) ++badPositions;
             v.material = row;
-            v.normal = glm::normalize(normals * glm::vec3(read(*normal, i)));
-            auto t = read(*tangent, i);
-            v.tangent = {glm::normalize(basis * glm::vec3(t)), determinant < 0 ? -t.w : t.w};
-            v.uv = glm::vec2(read(*uv, i));
-            if (tint) v.tint = glm::packUnorm4x8(glm::vec4(glm::vec3(read(*tint, i)), 1));
-            if (wind) v.wind = glm::vec2(read(*wind, i));
+            auto rn = glm::vec3(readRaw(*normal, i));
+            auto wn = normals * rn;
+            float nlen = glm::length(wn);
+            if (finiteVec(rn) && finiteVec(wn) && std::isfinite(nlen) && nlen > 1e-6f) {
+                v.normal = wn / nlen;
+            } else {
+                ++badNormals;
+                v.normal = {0, 1, 0};
+            }
+            auto t = readRaw(*tangent, i);
+            bool ok = finiteVec(t) && std::abs(t.w) > 1e-4f;
+            if (ok) {
+                glm::vec3 tw = basis * glm::vec3(t);
+                float len = glm::length(tw);
+                if (finiteVec(tw) && std::isfinite(len) && len > 1e-4f) {
+                    glm::vec3 tu = tw / len;
+                    glm::vec3 ortho = tu - v.normal * glm::dot(v.normal, tu);
+                    float orthoLen = glm::length(ortho);
+                    if (std::isfinite(orthoLen) && orthoLen > 1e-3f) {
+                        float sign = t.w < 0 ? -1.f : 1.f;
+                        v.tangent = {ortho / orthoLen, determinant < 0 ? -sign : sign};
+                    } else ok = false;
+                } else ok = false;
+            }
+            if (!ok) {
+                repair[i] = 1;
+                ++repaired;
+            }
+            v.uv = glm::vec2(readRaw(*uv, i));
+            if (!finiteVec(v.uv)) ++badUvs;
+            if (tint) {
+                auto c = glm::vec3(readRaw(*tint, i));
+                if (!finiteVec(c)) ++badColors;
+                else v.tint = glm::packUnorm4x8(glm::vec4(c, 1));
+            }
+            if (wind) {
+                auto w = glm::vec2(readRaw(*wind, i));
+                if (!finiteVec(w)) ++badWind;
+                else v.wind = w;
+            }
+        }
+        require(!badPositions, meshName + ": " + std::to_string(badPositions) + " non-finite vertex positions");
+        require(!badNormals, meshName + ": " + std::to_string(badNormals) + " invalid or zero-length vertex normals");
+        require(!badUvs, meshName + ": " + std::to_string(badUvs) + " non-finite UVs");
+        require(!badColors, meshName + ": " + std::to_string(badColors) + " non-finite vertex colors");
+        require(!badWind, meshName + ": " + std::to_string(badWind) + " non-finite _WIND values");
+        if (repaired) {
+            std::vector<glm::dvec3> accumT(pos->count, glm::dvec3(0)), accumB(pos->count, glm::dvec3(0));
+            for (size_t k = first; k < mesh.indices.size(); k += 3) {
+                size_t idx[3] = {mesh.indices[k] - firstVertex, mesh.indices[k+1] - firstVertex, mesh.indices[k+2] - firstVertex};
+                if (!repair[idx[0]] && !repair[idx[1]] && !repair[idx[2]]) continue;
+                const auto& v0 = mesh.vertices[firstVertex + idx[0]];
+                const auto& v1 = mesh.vertices[firstVertex + idx[1]];
+                const auto& v2 = mesh.vertices[firstVertex + idx[2]];
+                glm::dvec3 e1 = glm::dvec3(v1.position) - glm::dvec3(v0.position);
+                glm::dvec3 e2 = glm::dvec3(v2.position) - glm::dvec3(v0.position);
+                glm::dvec2 d1 = glm::dvec2(v1.uv) - glm::dvec2(v0.uv);
+                glm::dvec2 d2 = glm::dvec2(v2.uv) - glm::dvec2(v0.uv);
+                double det = d1.x * d2.y - d1.y * d2.x;
+                if (!std::isfinite(det) || std::abs(det) <= 1e-12) continue;
+                glm::dvec3 T = (e1 * d2.y - e2 * d1.y) / det;
+                glm::dvec3 B = (e2 * d1.x - e1 * d2.x) / det;
+                double lenT = glm::length(T), lenB = glm::length(B);
+                double area = glm::length(glm::cross(e1, e2));
+                if (!std::isfinite(lenT) || lenT <= 1e-9 || !std::isfinite(area) || area <= 1e-12) continue;
+                glm::dvec3 uT = T / lenT;
+                glm::dvec3 uB = (std::isfinite(lenB) && lenB > 1e-9) ? (B / lenB) : glm::dvec3(0);
+                for (size_t j : idx) {
+                    if (!repair[j]) continue;
+                    accumT[j] += uT * area;
+                    accumB[j] += uB * area;
+                }
+            }
+            for (size_t i = 0; i < pos->count; ++i) {
+                if (!repair[i]) continue;
+                auto& v = mesh.vertices[firstVertex + i];
+                glm::dvec3 n(v.normal);
+                glm::dvec3 ortho = accumT[i] - n * glm::dot(n, accumT[i]);
+                double len = glm::length(ortho);
+                if (std::isfinite(len) && len > 1e-9) {
+                    glm::dvec3 T = ortho / len;
+                    // glTF / Blender green-up normal maps: bitangent = -dP/dv = cross(N, T) * w.
+                    double w = glm::dot(glm::cross(n, T), -accumB[i]) < 0 ? -1.0 : 1.0;
+                    v.tangent = {glm::vec3(T), static_cast<float>(w)};
+                } else {
+                    v.tangent = {perpendicular(v.normal), 1.f};
+                }
+            }
+            repairedTangents[meshName] += repaired;
         }
         if (model.materials[row].emissiveColor != glm::vec3(0))
             mesh.emitters.push_back(measure(mesh, first, row, emissionMeans[row]));
@@ -208,8 +320,9 @@ struct Importer {
                 // transform must not be applied a second time.
                 transform = glm::mat4(1);
             }
+            const std::string& meshName = name.empty() ? std::string("mesh") : name;
             for (const auto& prim : std::span(source.mesh->primitives, source.mesh->primitives_count))
-                primitive(prim, transform, hull);
+                primitive(prim, transform, hull, meshName);
         }
         for (auto child : std::span(source.children, source.children_count)) node(*child);
     }
@@ -237,11 +350,11 @@ Document parseGlb(Bytes glb) {
     return data;
 }
 
-Model Cache::importModel(Bytes glb) {
+Model Cache::importModel(Bytes glb, std::string_view label) {
     auto data = parseGlb(glb);
     auto scene = data->scene ? data->scene : data->scenes;
     require(scene != nullptr, "Missing glTF scene");
-    Importer importer{*this, {}, {}, {}, {}};
+    Importer importer{*this, {}, {}, {}, {}, {}};
     if (data->skins_count) {
         auto bind = bindPose(*data);
         importer.model.skeleton = std::move(bind.skeleton);
@@ -249,6 +362,21 @@ Model Cache::importModel(Bytes glb) {
     }
     for (auto root : std::span(scene->nodes, scene->nodes_count)) importer.node(*root);
     require(importer.model.triangles() > 0, "Asset has no drawable triangles");
+    if (!importer.repairedTangents.empty()) {
+        size_t total = 0;
+        for (const auto& [name, count] : importer.repairedTangents) total += count;
+        std::string line = (label.empty() ? std::string("model") : std::string(label)) +
+            ": repaired " + std::to_string(total) + (total == 1 ? " tangent (" : " tangents (");
+        bool firstEntry = true;
+        for (const auto& [name, count] : importer.repairedTangents) {
+            if (!firstEntry) line += ", ";
+            firstEntry = false;
+            line += name + ": " + std::to_string(count);
+        }
+        line += ")\n";
+        std::lock_guard lock(logLock);
+        std::cout << line;
+    }
     return std::move(importer.model);
 }
 } // namespace cook

@@ -2,7 +2,16 @@
 [[vk::binding(18)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> reflectionOut;
 [[vk::binding(28)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> reflectionMotionOut;
 
-Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, out float3 previousDelta) {
+#ifdef TATARA_COOKED
+float3 sampleHit(uint index, float2 uv, float footprint) {
+    uint w, h;
+    MAP(index).GetDimensions(w, h);
+    float lod = log2(max(1, w * footprint));
+    return MAP(index).SampleLevel(repeatSampler, uv, lod).rgb;
+}
+#endif
+
+Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3 dir, out float3 previousDelta) {
     Object obj = objects[instance];
     uint start = obj.range.x + 3 * primitive;
     Vertex a = vertices[indices[start]];
@@ -15,13 +24,21 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, out fl
     float3 tint = unpackTint(a.tint)*w.x + unpackTint(b.tint)*w.y + unpackTint(c.tint)*w.z;
     float3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
     float4 t = a.tangent*w.x + b.tangent*w.y + c.tangent*w.z;
-    n = mul((float3x3)obj.transform, n);
-    t.xyz = mul((float3x3)obj.transform, t.xyz);
+    transformBasis((float3x3)obj.transform, n, t);
     Material mat = materials[a.material];
+#ifdef TATARA_COOKED
+    float3 glow = 1;
+    if (mat.emissiveMap != 0xffffffffu) glow = sampleHit(mat.emissiveMap, uv, lod);
+    Surface s = evaluate(mat, tint, n, t, sampleHit(mat.albedoMap, uv, lod),
+        sampleHit(mat.normalMap, uv, lod), sampleHit(mat.surfaceMap, uv, lod), glow);
+    if (mat.doubleSided && dot(s.normal, dir) > 0) s.normal = -s.normal;
+    return s;
+#else
     return evaluate(mat, tint, n, t,
         maps.SampleLevel(repeatSampler, float3(uv, mat.albedoMap), lod).rgb,
         maps.SampleLevel(repeatSampler, float3(uv, mat.normalMap), lod).rgb,
-        maps.SampleLevel(repeatSampler, float3(uv, mat.surfaceMap), lod).rg);
+        maps.SampleLevel(repeatSampler, float3(uv, mat.surfaceMap), lod).rgb);
+#endif
 }
 
 float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pixel,
@@ -31,21 +48,22 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
     ray.Direction = dir;
     ray.TMin = .001;
     ray.TMax = 410;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
-    while (q.Proceed()) {}
+    Hit result = trace(ray, RAY_FLAG_NONE);
     distance = 1000;
     previousDelta = 0;
-    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return sky(dir);
+    if (!result.found) return sky(dir);
 
-    float t = q.CommittedRayT();
+    float t = result.distance;
     distance = t;
     float3 hit = ray.Origin + t * dir;
+#ifdef TATARA_COOKED
+    float lod = t * (.002 + roughness*roughness*.18);
+#else
     uint w, h, layers;
     maps.GetDimensions(w,h,layers);
     float lod = log2(max(1, w * t * (.002 + roughness*roughness*.18)));
-    Surface s = hitSurface(q.CommittedInstanceID(), q.CommittedPrimitiveIndex(),
-                           q.CommittedTriangleBarycentrics(), lod, previousDelta);
+#endif
+    Surface s = hitSurface(result.instance, result.primitive, result.bary, lod, dir, previousDelta);
     float3 toward = s.normal;
     if (s.transmission > 0 && dot(toward,frame.sun.xyz) < 0) toward = -toward;
     float sun = visibility(hit, toward, frame.sun.xyz);

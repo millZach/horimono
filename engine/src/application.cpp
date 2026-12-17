@@ -177,6 +177,13 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
 }
 } // namespace
 
+std::filesystem::path executableDirectory() {
+    const auto* base = SDL_GetBasePath();
+    if (!base) throw std::runtime_error("Cannot locate executable directory");
+    auto path = std::filesystem::path(reinterpret_cast<const char8_t*>(base));
+    return path.has_filename() ? path : path.parent_path();
+}
+
 void run(const Options& options, Scene scene) {
     Validation validation;
     struct Shutdown {

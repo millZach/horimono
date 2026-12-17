@@ -10,7 +10,7 @@ enum class Binding : uint32_t {
     depth, albedo, normal, motion, hdrWrite, hdr,
     scene, shadowWrite, shadow, ambientWrite, ambient, reflectionWrite, reflection,
     history, resolvedWrite, resolved, font, optics, bloomWrite, bloom, picture,
-    reflectionMotionWrite, reflectionMotion, sky, count
+    reflectionMotionWrite, reflectionMotion, sky, emission, count
 };
 
 class Programs {
@@ -20,9 +20,9 @@ public:
     Programs(const Programs&) = delete;
     Programs& operator=(const Programs&) = delete;
 
-    void create();
+    void create(const World& world);
     void buffer(Binding slot, const Buffer& buffer);
-    void image(Binding slot, ImageView image);
+    void image(Binding slot, ImageView image, uint32_t element = 0);
     void sampler(Binding slot, VkSampler sampler);
     void acceleration(VkAccelerationStructureKHR handle);
     VkPipeline compute(const char* name);
@@ -36,6 +36,7 @@ public:
 private:
     VkWriteDescriptorSet write(Binding slot) const;
     Gpu& gpu_;
+    bool cooked{};
     VkDescriptorSetLayout bindings{};
     VkDescriptorPool pool{};
     std::vector<VkPipeline> pipelines;

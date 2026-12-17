@@ -1,5 +1,6 @@
 #include "programs.hpp"
-#include <SDL3/SDL_filesystem.h>
+#include <tatara/application.hpp>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -15,7 +16,7 @@ constexpr std::array types{uniform, bufferType, bufferType, bufferType, bufferTy
                            sample, sample, sample, sample, storage, sample,
                            VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, storage, sample, storage, sample,
                            storage, sample, sample, storage, sample, sample, sample, storage, sample, sample,
-                           storage, sample, uniform};
+                           storage, sample, uniform, sample};
 static_assert(types.size() == static_cast<size_t>(Binding::count));
 
 struct Module {
@@ -23,11 +24,9 @@ struct Module {
     VkPipelineShaderStageCreateInfo stage = vkInfo<VkPipelineShaderStageCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
 
-    Module(Gpu& gpu, VkShaderStageFlagBits kind, const char* entry) : device(gpu.device) {
-        const auto* base = SDL_GetBasePath();
-        if (!base) throw std::runtime_error("Cannot locate executable directory");
-        auto path = std::filesystem::path(reinterpret_cast<const char8_t*>(base)) / "shaders" /
-                    (std::string(entry) + ".spv");
+    Module(Gpu& gpu, VkShaderStageFlagBits kind, const char* entry, bool cooked) : device(gpu.device) {
+        auto path = executableDirectory() / "shaders" /
+                    (cooked ? "cooked" : "") / (std::string(entry) + ".spv");
         std::ifstream file(path, std::ios::binary | std::ios::ate);
         auto length = static_cast<std::streamoff>(file.tellg());
         if (length <= 0 || length % 4 != 0) throw std::runtime_error("Missing or invalid " + path.string());
@@ -53,13 +52,19 @@ Programs::~Programs() {
     vkDestroyDescriptorSetLayout(gpu_.device, bindings, nullptr);
 }
 
-void Programs::create() {
+void Programs::create(const World& world) {
+    cooked = world.compressedBytes != 0;
     std::map<VkDescriptorType, uint32_t> counts;
     std::vector<VkDescriptorSetLayoutBinding> slots;
     for (uint32_t i = 0; i < types.size(); ++i) {
-        slots.push_back({i, types[i], 1, VK_SHADER_STAGE_ALL, nullptr});
-        ++counts[types[i]];
+        const uint32_t count = i == static_cast<uint32_t>(Binding::textures)
+                             ? static_cast<uint32_t>(world.textures.size()) : 1;
+        slots.push_back({i, types[i], count, VK_SHADER_STAGE_ALL, nullptr});
+        counts[types[i]] += count;
     }
+    const auto& limits = gpu_.properties.limits;
+    if (counts[sample] > std::min(limits.maxPerStageDescriptorSampledImages, limits.maxDescriptorSetSampledImages))
+        throw std::runtime_error("Scene exceeds the GPU sampled image descriptor limit");
     auto setInfo = vkInfo<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
     setInfo.bindingCount = static_cast<uint32_t>(slots.size());
     setInfo.pBindings = slots.data();
@@ -102,8 +107,9 @@ void Programs::buffer(Binding slot, const Buffer& buffer) {
     vkUpdateDescriptorSets(gpu_.device, 1, &descriptor, 0, nullptr);
 }
 
-void Programs::image(Binding slot, ImageView image) {
+void Programs::image(Binding slot, ImageView image, uint32_t element) {
     auto descriptor = write(slot);
+    descriptor.dstArrayElement = element;
     VkDescriptorImageInfo info{{}, image.view, descriptor.descriptorType == storage ?
         VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     descriptor.pImageInfo = &info;
@@ -128,7 +134,7 @@ void Programs::acceleration(VkAccelerationStructureKHR handle) {
 }
 
 VkPipeline Programs::compute(const char* name) {
-    Module module(gpu_, VK_SHADER_STAGE_COMPUTE_BIT, name);
+    Module module(gpu_, VK_SHADER_STAGE_COMPUTE_BIT, name, cooked);
     auto info = vkInfo<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
     info.stage = module.stage;
     info.layout = layout;
@@ -140,7 +146,7 @@ VkPipeline Programs::compute(const char* name) {
 
 VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const VkFormat> colors,
                               VkFormat depth, bool overlay) {
-    Module vertex(gpu_, VK_SHADER_STAGE_VERTEX_BIT, vs), pixel(gpu_, VK_SHADER_STAGE_FRAGMENT_BIT, ps);
+    Module vertex(gpu_, VK_SHADER_STAGE_VERTEX_BIT, vs, cooked), pixel(gpu_, VK_SHADER_STAGE_FRAGMENT_BIT, ps, cooked);
     VkPipelineShaderStageCreateInfo stages[]{vertex.stage, pixel.stage};
     auto input = vkInfo<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     VkVertexInputBindingDescription binding{0, sizeof(ImDrawVert), VK_VERTEX_INPUT_RATE_VERTEX};

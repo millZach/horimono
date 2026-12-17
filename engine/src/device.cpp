@@ -17,6 +17,9 @@ size_t selectDevice(std::span<const DeviceCandidate> devices, bool windowed) {
         if (!d.synchronization2) missing += " synchronization2";
         if (!d.dynamicRendering) missing += " dynamicRendering";
         if (!d.maintenance4) missing += " maintenance4";
+        if (!d.bcTextures) missing += " textureCompressionBC";
+        if (!d.textureIndexing) missing += " runtimeDescriptorArray and shaderSampledImageArrayNonUniformIndexing";
+        if (!d.shaderDemote) missing += " shaderDemoteToHelperInvocation";
         if (!d.queue) missing += " graphics/compute queue with timestamps and required surface support";
         if (windowed && !d.swapchain) missing += " VK_KHR_swapchain";
         if (!missing.empty()) {

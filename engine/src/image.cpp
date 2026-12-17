@@ -1,5 +1,7 @@
 #include "image.hpp"
 #include "buffer.hpp"
+#include <tatara/assets.hpp>
+#include <bit>
 
 namespace tatara {
 VkImageAspectFlags aspect(VkFormat format) {
@@ -33,13 +35,27 @@ void Image::create(VkExtent2D size, VkFormat pixelFormat, VkImageUsageFlags usag
 }
 
 void Image::uploadRgba(VkExtent2D size, std::span<const std::byte> rgba, uint32_t layers, uint32_t levels) {
-    create(size, VK_FORMAT_R8G8B8A8_UNORM,
-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, layers, levels);
+    if (rgba.size() != size_t(size.width) * size.height * layers * 4) throw std::logic_error("Texture size mismatch");
+    upload(size, VK_FORMAT_R8G8B8A8_UNORM, rgba, layers, levels);
+}
+
+void Image::uploadBlocks(const Texture& texture) {
+    if (texture.blocks.size() != textureBytes(texture.size)) throw std::logic_error("Invalid BC mip chain");
+    VkFormat pixels = VK_FORMAT_BC7_UNORM_BLOCK;
+    if (texture.format == TextureFormat::bc7Srgb) pixels = VK_FORMAT_BC7_SRGB_BLOCK;
+    if (texture.format == TextureFormat::bc5) pixels = VK_FORMAT_BC5_UNORM_BLOCK;
+    upload({texture.size, texture.size}, pixels, texture.blocks, 1, std::bit_width(texture.size));
+}
+
+void Image::upload(VkExtent2D size, VkFormat pixelFormat, std::span<const std::byte> data,
+                   uint32_t layers, uint32_t levels) {
+    const bool compressed = pixelFormat != VK_FORMAT_R8G8B8A8_UNORM;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!compressed) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    create(size, pixelFormat, usage, layers, levels);
     Buffer staging;
-    auto bytes = rgba.size();
-    if (bytes != size_t(size.width) * size.height * layers * 4) throw std::logic_error("Texture size mismatch");
-    staging.create(gpu_, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
-    staging.write(rgba.data(), bytes);
+    staging.create(gpu_, data.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    staging.write(data.data(), data.size());
     auto cmd = gpu_.begin();
     auto transition = [&](uint32_t first, uint32_t count, VkImageLayout from, VkImageLayout to) {
         auto barrier = vkInfo<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
@@ -65,6 +81,23 @@ void Image::uploadRgba(VkExtent2D size, std::span<const std::byte> rgba, uint32_
         vkCmdPipelineBarrier2(cmd, &dep);
     };
     transition(0, levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (compressed) {
+        // Copy the entire chain verbatim. Sub-block levels still occupy a
+        // full block but the image extent is the actual mip size.
+        std::vector<VkBufferImageCopy> copies(levels);
+        VkDeviceSize offset = 0;
+        for (uint32_t i = 0; i < levels; ++i) {
+            const auto side = size.width >> i;
+            copies[i].bufferOffset = offset;
+            copies[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+            copies[i].imageExtent = {side, side, 1};
+            offset += mipBytes(side);
+        }
+        vkCmdCopyBufferToImage(cmd, staging.handle, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, copies.data());
+        transition(0, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        gpu_.finish();
+        return;
+    }
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers};
     copy.imageExtent = {size.width, size.height, 1};

@@ -9,7 +9,7 @@ namespace {
 constexpr VkFormat half4 = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat depthFormat = VK_FORMAT_D32_SFLOAT;
-constexpr std::array surfaceFormats{VK_FORMAT_R8G8B8A8_SRGB, half4, half4, VK_FORMAT_R8G8_UNORM};
+constexpr std::array surfaceFormats{VK_FORMAT_R8G8B8A8_SRGB, half4, half4, VK_FORMAT_R8G8_UNORM, half4};
 
 struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
@@ -61,18 +61,22 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     world.load(scene);
     acceleration.create(world);
     frame.create(gpu, sizeof(FrameData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
-    programs.create();
+    programs.create(world);
     programs.buffer(Binding::frame, frame);
     programs.buffer(Binding::vertices, world.vertices);
     programs.buffer(Binding::indices, world.indices);
     programs.buffer(Binding::materials, world.materials);
     programs.buffer(Binding::sky, world.sky);
-    programs.image(Binding::textures, world.textures);
+    for (uint32_t i = 0; i < world.textures.size(); ++i)
+        programs.image(Binding::textures, *world.textures[i], i);
     programs.sampler(Binding::sampler, world.sampler);
     shadowPass = programs.compute("shadowCS");
     ambientPass = programs.compute("ambientCS");
     reflectionPass = programs.compute("reflectionCS");
-    surfacePass = programs.graphics("surfaceVS", "surfacePS", surfaceFormats, depthFormat);
+    auto formats = std::span(surfaceFormats).first(world.compressedBytes ? 5 : 4);
+    surfacePass = programs.graphics("surfaceVS", "surfacePS", formats, depthFormat);
+    if (std::ranges::any_of(world.ranges, &MeshRange::masked))
+        maskedPass = programs.graphics("surfaceVS", "maskedPS", formats, depthFormat);
     lightPass = programs.compute("lightingCS");
     temporalPass = programs.compute("temporalCS");
     bloomPass = programs.compute("bloomCS");
@@ -149,27 +153,34 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         {"Reflection", Access::sample}, {"Reflection motion", Access::sample},
         {"History", Access::sample}, {"Resolved", Access::storage}},
         [this](auto cmd) { dispatch(cmd, temporalPass); });
-    graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
-        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
+    // Candidate triangles in every ray pass can now read geometry, UVs and alpha.
+    auto rayInputs = [](std::vector<Use> uses) {
+        uses.insert(uses.end(), {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
+            {"Scene", Access::query}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
+            {"Materials", Access::buffer}, {"Textures", Access::sample}});
+        return uses;
+    };
+    auto lightUses = rayInputs({{"Base", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
         {"Optics", Access::sample}, {"Ambient", Access::sample}, {"Reflection", Access::sample},
-        {"Scene", Access::query}, {"Sky", Access::buffer}, {"HDR", Access::storage}},
-        [this](auto cmd) { dispatch(cmd, lightPass); });
-    graph->add("Sun shadows", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
-        {"Optics", Access::sample}, {"Scene", Access::query}, {"Shadow", Access::storage}},
+        {"Sky", Access::buffer}, {"HDR", Access::storage}});
+    std::vector<Use> surfaceUses{{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
+        {"Materials", Access::buffer}, {"Textures", Access::sample}, {"Base", Access::color}, {"Normal", Access::color},
+        {"Motion", Access::color}, {"Optics", Access::color}, {"Depth", Access::depth}};
+    if (world.compressedBytes) {
+        graph->transient("Emission", surfaceFormats[4]);
+        surfaceUses.push_back({"Emission", Access::color});
+        lightUses.push_back({"Emission", Access::sample});
+    }
+    graph->add("Lighting", std::move(lightUses), [this](auto cmd) { dispatch(cmd, lightPass); });
+    graph->add("Sun shadows", rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}}),
         [this](auto cmd) { dispatch(cmd, shadowPass); });
-    graph->add("Sky light", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
-        {"Scene", Access::query}, {"Ambient", Access::storage}}, [this](auto cmd) { dispatch(cmd, ambientPass, 2); });
-    graph->add("Reflections", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
-        {"Geometry", Access::buffer}, {"Objects", Access::buffer}, {"Materials", Access::buffer},
-        {"Textures", Access::sample}, {"Scene", Access::query}, {"Sky", Access::buffer},
-        {"Reflection", Access::storage},
-        {"Reflection motion", Access::storage}},
-        [this](auto cmd) { dispatch(cmd, reflectionPass); });
+    graph->add("Sky light", rayInputs({{"Ambient", Access::storage}}),
+        [this](auto cmd) { dispatch(cmd, ambientPass, 2); });
+    graph->add("Reflections", rayInputs({{"Sky", Access::buffer}, {"Reflection", Access::storage},
+        {"Reflection motion", Access::storage}}), [this](auto cmd) { dispatch(cmd, reflectionPass); });
     graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
         [this](auto cmd) { acceleration.update(cmd, world); });
-    graph->add("Surfaces", {{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
-        {"Materials", Access::buffer}, {"Textures", Access::sample}, {"Base", Access::color}, {"Normal", Access::color},
-        {"Motion", Access::color}, {"Optics", Access::color}, {"Depth", Access::depth}}, [this](auto cmd) { surfaces(cmd); });
+    graph->add("Surfaces", std::move(surfaceUses), [this](auto cmd) { surfaces(cmd); });
     graph->compile(windowed ? "Present" : "Host read", size);
     if (!options_.dumpGraph.empty()) graph->dump(options_.dumpGraph);
     if (scaled) programs.image(Binding::picture, graph->image("Picture"));
@@ -177,6 +188,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::normal, graph->image("Normal"));
     programs.image(Binding::motion, graph->image("Motion"));
     programs.image(Binding::optics, graph->image("Optics"));
+    if (world.compressedBytes) programs.image(Binding::emission, graph->image("Emission"));
     programs.image(Binding::depth, graph->image("Depth"));
     programs.image(Binding::shadowWrite, graph->image("Shadow"));
     programs.image(Binding::shadow, graph->image("Shadow"));
@@ -249,13 +261,20 @@ void Renderer::parameters(const Camera& camera) {
 
 void Renderer::surfaces(VkCommandBuffer cmd) {
     std::array colors{attachment(graph->image("Base"), false), attachment(graph->image("Normal"), false),
-                      attachment(graph->image("Motion"), false), attachment(graph->image("Optics"), false)};
+                      attachment(graph->image("Motion"), false), attachment(graph->image("Optics"), false),
+                      VkRenderingAttachmentInfo{}};
+    if (world.compressedBytes) colors[4] = attachment(graph->image("Emission"), false);
     auto depth = attachment(graph->image("Depth"), true);
-    beginRendering(cmd, graph->size(), colors, &depth);
-    programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, surfacePass);
+    beginRendering(cmd, graph->size(), std::span(colors).first(world.compressedBytes ? 5 : 4), &depth);
+    VkPipeline bound{};
     vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
     for (uint32_t i = 0; i < world.draws.size(); ++i) {
         auto& draw = world.draws[i];
+        auto pipeline = world.ranges[draw.mesh].masked ? maskedPass : surfacePass;
+        if (pipeline != bound) {
+            programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            bound = pipeline;
+        }
         vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
         vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
     }

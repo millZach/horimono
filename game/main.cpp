@@ -20,8 +20,9 @@ template<class T> T number(std::string_view input, T low, T high) {
 
 int main(int argc, char** argv) try {
     tatara::Options options{"Horimono"};
-    options.camera = "wide";
-    bool requestedScale = false;
+    std::filesystem::path art;
+    std::string scene;
+    bool requestedScale = false, timeSet = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         auto value = [&]() -> std::string_view {
@@ -32,7 +33,8 @@ int main(int argc, char** argv) try {
             std::cout << "Horimono [--validate] [--selftest window] [--dump-graph FILE]\n"
                       << "  [--capture PNG --frames N --size WIDTHxHEIGHT --timings JSON --warmup N]\n"
                       << "  [--render-scale auto|0.5..1] [--frame-budget MS]\n"
-                      << "  [--time HOURS] [--camera wide|spheres|gate|basin|blade|drum|path]\n"
+                      << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME]\n"
+                      << "  --scene fixture: wide|cutout. --scene test: wide|spheres|gate|basin|blade|drum|path\n"
                       << "  [--view ";
             for (auto& view : tatara::viewNames)
                 std::cout << (&view == tatara::viewNames.data() ? "" : "|") << view.argument;
@@ -47,13 +49,17 @@ int main(int argc, char** argv) try {
             return 0;
         }
         if (arg == "--validate") options.validate = true;
+        else if (arg == "--art") art = value();
+        else if (arg == "--scene") scene = value();
         else if (arg == "--dump-graph") options.dumpGraph = value();
         else if (arg == "--capture") options.capture = value();
         else if (arg == "--timings") options.timings = value();
         else if (arg == "--camera") options.camera = value();
         else if (arg == "--warmup") options.warmup = number(value(), 0u, 1'000'000u);
-        else if (arg == "--time") options.settings.hours = number(value(), 0.f, 24.f);
-        else if (arg == "--frames") options.frames = number(value(), 1u, 1'000'000u);
+        else if (arg == "--time") {
+            options.settings.hours = number(value(), 0.f, 24.f);
+            timeSet = true;
+        } else if (arg == "--frames") options.frames = number(value(), 1u, 1'000'000u);
         else if (arg == "--render-scale") {
             auto scale = value();
             requestedScale = true;
@@ -83,7 +89,8 @@ int main(int argc, char** argv) try {
     if (options.capture.empty() && (!options.timings.empty() || options.warmup))
         throw std::runtime_error("--timings and --warmup need --capture");
     if (!options.capture.empty() && !requestedScale) options.renderScale.automatic = false;
-    tatara::run(options, yard::create(options.camera));
+    auto world = yard::open(options, art, scene, timeSet);
+    tatara::run(options, std::move(world));
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "Horimono: " << e.what() << '\n';

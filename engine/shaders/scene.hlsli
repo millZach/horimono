@@ -46,13 +46,23 @@ struct Surface {
     float3 albedo;
     float3 normal;
     float roughness, metallic, emission, reflectance, transmission;
+#ifdef TATARA_COOKED
+    float4 glow; // RGB emissive radiance, material occlusion
+#endif
 };
 [[vk::binding(0)]] ConstantBuffer<Frame> frame;
 [[vk::binding(1)]] StructuredBuffer<Vertex> vertices;
 [[vk::binding(2)]] StructuredBuffer<uint> indices;
 [[vk::binding(3)]] StructuredBuffer<Object> objects;
 [[vk::binding(4)]] StructuredBuffer<Material> materials;
+#ifdef TATARA_COOKED
+[[vk::binding(5)]] Texture2D<float4> maps[];
+[[vk::binding(31)]] Texture2D<float4> emissionMap;
+#define MAP(index) maps[NonUniformResourceIndex(index)]
+static const float alphaCutoff = .5;
+#else
 [[vk::binding(5)]] Texture2DArray<float4> maps;
+#endif
 [[vk::binding(6)]] SamplerState repeatSampler;
 [[vk::binding(7)]] Texture2D<float> depthMap;
 [[vk::binding(8)]] Texture2D<float4> baseMap;
@@ -80,21 +90,48 @@ Surface loadSurface(int2 pixel) {
     s.normal = normalize(normal.xyz);
     s.roughness = normal.w;
     s.emission = motionMap[pixel].w;
+#ifdef TATARA_COOKED
+    s.glow = emissionMap[pixel];
+#endif
     s.reflectance = opticsMap[pixel].x;
     s.transmission = opticsMap[pixel].y;
     return s;
 }
 
-Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, float3 bump, float2 rm) {
+void transformBasis(float3x3 basis, inout float3 n, inout float4 t) {
+#ifdef TATARA_COOKED
+    // Cofactors give the inverse transpose up to scale. Keep mirrored UV
+    // frames right-handed even when the placement has negative scale.
+    float3x3 cofactor = float3x3(cross(basis[1],basis[2]), cross(basis[2],basis[0]), cross(basis[0],basis[1]));
+    float sign = dot(cofactor[0], basis[0]) < 0 ? -1 : 1;
+    n = mul(cofactor, n) * sign;
+    t.w *= sign;
+#else
+    n = mul(basis, n);
+#endif
+    t.xyz = mul(basis, t.xyz);
+}
+
+Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, float3 bump, float3 orm,
+                 float3 emissive = 1) {
     float3 normal = normalize(n);
     float3 tangent = normalize(t.xyz - normal * dot(normal, t.xyz));
     float3 bitangent = cross(normal, tangent) * t.w;
     float3 v = bump * 2 - 1;
     Surface s;
-    s.normal = normalize(normal * v.z + (tangent * v.x + bitangent * v.y) * mat.normalScale);
+#ifdef TATARA_COOKED
+    // BC5 stores tangent-space X and Y. Reconstruct the upper hemisphere.
+    v.z = sqrt(saturate(1 - dot(v.xy, v.xy)));
+    s.albedo = saturate(mat.color * tint * base);
+    s.roughness = clamp(mat.roughness * orm.g, .036, 1.0);
+    s.metallic = saturate(mat.metallic * orm.b);
+    s.glow = float4(mat.emissiveColor * emissive, lerp(1, orm.r, mat.occlusionStrength));
+#else
     s.albedo = saturate(mat.color.rgb * tint * (2 * base));
-    s.roughness = clamp(mat.roughness * (2 * rm.x), 0.036, 1.0);
-    s.metallic = saturate(mat.metallic * rm.y);
+    s.roughness = clamp(mat.roughness * (2 * orm.x), 0.036, 1.0);
+    s.metallic = saturate(mat.metallic * orm.y);
+#endif
+    s.normal = normalize(normal * v.z + (tangent * v.x + bitangent * v.y) * mat.normalScale);
     s.emission = lerp(mat.emission.x, mat.emission.y, frame.sunTint.w);
     s.reflectance = mat.reflectance;
     s.transmission = mat.transmission;

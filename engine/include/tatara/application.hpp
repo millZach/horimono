@@ -2,6 +2,7 @@
 #include <tatara/controls.h>
 #include <tatara/scene.hpp>
 #include <array>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -38,6 +39,8 @@ struct Options {
     Settings settings{};
     RenderScale renderScale{};
 };
+std::filesystem::path executableDirectory();
+
 // The renderer takes ownership so it can release geometry as it uploads.
 void run(const Options& options, Scene scene);
 } // namespace tatara

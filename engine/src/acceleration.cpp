@@ -59,7 +59,7 @@ void Acceleration::create(const World& world) {
         auto& s = *bottoms.emplace_back(std::make_unique<Structure>());
         s.geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
         s.geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-        s.geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        s.geometry.flags = draw.masked ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR;
         auto& triangles = s.geometry.geometry.triangles;
         triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
         triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;

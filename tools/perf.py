@@ -30,7 +30,7 @@ def measure(width, height, hour, *, budget_check=False):
     log = folder / "timings.json"
     print(f"\n{size} at {hour}:00, {camera}, auto ({budget} ms), all effects on, "
           f"{warmup} warm-up + 600 measured, no frame cap", flush=True)
-    args = [EXE, "--capture", folder / f"{camera}.png", "--camera", camera,
+    args = [EXE, "--scene", "test", "--capture", folder / f"{camera}.png", "--camera", camera,
             "--size", size, "--time", str(hour), "--render-scale", "auto", "--warmup", str(warmup),
             "--frames", "600", "--timings", log]
     if budget_check:

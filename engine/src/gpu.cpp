@@ -65,6 +65,10 @@ struct Support {
         result.dynamicRendering = features.core13.dynamicRendering;
         result.synchronization2 = features.core13.synchronization2;
         result.maintenance4 = features.core13.maintenance4;
+        result.bcTextures = query.features.textureCompressionBC;
+        result.shaderDemote = features.core13.shaderDemoteToHelperInvocation;
+        result.textureIndexing = features.core12.runtimeDescriptorArray &&
+                                 features.core12.shaderSampledImageArrayNonUniformIndexing;
         budget = has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         anisotropy = query.features.samplerAnisotropy;
         vkGetPhysicalDeviceQueueFamilyProperties(card, &count, nullptr);
@@ -183,13 +187,17 @@ void Gpu::createDevice() {
 
     Features features;
     features.core12.bufferDeviceAddress = true;
+    features.core12.runtimeDescriptorArray = true;
+    features.core12.shaderSampledImageArrayNonUniformIndexing = true;
     features.core13.dynamicRendering = true;
+    features.core13.shaderDemoteToHelperInvocation = true;
     features.core13.synchronization2 = true;
     features.core13.maintenance4 = true;
     features.acceleration.accelerationStructure = true;
     features.ray.rayQuery = true;
     VkPhysicalDeviceFeatures base{};
     base.samplerAnisotropy = anisotropy;
+    base.textureCompressionBC = true;
     auto info = vkInfo<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
     info.pNext = &features.core12;
     info.pEnabledFeatures = &base;

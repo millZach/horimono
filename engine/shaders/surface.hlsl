@@ -20,8 +20,9 @@ Varyings surfaceVS(uint id : SV_VertexID) {
     Varyings o;
     o.position = mul(frame.vp, mul(obj.transform, p));
     o.previous = mul(frame.previousVP, mul(obj.previous, p));
-    o.normal = mul((float3x3)obj.transform, v.normal);
-    o.tangent = float4(mul((float3x3)obj.transform, v.tangent.xyz), v.tangent.w);
+    o.normal = v.normal;
+    o.tangent = v.tangent;
+    transformBasis((float3x3)obj.transform, o.normal, o.tangent);
     o.uv = v.uv;
     o.tint = unpackTint(v.tint);
     o.material = v.material;
@@ -33,14 +34,32 @@ struct GBuffer {
     float4 normal : SV_Target1;
     float4 motion : SV_Target2;
     float2 optics : SV_Target3;
+#ifdef TATARA_COOKED
+    float4 glow : SV_Target4;
+#endif
 };
-GBuffer surfacePS(Varyings v) {
+
+GBuffer shade(Varyings v, bool front, bool masked) {
     Material mat = materials[v.material];
+#ifdef TATARA_COOKED
+    float4 base = MAP(mat.albedoMap).Sample(repeatSampler, v.uv);
+    if (masked) clip(base.a * mat.opacity - alphaCutoff);
+    float3 glow = 1;
+    if (mat.emissiveMap != 0xffffffffu) glow = MAP(mat.emissiveMap).Sample(repeatSampler, v.uv).rgb;
+    Surface s = evaluate(mat, v.tint, v.normal, v.tangent, base.rgb,
+        MAP(mat.normalMap).Sample(repeatSampler, v.uv).rgb,
+        MAP(mat.surfaceMap).Sample(repeatSampler, v.uv).rgb, glow);
+    if (mat.doubleSided && !front) s.normal = -s.normal;
+#else
     Surface s = evaluate(mat, v.tint, v.normal, v.tangent,
         maps.Sample(repeatSampler, float3(v.uv, mat.albedoMap)).rgb,
         maps.Sample(repeatSampler, float3(v.uv, mat.normalMap)).rgb,
-        maps.Sample(repeatSampler, float3(v.uv, mat.surfaceMap)).rg);
+        maps.Sample(repeatSampler, float3(v.uv, mat.surfaceMap)).rgb);
+#endif
     GBuffer o;
+#ifdef TATARA_COOKED
+    o.glow = s.glow;
+#endif
     o.base = float4(s.albedo, s.metallic);
     o.normal = float4(s.normal, s.roughness);
     o.optics = float2(s.reflectance, s.transmission);
@@ -48,3 +67,12 @@ GBuffer surfacePS(Varyings v) {
     o.motion = float4(prevUV - (v.position.xy * frame.size.zw - frame.jitter.xy), v.previous.w, s.emission);
     return o;
 }
+
+GBuffer surfacePS(Varyings v, bool front : SV_IsFrontFace) {
+    return shade(v, front, false);
+}
+#ifdef TATARA_COOKED
+GBuffer maskedPS(Varyings v, bool front : SV_IsFrontFace) {
+    return shade(v, front, true);
+}
+#endif

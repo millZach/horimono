@@ -6,6 +6,7 @@ struct Camera {
     glm::vec3 eye{};
     float yaw{}, pitch{};
     float verticalFov = 55.0f;
+    float roll{};
 
     glm::vec3 forward() const;
     void aimAt(glm::vec3 target);

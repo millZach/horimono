@@ -19,6 +19,9 @@ struct DeviceCandidate {
     bool maintenance4 = false;
     bool queue = false;
     bool swapchain = false;
+    bool bcTextures = false;
+    bool textureIndexing = false;
+    bool shaderDemote = false;
 };
 
 size_t selectDevice(std::span<const DeviceCandidate> devices, bool windowed);

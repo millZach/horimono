@@ -70,6 +70,10 @@ float3 hemisphere(float3 direction) {
 float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient, uint2 pixel) {
     float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
     float3 indirect = hemisphere(s.normal) * s.albedo * (1 - s.metallic) * ambient;
+#ifdef TATARA_COOKED
+    direct += s.glow.rgb;
+    indirect *= s.glow.a;
+#endif
     if ((frame.controls.y & Effect::ambient) == 0) indirect = 0;
     return direct + indirect + s.albedo * s.emission + localLights(p, s, v, pixel);
 }

@@ -16,6 +16,11 @@ void Camera::aimAt(glm::vec3 target) {
 glm::mat4 Camera::viewProjection(float aspect) const {
     auto projection = glm::perspective(glm::radians(verticalFov), aspect, 0.045f, 600.f);
     projection[1][1] *= -1;
-    return projection * glm::lookAt(eye, eye + forward(), glm::vec3(0, 1, 0));
+    glm::vec3 up{0, 1, 0};
+    if (roll != 0) {
+        glm::vec3 right{std::cos(yaw), 0, std::sin(yaw)};
+        up = glm::cross(right, forward()) * std::cos(roll) + right * std::sin(roll);
+    }
+    return projection * glm::lookAt(eye, eye + forward(), up);
 }
 } // namespace tatara

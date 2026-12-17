@@ -19,6 +19,7 @@ void World::load(Scene& scene) {
     for (const auto& mesh : scene.meshes) {
         MeshRange part;
         part.firstIndex = indexCount;
+        part.masked = mesh.masked;
         part.firstVertex = pointCount;
         part.indexCount = static_cast<uint32_t>(mesh.indices.size());
         part.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
@@ -75,28 +76,43 @@ uint32_t World::update(const Scene& scene) {
                   << draws.size() << " placements" << std::endl;
     }
     if (!draws.empty()) instances.write(draws.data(), sizeof(ObjectData) * draws.size());
+    for (auto& m : scene.materials) {
+        if (std::max({m.albedoMap, m.normalMap, m.surfaceMap}) >= textureCount ||
+            (m.emissiveMap != noTexture && m.emissiveMap >= textureCount))
+            throw std::logic_error("Material texture index out of bounds");
+    }
     materials.write(scene.materials.data(), sizeof(Material) * scene.materials.size());
     return capacity;
 }
 
-void World::uploadTextures(const Scene& scene) {
-    const auto size = scene.textureSize;
-    if (!std::has_single_bit(size)) throw std::logic_error("Textures must be power-of-two squares");
-    const uint32_t layers = static_cast<uint32_t>(scene.texturePixels.size() / size / size);
-    const uint32_t levels = std::bit_width(size);
-    for (auto& m : scene.materials) {
-        if (std::max({m.albedoMap, m.normalMap, m.surfaceMap}) >= layers)
-            throw std::logic_error("Material texture layer out of bounds");
+void World::uploadTextures(Scene& scene) {
+    if (!scene.textures.empty()) {
+        textureCount = static_cast<uint32_t>(scene.textures.size());
+        for (auto& texture : scene.textures) {
+            auto image = std::make_unique<Image>(gpu_);
+            image->uploadBlocks(texture);
+            textures.push_back(std::move(image));
+            compressedBytes += texture.blocks.size();
+            texture.blocks = std::vector<std::byte>{};
+        }
+        std::cout << "Textures: " << textureCount << " BC5/BC7 images, " << compressedBytes << " bytes with mips\n";
+    } else {
+        const auto size = scene.textureSize;
+        if (!std::has_single_bit(size)) throw std::logic_error("Textures must be power-of-two squares");
+        textureCount = static_cast<uint32_t>(scene.texturePixels.size() / size / size);
+        const uint32_t levels = std::bit_width(size);
+        auto image = std::make_unique<Image>(gpu_);
+        image->uploadRgba({size, size}, std::as_bytes(std::span(scene.texturePixels)), textureCount, levels);
+        textures.push_back(std::move(image));
+        std::cout << "Textures: " << textureCount << " layers of " << size << "px, " << levels << " mip levels\n";
     }
-    textures.uploadRgba({size, size}, std::as_bytes(std::span(scene.texturePixels)), layers, levels);
 
     auto info = vkInfo<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     info.magFilter = info.minFilter = VK_FILTER_LINEAR;
     info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    info.maxLod = static_cast<float>(levels - 1);
+    info.maxLod = VK_LOD_CLAMP_NONE;
     info.anisotropyEnable = gpu_.anisotropy;
     info.maxAnisotropy = std::min(8.f, gpu_.properties.limits.maxSamplerAnisotropy);
     VK_CHECK(vkCreateSampler(gpu_.device, &info, nullptr, &sampler));
-    std::cout << "Textures: " << layers << " layers of " << size << "px, " << levels << " mip levels\n";
 }
 } // namespace tatara

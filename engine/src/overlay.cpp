@@ -258,6 +258,12 @@ void Overlay::update(VkExtent2D size, VkExtent2D renderSize, float dt, const Fra
     ImGui::SameLine();
     std::snprintf(text, sizeof text, "%u objects", world.objects);
     right(text);
+    ImGui::TextDisabled("%u textures", world.textureCount);
+    ImGui::SameLine();
+    if (world.compressedBytes) {
+        std::snprintf(text, sizeof text, "%.2f MiB BC", static_cast<double>(world.compressedBytes) / 1048576.);
+        right(text);
+    } else right("Generated");
     ImGui::TextDisabled("Graphics memory");
     ImGui::SameLine();
     std::snprintf(text, sizeof text, "%.0f MiB", static_cast<double>(gpu_.localMemory()) / 1048576.);

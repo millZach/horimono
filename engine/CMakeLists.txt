@@ -12,12 +12,12 @@ target_link_libraries(tatara
             imgui::imgui nlohmann_json::nlohmann_json)
 
 function(tatara_shader source entry profile)
-    set(out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders/${entry}.spv")
+    set(out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${shader_dir}/${entry}.spv")
     set(code "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders")
     add_custom_command(OUTPUT "${out}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${shader_dir}"
         COMMAND "${DIRECTX_DXC_TOOL}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout
-                -T "${profile}_6_6" -E "${entry}" -O3 -Ges -WX -Fo "${out}"
+                ${defines} -T "${profile}_6_6" -E "${entry}" -O3 -Ges -WX -Fo "${out}"
                 -I "${sky_dir}" -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include" "${code}/${source}.hlsl"
         DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/controls.h" ${ARGN} "${DIRECTX_DXC_TOOL}"
@@ -25,19 +25,18 @@ function(tatara_shader source entry profile)
     set(outputs ${outputs} "${out}" PARENT_SCOPE)
 endfunction()
 
-# An application may replace the sky shared by primary and reflected rays.
-function(tatara_shaders target)
-    set(sky_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders/default")
-    if(ARGC GREATER 1)
-        set(sky_dir "${ARGV1}")
-    endif()
+function(tatara_shader_set shader_dir)
     set(outputs)
+    set(defines ${ARGN})
     set(code "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders")
     set(rays "${code}/ray.hlsli")
     set(filter "${code}/filter.hlsli")
     set(light ${rays} "${code}/light.hlsli" "${sky_dir}/sky_data.h" "${sky_dir}/sky.hlsli")
     tatara_shader(surface surfaceVS vs)
     tatara_shader(surface surfacePS ps)
+    if(defines)
+        tatara_shader(surface maskedPS ps)
+    endif()
     tatara_shader(shadow shadowCS cs ${rays})
     tatara_shader(ambient ambientCS cs ${rays})
     tatara_shader(reflection reflectionCS cs ${light})
@@ -49,7 +48,20 @@ function(tatara_shaders target)
     tatara_shader(scale scalePS ps)
     tatara_shader(overlay overlayVS vs)
     tatara_shader(overlay overlayPS ps)
-    add_custom_target(shaders DEPENDS ${outputs})
+    install(FILES ${outputs} DESTINATION "${shader_dir}")
+    set(shader_outputs ${shader_outputs} ${outputs} PARENT_SCOPE)
+endfunction()
+
+# An application may replace the sky shared by primary and reflected rays.
+function(tatara_shaders target)
+    set(sky_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders/default")
+    if(ARGC GREATER 1)
+        set(sky_dir "${ARGV1}")
+    endif()
+    # Keep the procedural array path free of descriptor indexing and alpha queries.
+    set(shader_outputs)
+    tatara_shader_set(shaders)
+    tatara_shader_set(shaders/cooked -DTATARA_COOKED=1)
+    add_custom_target(shaders DEPENDS ${shader_outputs})
     add_dependencies(${target} shaders)
-    install(FILES ${outputs} DESTINATION shaders)
 endfunction()

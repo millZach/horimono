@@ -229,8 +229,8 @@ void Renderer::parameters(const Camera& camera) {
     data.groundLight = {glm::mix(env.groundNight, env.groundDay, day), 0};
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
-    uint32_t effects = (settings.shadows ? 1u : 0u) | (settings.ambient ? 2u : 0u) |
-                       (settings.reflections ? 4u : 0u) | (settings.filter ? 8u : 0u);
+    uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.ambient ? Effect::ambient : 0u) |
+                       (settings.reflections ? Effect::reflections : 0u) | (settings.filter ? Effect::filter : 0u);
     // A held time key should still get antialiasing as the light changes.
     float delta = std::abs(previousSettings.hours - settings.hours);
     previousSettings.hours = settings.hours;

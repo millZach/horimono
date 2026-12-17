@@ -7,7 +7,7 @@ void ambientCS(uint3 id : SV_DispatchThreadID) {
     int2 pixel = ambientPixel(id.xy);
     float depth = depthMap[pixel];
     float visibility = 0;
-    if (depth < 1 && (frame.controls.y & 2)) {
+    if (depth < 1 && (frame.controls.y & Effect::ambient)) {
         float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
         float3 n = normalize(normalMap[pixel].xyz);
         visibility = traceAmbient(pixel,p,n);

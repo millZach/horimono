@@ -68,7 +68,7 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     if (any(pixel >= frame.size.xy)) return;
     float depth = depthMap[pixel];
     float4 n = normalMap[pixel];
-    if (depth >= 1 || (frame.controls.y & 4) == 0 || n.w >= .65) {
+    if (depth >= 1 || (frame.controls.y & Effect::reflections) == 0 || n.w >= .65) {
         reflectionOut[pixel] = 0;
         return;
     }

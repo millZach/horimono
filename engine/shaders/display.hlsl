@@ -12,7 +12,7 @@ float3 tonemap(float3 x) {
 float3 displayColor(float2 position, int2 p, float3 glow) {
     float3 center = tonemap(resolved[p].rgb + glow);
     float speed = saturate(length(motionMap[p].xy * frame.size.xy));
-    if (speed < .05 || (frame.controls.y & 8) == 0 || frame.controls.z != 0) return center;
+    if (speed < .05 || (frame.controls.y & Effect::filter) == 0 || frame.controls.z != View::lit) return center;
 
     int2 limit = int2(frame.size.xy)-1;
     float3 a = tonemap(resolved[max(p-int2(1,0),0)].rgb + glow);
@@ -44,13 +44,13 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     float2 size = ceil(frame.size.xy*.25);
     float2 uv = clamp(position.xy*.25,.5,size-.5)/size;
     float3 c = displayColor(position.xy,p,.13*bloom.SampleLevel(repeatSampler,uv,0).rgb);
-    if (view == 1) c = baseMap[p].rgb;
-    if (view == 2) c = .5 + .5 * normalMap[p].xyz;
-    if (view == 3) c = normalMap[p].www;
-    if (view == 4) c = shadowMap[p];
-    if (view == 5) c = resolved[p].rgb;
-    if (view == 6) c = tonemap(filteredReflection(p, normalMap[p]));
-    if (view == 7) {
+    if (view == View::albedo) c = baseMap[p].rgb;
+    if (view == View::normals) c = .5 + .5 * normalMap[p].xyz;
+    if (view == View::roughness) c = normalMap[p].www;
+    if (view == View::shadow) c = shadowMap[p];
+    if (view == View::ambient) c = resolved[p].rgb;
+    if (view == View::reflection) c = tonemap(filteredReflection(p, normalMap[p]));
+    if (view == View::motion) {
         float2 delta = motionMap[p].xy * frame.size.xy;
         c = float3(.18 + .8 * delta / (1 + length(delta)), .18);
     }

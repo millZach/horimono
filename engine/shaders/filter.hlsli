@@ -2,7 +2,7 @@
 // surfaces. Broad reflection lobes benefit most from neighbouring rays.
 float3 filteredReflection(int2 p, float4 n) {
     float3 center = reflectionMap[p].rgb;
-    if ((frame.controls.y & 8) == 0 || n.w >= .65 || n.w < .083) return center;
+    if ((frame.controls.y & Effect::filter) == 0 || n.w >= .65 || n.w < .083) return center;
     float spread = smoothstep(.083,.26,n.w);
     float depth = depthMap[p];
     float3 total = 0;

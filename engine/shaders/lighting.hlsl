@@ -4,9 +4,9 @@
 
 // Reconstruct the half-size ray samples using full-size depth and normal.
 float ambientAt(int2 p, float3 position) {
-    if ((frame.controls.y & 2) == 0) return 0;
+    if ((frame.controls.y & Effect::ambient) == 0) return 0;
     int2 cell = p / 2;
-    if ((frame.controls.y & 8) == 0) return ambientMap[cell];
+    if ((frame.controls.y & Effect::filter) == 0) return ambientMap[cell];
     float3 n = normalMap[p].xyz;
     float depth = depthMap[p];
     float total = 0, weight = 0;
@@ -36,12 +36,12 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
     float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
     float3 v = normalize(frame.eyeHours.xyz - p);
     if (depth == 1) {
-        hdrOut[pixel] = frame.controls.z == 5 ? 0 : float4(sky(-v), 0);
+        hdrOut[pixel] = frame.controls.z == View::ambient ? 0 : float4(sky(-v), 0);
         return;
     }
     Surface s = loadSurface(pixel);
     float ambient = ambientAt(pixel,p);
-    if (frame.controls.z == 5) {
+    if (frame.controls.z == View::ambient) {
         hdrOut[pixel] = float4(ambient.xxx,0);
         return;
     }

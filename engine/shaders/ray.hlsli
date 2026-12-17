@@ -37,7 +37,7 @@ bool occluded(float3 origin, float3 direction, float distance) {
 }
 
 float visibility(float3 p, float3 n, float3 l) {
-    if ((frame.controls.y & 1) == 0) return 1;
+    if ((frame.controls.y & Effect::shadows) == 0) return 1;
     if (dot(n, l) <= 0) return 0;
     float bias = offsetFor(p);
     return occluded(p + (n + l*.22)*bias, l, 450) ? 0 : 1;

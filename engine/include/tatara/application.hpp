@@ -1,9 +1,9 @@
 #pragma once
+#include <tatara/controls.h>
 #include <tatara/scene.hpp>
 #include <string>
 
 namespace tatara {
-enum class View : uint32_t { lit, albedo, normals, roughness, shadow, ambient, reflection, motion };
 struct Settings {
     float hours = 12;
     View view = View::lit;

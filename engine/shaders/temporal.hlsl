@@ -53,7 +53,7 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     int2 pixel = id.xy;
     if (any(pixel >= frame.size.xy)) return;
     float4 current = hdr[pixel];
-    if (frame.controls.z != 0) {
+    if (frame.controls.z != View::lit) {
         resolvedOut[pixel] = current;
         return;
     }
@@ -70,7 +70,7 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         motion.xy = f16tof32(uint2(packed, packed >> 16));
     }
     float2 prevUV = uv + motion.xy;
-    if ((frame.controls.y & 8) == 0 || frame.controls.w == 0 || any(prevUV <= 0) || any(prevUV >= 1)) {
+    if ((frame.controls.y & Effect::filter) == 0 || frame.controls.w == 0 || any(prevUV <= 0) || any(prevUV >= 1)) {
         resolvedOut[pixel] = current;
         return;
     }

@@ -50,7 +50,7 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
             // between the emitter and this point remain shadow casters.
             float reach = distance - frame.intensity[i].w;
             float visible = 1;
-            if ((frame.controls.y & 1) && reach > .002) {
+            if ((frame.controls.y & Effect::shadows) && reach > .002) {
                 float3 n = dot(s.normal,l) < 0 ? -s.normal : s.normal;
                 float3 origin = p + (n + .15*l)*offsetFor(p);
                 float3 span = .4 * frame.intensity[i].w * disk(l, sample2D(pixel, 4+i));
@@ -70,6 +70,6 @@ float3 hemisphere(float3 direction) {
 float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient, uint2 pixel) {
     float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
     float3 indirect = hemisphere(s.normal) * s.albedo * (1 - s.metallic) * ambient;
-    if ((frame.controls.y & 2) == 0) indirect = 0;
+    if ((frame.controls.y & Effect::ambient) == 0) indirect = 0;
     return direct + indirect + s.albedo * s.emission + localLights(p, s, v, pixel);
 }

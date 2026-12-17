@@ -1,3 +1,5 @@
+#include <tatara/controls.h>
+
 static const float PI = 3.14159265;
 
 struct Frame {

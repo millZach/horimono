@@ -18,8 +18,9 @@ function(tatara_shader source entry profile)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders"
         COMMAND "${DIRECTX_DXC_TOOL}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout
                 -T "${profile}_6_6" -E "${entry}" -O3 -Ges -WX -Fo "${out}"
-                -I "${sky_dir}" "${code}/${source}.hlsl"
-        DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli" ${ARGN} "${DIRECTX_DXC_TOOL}"
+                -I "${sky_dir}" -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include" "${code}/${source}.hlsl"
+        DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/controls.h" ${ARGN} "${DIRECTX_DXC_TOOL}"
         VERBATIM)
     set(outputs ${outputs} "${out}" PARENT_SCOPE)
 endfunction()

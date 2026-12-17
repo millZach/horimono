@@ -31,6 +31,24 @@ float3 brdf(Surface s, float3 v, float3 l) {
 [[vk::binding(30)]] ConstantBuffer<SkyData> skyData;
 #include <sky.hlsli>
 
+[[vk::binding(38)]] StructuredBuffer<float2> airStops;
+
+// The ordered stops are authored as metres and a linear colour fraction.
+// Hold the end values outside the table, including single-stop scenes.
+float3 aerial(float3 color, float3 direction, float distance) {
+    if (frame.air.w == 0) return haze(color, direction, distance);
+    float2 previous = airStops[0];
+    [loop] for (uint i = 1; i < uint(frame.air.w); ++i) {
+        float2 next = airStops[i];
+        if (distance <= next.x) {
+            float t = saturate((distance - previous.x) / (next.x - previous.x));
+            return lerp(color, frame.air.rgb, lerp(previous.y, next.y, t));
+        }
+        previous = next;
+    }
+    return lerp(color, frame.air.rgb, previous.y);
+}
+
 float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
     float3 sum = 0;
     [loop] for (uint i = 0; i < 12; ++i) {

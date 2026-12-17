@@ -27,8 +27,10 @@ float3 disk(float3 n, float2 sampleUV) {
 }
 
 float offsetFor(float3 p) {
-    float3 d = frame.eyeHours.xyz - p;
-    return .00125 + .00000165 * dot(d, d);
+    // Reversed depth makes the position error proportional to coordinate
+    // magnitude. A squared-distance bias would detach far shadows by metres.
+    float3 scale = max(abs(p), abs(frame.eyeHours.xyz));
+    return .00125 + .000002 * max(scale.x, max(scale.y, scale.z));
 }
 
 // At an inside corner even a small normal offset can cross the adjacent

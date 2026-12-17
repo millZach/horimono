@@ -40,7 +40,7 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
     // the direct light, a moving silhouette or the reflection of the sky.
     if (roughness < .105 && (frame.controls.y & Effect::filter)) {
         float3 response = indirectDiffuse(s, 1, -dir);
-        response = haze(response, dir, t) - haze(0, dir, t);
+        response = aerial(response, dir, t) - aerial(0, dir, t);
         bounce = f32tof16(diffuse) | (f32tof16(response) << 16);
         diffuse = 0;
     }
@@ -53,7 +53,7 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
         float3 l = normalize(r + s.roughness * s.roughness * disk(r, sample2D(pixel, 5)));
         color += incoming(hit, s.normal, l, -dir) * fresnel(s.albedo, dot(s.normal, -dir)) * mirror;
     }
-    return haze(color, dir, t);
+    return aerial(color, dir, t);
 }
 
 [numthreads(8,8,1)]
@@ -62,7 +62,7 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     if (any(pixel >= frame.size.xy)) return;
     float depth = depthMap[pixel];
     float4 n = normalMap[pixel];
-    if (depth >= 1 || (frame.controls.y & Effect::reflections) == 0 || n.w >= .65) {
+    if (depth == 0 || (frame.controls.y & Effect::reflections) == 0 || n.w >= .65) {
         reflectionOut[pixel] = 0;
         return;
     }

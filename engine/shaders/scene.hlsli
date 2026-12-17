@@ -18,6 +18,7 @@ struct Frame {
     float4 lights[12];    // position, inverse squared range
     float4 intensity[12]; // radiant intensity, emitter radius
     uint4 sources[3]; // owning instances, four per vector
+    float4 air; // linear colour, number of distance stops
 };
 struct Vertex {
     float3 position;
@@ -88,6 +89,11 @@ float3 unpackTint(uint v) {
 float3 worldPoint(float2 uv, float depth) {
     float4 p = mul(frame.inverseVP, float4(uv * 2 - 1, depth, 1));
     return p.xyz / p.w;
+}
+
+// At infinite depth the inverse projection returns a direction (w = 0).
+float3 worldRay(float2 uv) {
+    return mul(frame.inverseVP, float4(uv * 2 - 1, 0, 1)).xyz;
 }
 
 Surface loadSurface(int2 pixel) {

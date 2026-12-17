@@ -10,8 +10,10 @@ void lightYard(tatara::Scene& scene) {
     // the paper seen by rays and the source measured from that paper.
     struct Schedule { size_t index; glm::vec3 day, night; };
     std::vector<Schedule> schedule;
+    bool hasBand = false;
     for (size_t i = 0; i < scene.materialNames.size(); ++i) {
         const auto& name = scene.materialNames[i];
+        if (name.starts_with("m.orbital-")) hasBand = true;
         auto radiance = scene.materials[i].emissiveColor;
         if (name.starts_with("m.lantern-")) schedule.push_back({i, glm::vec3(0), radiance});
         // The orbital yards switch to blue-white working lights at dusk.
@@ -44,7 +46,7 @@ void lightYard(tatara::Scene& scene) {
     env.groundDay = {.31f, .24f, .15f};
 
     SkyData sky{};
-    sky.orbitalBand = {glm::normalize(glm::vec3(.31f, .417f, .85f)), .013f};
+    if (!hasBand) sky.orbitalBand = {glm::normalize(glm::vec3(.31f, .417f, .85f)), .013f};
     sky.zenithNight = {.004f, .012f, .054f};
     sky.zenithDay = {.028f, .175f, .57f};
     sky.horizonNight = {.105f, .193f, .345f};

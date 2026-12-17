@@ -83,7 +83,7 @@ void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThread
         Tap tap;
         tap.light = bounceMap[cell];
         tap.normal = normalMap[pixel].xyz;
-        tap.position = worldPoint((pixel + .5) * frame.size.zw, depthMap[pixel]);
+        tap.position = tap.light.w == 0 ? 0 : worldPoint((pixel + .5) * frame.size.zw, depthMap[pixel]);
         tile[thread.y + offset.y][thread.x + offset.x] = tap;
     }
     GroupMemoryBarrierWithGroupSync();

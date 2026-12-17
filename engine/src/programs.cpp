@@ -16,7 +16,8 @@ constexpr std::array types{uniform, bufferType, bufferType, bufferType, bufferTy
                            sample, sample, sample, sample, storage, sample,
                            VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, storage, sample, storage, sample,
                            storage, sample, sample, storage, sample, sample, sample, storage, sample, sample,
-                           storage, sample, uniform, sample, bufferType, bufferType, bufferType, sample, sample, storage};
+                           storage, sample, uniform, sample, bufferType, bufferType, bufferType, sample, sample, storage,
+                           bufferType};
 static_assert(types.size() == static_cast<size_t>(Binding::count));
 
 struct Module {
@@ -171,7 +172,7 @@ VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const Vk
     sampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     auto depthTest = vkInfo<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
     depthTest.depthTestEnable = depthTest.depthWriteEnable = depth != VK_FORMAT_UNDEFINED;
-    depthTest.depthCompareOp = VK_COMPARE_OP_LESS;
+    depthTest.depthCompareOp = VK_COMPARE_OP_GREATER;
     std::vector<VkPipelineColorBlendAttachmentState> attachments(colors.size());
     for (auto& a : attachments) {
         a.colorWriteMask = 0xf;

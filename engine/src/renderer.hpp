@@ -38,7 +38,7 @@ private:
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
-    Buffer frame, pixels;
+    Buffer frame, pixels, air;
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory;
     Settings previousSettings{};

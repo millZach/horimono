@@ -59,7 +59,7 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     float3 motion = motionMap[pixel].xyz;
     float2 uv = (pixel + .5) * frame.size.zw;
     if (current.a == 0) {
-        float3 direction = worldPoint(uv, 1) - frame.eyeHours.xyz;
+        float3 direction = worldRay(uv);
         float4 prev = mul(frame.previousVP, float4(direction, 0));
         motion.xy = .5 * prev.xy / max(.001, prev.w) + .5 - (uv - frame.jitter.xy);
     }

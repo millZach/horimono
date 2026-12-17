@@ -7,7 +7,7 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
     if (any(pixel >= frame.size.xy)) return;
     float depth = depthMap[pixel];
     float shadow = 1;
-    if (depth < 1) {
+    if (depth > 0) {
         float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
         float3 l = frame.sun.xyz;
         float3 n = normalize(normalMap[pixel].xyz);

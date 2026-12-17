@@ -17,6 +17,7 @@ struct FrameData {
     glm::uvec4 controls;
     glm::vec4 lights[LightPicker::capacity], intensity[LightPicker::capacity];
     glm::uvec4 sources[LightPicker::capacity / 4];
+    glm::vec4 air;
 };
 
 VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
@@ -25,7 +26,7 @@ VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
     a.imageLayout = depth ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    if (depth) a.clearValue.depthStencil.depth = 1;
+    if (depth) a.clearValue.depthStencil.depth = 0;
     return a;
 }
 
@@ -64,6 +65,12 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     programs.buffer(Binding::indices, world.indices);
     programs.buffer(Binding::materials, world.materials);
     programs.buffer(Binding::sky, world.sky);
+    // Bind a valid descriptor even for scenes using only the sky model.
+    const glm::vec2 clear{};
+    std::span<const glm::vec2> stops = scene.air.stops;
+    if (stops.empty()) stops = {&clear, 1};
+    air.upload(gpu, std::as_bytes(stops), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    programs.buffer(Binding::air, air);
     for (uint32_t i = 0; i < world.textures.size(); ++i)
         programs.image(Binding::textures, *world.textures[i], i);
     programs.sampler(Binding::sampler, world.sampler);
@@ -116,6 +123,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->input("Objects", Access::buffer);
     graph->input("Materials", Access::buffer);
     graph->input("Sky", Access::buffer);
+    graph->input("Air", Access::buffer);
     graph->input("Textures", Access::sample);
     graph->transient("Base", surfaceFormats[0]);
     graph->transient("Normal", half4);
@@ -177,7 +185,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     };
     auto lightUses = rayInputs({{"Base", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
         {"Optics", Access::sample}, {"Indirect", Access::sample}, {"Reflection", Access::sample}, {"Mirror", Access::sample},
-        {"Sky", Access::buffer}, {"Previous indirect", Access::sample}, {"HDR", Access::storage}});
+        {"Sky", Access::buffer}, {"Air", Access::buffer}, {"Previous indirect", Access::sample}, {"HDR", Access::storage}});
     std::vector<Use> surfaceUses{{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
         {"Materials", Access::buffer}, {"Textures", Access::sample}, {"Base", Access::color}, {"Normal", Access::color},
         {"Motion", Access::color}, {"Optics", Access::color}, {"Depth", Access::depth}};
@@ -195,7 +203,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->add("Reconstruct", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Motion", Access::sample}, {"Previous indirect", Access::sample}, {"Bounce", Access::sample},
         {"Indirect", Access::storage}}, [this](auto cmd) { dispatch(cmd, reconstructPass, 2); });
-    graph->add("Reflections", rayInputs({{"Sky", Access::buffer}, {"Reflection", Access::storage},
+    graph->add("Reflections", rayInputs({{"Sky", Access::buffer}, {"Air", Access::buffer}, {"Reflection", Access::storage},
         {"Previous indirect", Access::sample}, {"Mirror", Access::storage}}),
         [this](auto cmd) { dispatch(cmd, reflectionPass); });
     graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
@@ -253,6 +261,7 @@ void Renderer::parameters(const Camera& camera, float dt) {
     data.sunTint = {daylight.color, day};
     data.skyLight = {glm::mix(env.skyNight, env.skyDay, day), daylight.radius};
     data.groundLight = {glm::mix(env.groundNight, env.groundDay, day), daylight.reference};
+    data.air = {scene_.air.color, static_cast<float>(scene_.air.stops.size())};
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
     uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.indirect ? Effect::indirect : 0u) |

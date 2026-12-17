@@ -7,7 +7,7 @@ void indirectCS(uint3 id : SV_DispatchThreadID) {
     int2 pixel = indirectPixel(id.xy);
     float depth = depthMap[pixel];
     float4 result = 0;
-    if (depth < 1 && (frame.controls.y & Effect::indirect)) {
+    if (depth > 0 && (frame.controls.y & Effect::indirect)) {
         float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
         float3 n = normalize(normalMap[pixel].xyz);
         float3 incomingLight = traceIndirect(id.xy,p,n,normalize(frame.eyeHours.xyz - p));

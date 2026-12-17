@@ -14,8 +14,14 @@ void Camera::aimAt(glm::vec3 target) {
 }
 
 glm::mat4 Camera::viewProjection(float aspect) const {
-    auto projection = glm::perspective(glm::radians(verticalFov), aspect, 0.045f, 600.f);
-    projection[1][1] *= -1;
+    // Right-handed infinite projection with reversed floating-point depth.
+    // The near plane maps to one, and depth approaches zero at infinity.
+    const float scale = 1.f / std::tan(.5f * glm::radians(verticalFov));
+    glm::mat4 projection(0);
+    projection[0][0] = scale / aspect;
+    projection[1][1] = -scale;
+    projection[2][3] = -1;
+    projection[3][2] = .045f;
     glm::vec3 up{0, 1, 0};
     if (roll != 0) {
         glm::vec3 right{std::cos(yaw), 0, std::sin(yaw)};

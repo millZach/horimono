@@ -34,12 +34,13 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
     int2 pixel = id.xy;
     if (any(pixel >= frame.size.xy)) return;
     float depth = depthMap[pixel];
-    float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
-    float3 v = normalize(frame.eyeHours.xyz - p);
-    if (depth == 1) {
-        hdrOut[pixel] = frame.controls.z == View::indirect ? 0 : float4(sky(-v), 0);
+    float2 uv = (pixel + .5) * frame.size.zw;
+    if (depth == 0) {
+        hdrOut[pixel] = frame.controls.z == View::indirect ? 0 : float4(sky(normalize(worldRay(uv))), 0);
         return;
     }
+    float3 p = worldPoint(uv, depth);
+    float3 v = normalize(frame.eyeHours.xyz - p);
     Surface s = loadSurface(pixel);
     float3 indirect = indirectAt(pixel,p);
     if (frame.controls.z == View::indirect) {
@@ -51,5 +52,5 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
     float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(s.normal, v));
     color += F * reflected * (1 - smoothstep(.32, .65, s.roughness));
     float distance = length(frame.eyeHours.xyz - p);
-    hdrOut[pixel] = float4(haze(color, -v, distance), mul(frame.vp, float4(p, 1)).w);
+    hdrOut[pixel] = float4(aerial(color, -v, distance), mul(frame.vp, float4(p, 1)).w);
 }

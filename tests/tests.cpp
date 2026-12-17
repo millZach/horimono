@@ -11,3 +11,15 @@ TEST_CASE("a camera target projects to the centre, with Vulkan depth") {
     CHECK(p.z > 0.f);
     CHECK(p.z < p.w);
 }
+
+TEST_CASE("reversed depth resolves centimetres beyond ten kilometres") {
+    const auto vp = tatara::Camera{}.viewProjection(16.f / 9.f);
+    auto depth = [&](float distance) {
+        auto p = vp * glm::vec4(0, 0, -distance, 1);
+        return p.z / p.w;
+    };
+    CHECK(depth(.045f) == doctest::Approx(1));
+    CHECK(depth(10000.f) > depth(10000.01f));
+    CHECK(depth(10000.01f) > depth(30000.f));
+    CHECK(depth(30000.f) > 0);
+}

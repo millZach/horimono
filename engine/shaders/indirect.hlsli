@@ -29,6 +29,8 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     float2 uv = a.uv*w.x + b.uv*w.y + c.uv*w.z;
     float3 tint = unpackTint(a.tint)*w.x + unpackTint(b.tint)*w.y + unpackTint(c.tint)*w.z;
     float3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
+    if (!isfinite(dot(n, n)) || dot(n, n) <= 1e-12)
+        n = cross(b.position - a.position, c.position - a.position);
     float4 t = a.tangent*w.x + b.tangent*w.y + c.tangent*w.z;
     transformBasis((float3x3)obj.transform, n, t);
     Material mat = materials[a.material];
@@ -37,11 +39,12 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     if (mat.emissiveMap != 0xffffffffu) glow = sampleHit(mat.emissiveMap, uv, lod);
     Surface s = evaluate(mat, tint, n, t, sampleHit(mat.albedoMap, uv, lod),
         sampleHit(mat.normalMap, uv, lod), sampleHit(mat.surfaceMap, uv, lod), glow);
+    float3 geo = safeNormalize(n, s.normal);
     if (isHairProfile(s.profile)) {
         float2 flow = unpackFlow(a.tint) * w.x + unpackFlow(b.tint) * w.y + unpackFlow(c.tint) * w.z;
         float3 T, Nf;
         computeHairBasis(n, t, s.normal, flow, T, Nf);
-        if (mat.doubleSided && dot(n, dir) > 0) Nf = -Nf;
+        if (mat.doubleSided && dot(geo, dir) > 0) Nf = -Nf;
         s.normal = Nf;
         s.hairTangent = T;
         s.hairVariance = 0.004;
@@ -49,7 +52,7 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
         s.emission = 0;
         s.metallic = 0;
         s.reflectance = 0.04652057;
-    } else if (mat.doubleSided && dot(n, dir) > 0) {
+    } else if (mat.doubleSided && dot(geo, dir) > 0) {
         s.normal = -s.normal;
     }
     return s;
@@ -79,12 +82,13 @@ float footprint(float t, float spread) {
 float4 previousLight(float3 at, float3 n, bool skinned, bool eyeGlobe = false) {
     if (!frame.controls.w || !(frame.controls.y & Effect::filter) || dot(frame.eyeHours.xyz - at, n) <= 0) return 0;
     float4 clip = mul(frame.previousVP, float4(at, 1));
-    if (clip.w <= 0 || any(abs(clip.xy) >= clip.w)) return 0;
+    if (!all(isfinite(clip)) || clip.w <= 0 || any(abs(clip.xy) >= clip.w)) return 0;
     uint2 size;
     previousIndirect.GetDimensions(size.x, size.y);
     float2 uv = .5 * clip.xy / clip.w + .5;
     float2 edge = .5 / float2(size);
     float4 sample = previousIndirect.SampleLevel(repeatSampler, clamp(uv, edge, 1-edge), 0);
+    if (!all(isfinite(sample))) return 0;
     float expected = skinned ? -clip.w : clip.w;
 #ifdef TATARA_COOKED
     if (skinned) {
@@ -92,10 +96,11 @@ float4 previousLight(float3 at, float3 n, bool skinned, bool eyeGlobe = false) {
         bool sampleGlobe = (bits & 8u) != 0;
         if (sampleGlobe != eyeGlobe) return 0;
         float decoded = f16tof32((bits & ~15u) | 8u);
-        return abs(decoded - expected) < .016 * clip.w ? float4(sample.rgb, 1) : 0;
+        return isfinite(decoded) && abs(decoded - expected) < .016 * clip.w
+             ? float4(clamp(sample.rgb, 0, maxHalf), 1) : 0;
     }
 #endif
-    return abs(sample.w - expected) < .008 * clip.w ? float4(sample.rgb, 1) : 0;
+    return abs(sample.w - expected) < .008 * clip.w ? float4(clamp(sample.rgb, 0, maxHalf), 1) : 0;
 }
 
 // Small emitters are also sampled explicitly. Use the balance between
@@ -182,7 +187,7 @@ float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v, float baseBias =
 float3 indirectAt(int2 p, float3 position) {
     if ((frame.controls.y & Effect::indirect) == 0) return 0;
     int2 cell = p / 2;
-    float3 n = normalize(normalMap[p].xyz);
+    float3 n = safeNormalize(normalMap[p].xyz);
 #ifdef TATARA_COOKED
     bool nearEye = frame.clearBounds.x < frame.clearBounds.z &&
                    p.x + 12 >= int(frame.clearBounds.x) && p.y + 12 >= int(frame.clearBounds.y) &&
@@ -192,9 +197,12 @@ float3 indirectAt(int2 p, float3 position) {
         float bias = centerGlobe ? .00010 : .00125;
         if ((frame.controls.y & Effect::filter) == 0) {
             int2 rep = indirectPixel(cell);
-            if (isEyeGlobeProfile(surfaceProfile(motionMap[rep].w)) != centerGlobe)
-                return traceIndirect(p, position, n, normalize(frame.eyeHours.xyz - position), bias);
-            return indirectMap[cell].rgb;
+            if (isEyeGlobeProfile(surfaceProfile(motionMap[rep].w)) != centerGlobe) {
+                float3 traced = traceIndirect(p, position, n, safeNormalize(frame.eyeHours.xyz - position, n), bias);
+                return all(isfinite(traced)) ? clamp(traced, 0, maxHalf) : 0;
+            }
+            float3 raw = indirectMap[cell].rgb;
+            return all(isfinite(raw)) ? clamp(raw, 0, maxHalf) : 0;
         }
         float depth = depthMap[p];
         float3 total = 0;
@@ -204,22 +212,31 @@ float3 indirectAt(int2 p, float3 position) {
                 int2 tap = clamp(cell + int2(x,y), 0, (int2(frame.size.xy) - 1) / 2);
                 int2 q = indirectPixel(tap);
                 if (isEyeGlobeProfile(surfaceProfile(motionMap[q].w)) != centerGlobe) continue;
-                float2 distance = q - p;
-                float delta = abs(depthMap[q] - depth);
-                float w = saturate(dot(n, normalMap[q].xyz));
-                w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
-                float3 tapC = indirectMap[tap].rgb;
-                if (w > 0 && isFinite3(tapC)) {
-                    total += tapC * w;
-                    weight += w;
+                float4 sample = indirectMap[tap];
+                float3 qn = normalMap[q].xyz;
+                if (all(isfinite(sample)) && sample.w != 0 && all(isfinite(qn))) {
+                    float2 distance = q - p;
+                    float delta = abs(depthMap[q] - depth);
+                    float w = saturate(dot(n, qn));
+                    w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
+                    if (isfinite(w) && w > 0) {
+                        total += sample.rgb * w;
+                        weight += w;
+                    }
                 }
             }
         }
-        if (weight < .025) return traceIndirect(p, position, n, normalize(frame.eyeHours.xyz - position), bias);
-        return total / weight;
+        if (weight < .025 || !all(isfinite(total))) {
+            float3 traced = traceIndirect(p, position, n, safeNormalize(frame.eyeHours.xyz - position, n), bias);
+            return all(isfinite(traced)) ? clamp(traced, 0, maxHalf) : 0;
+        }
+        return clamp(total / weight, 0, maxHalf);
     }
 #endif
-    if ((frame.controls.y & Effect::filter) == 0) return indirectMap[cell].rgb;
+    if ((frame.controls.y & Effect::filter) == 0) {
+        float3 raw = indirectMap[cell].rgb;
+        return all(isfinite(raw)) ? clamp(raw, 0, maxHalf) : 0;
+    }
     float depth = depthMap[p];
     float3 total = 0;
     float weight = 0;
@@ -227,19 +244,25 @@ float3 indirectAt(int2 p, float3 position) {
         [unroll] for (int x = -1; x <= 1; ++x) {
             int2 tap = clamp(cell + int2(x,y), 0, (int2(frame.size.xy) - 1) / 2);
             int2 q = indirectPixel(tap);
-            float2 distance = q - p;
-            float delta = abs(depthMap[q] - depth);
-            float w = saturate(dot(n, normalMap[q].xyz));
-            w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
-            float3 tapC = indirectMap[tap].rgb;
-            if (w > 0 && isFinite3(tapC)) {
-                total += tapC * w;
-                weight += w;
+            float4 sample = indirectMap[tap];
+            float3 qn = normalMap[q].xyz;
+            if (all(isfinite(sample)) && sample.w != 0 && all(isfinite(qn))) {
+                float2 distance = q - p;
+                float delta = abs(depthMap[q] - depth);
+                float w = saturate(dot(n, qn));
+                w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
+                if (isfinite(w) && w > 0) {
+                    total += sample.rgb * w;
+                    weight += w;
+                }
             }
         }
     }
     // Thin surfaces may have no matching neighbour. Trace their own
     // radiance instead of borrowing the background or leaving a black gap.
-    if (weight < .025) return traceIndirect(p, position, n, normalize(frame.eyeHours.xyz - position));
-    return total / weight;
+    if (weight < .025 || !all(isfinite(total))) {
+        float3 traced = traceIndirect(p, position, n, safeNormalize(frame.eyeHours.xyz - position, n));
+        return all(isfinite(traced)) ? clamp(traced, 0, maxHalf) : 0;
+    }
+    return clamp(total / weight, 0, maxHalf);
 }

@@ -10,16 +10,16 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
     if (depth > 0) {
         float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
         float3 l = frame.sun.xyz;
-        float3 n = normalize(normalMap[pixel].xyz);
+        float3 n = safeNormalize(normalMap[pixel].xyz);
         if (opticsMap[pixel].y > 0 && dot(n,l) < 0) n = -n;
         float3 delta = frame.skyLight.w * disk(l, sample2D(pixel, 1));
-        float3 v = normalize(frame.eyeHours.xyz - p);
+        float3 v = safeNormalize(frame.eyeHours.xyz - p, n);
+        float3 l0 = safeNormalize(l + delta, l), l1 = safeNormalize(l - delta, l);
 #ifdef TATARA_COOKED
         float4 motion = motionMap[pixel];
         int profile = surfaceProfile(motion.w);
-        float receiverW = 2.0 * abs(motion.z) / max(1.0, frame.projInfo.x);
+        float receiverW = 2.0 * abs(isfinite(motion.z) ? motion.z : 1.0) / max(1.0, frame.projInfo.x);
         float tanSun = frame.skyLight.w;
-        float3 l0 = normalize(l + delta), l1 = normalize(l - delta);
         if (isHairProfile(profile)) {
             shadow = .5 * (sunVisibility(p, n, l0, v, .00025, receiverW, tanSun, true)
                          + sunVisibility(p, n, l1, v, .00025, receiverW, tanSun, true));
@@ -36,7 +36,7 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
                          + sunVisibility(p, n, l1, v, .00125, receiverW, tanSun));
         }
 #else
-        shadow = .5 * (visibility(p,n,normalize(l+delta),v) + visibility(p,n,normalize(l-delta),v));
+        shadow = .5 * (visibility(p, n, l0, v) + visibility(p, n, l1, v));
 #endif
     }
     shadowOut[pixel] = shadow;

@@ -6,7 +6,7 @@
 #endif
 
 float3 highlightColor(float3 c) {
-    c = min(8, c);
+    c = all(isfinite(c)) ? clamp(c, 0, 8) : 0;
     // Use the brightest channel so an amber light keeps its colour.
     float peak = max(max(c.r,c.g),c.b);
     return c * smoothstep(.98,2.8,peak);

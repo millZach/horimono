@@ -60,6 +60,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--timings") options.timings = value();
         else if (arg == "--camera") options.camera = value();
         else if (arg == "--warmup") options.warmup = number(value(), 0u, 1'000'000u);
+        else if (arg == "--poison-history") options.poisonFrame = number(value(), 1u, 1'000'000u);
         else if (arg == "--time") {
             options.settings.hours = number(value(), 0.f, 24.f);
             timeSet = true;
@@ -91,8 +92,8 @@ int main(int argc, char** argv) try {
     }
     if (!options.capture.empty() && options.testWindow)
         throw std::runtime_error("--capture and --selftest window are mutually exclusive");
-    if (options.capture.empty() && (!options.timings.empty() || options.warmup))
-        throw std::runtime_error("--timings and --warmup need --capture");
+    if (options.capture.empty() && (!options.timings.empty() || options.warmup || options.poisonFrame))
+        throw std::runtime_error("--timings, --warmup and --poison-history need --capture");
     if (!script.empty()) {
         if (options.capture.empty()) throw std::runtime_error("--script needs --capture");
         options.script = yard::readScript(script);

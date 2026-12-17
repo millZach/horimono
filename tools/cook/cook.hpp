@@ -35,12 +35,13 @@ struct Cache {
     // One writer per content key, including on cache repair. A model can
     // request textures while locked, so the two sets must be disjoint.
     std::array<std::mutex, 256> modelLocks, textureLocks;
+    std::mutex logLock;
 
     Key hash(Bytes input, uint32_t kind, uint32_t revision = version) const;
     void save(const fs::path& path, Bytes bytes) const;
     TextureRef texture(Bytes png, TextureFormat format, glm::vec3* mean = nullptr,
                        MipPolicy mipPolicy = MipPolicy::standard, float alphaRef = .5f);
-    Model importModel(Bytes glb);
+    Model importModel(Bytes glb, std::string_view label = {});
     Key asset(const fs::path& path, Model& data);
     void character(const fs::path& path, const std::vector<fs::path>& clips);
     void scene(const fs::path& path);

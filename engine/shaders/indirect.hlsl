@@ -9,14 +9,17 @@ void indirectCS(uint3 id : SV_DispatchThreadID) {
     float4 result = 0;
     if (depth > 0 && (frame.controls.y & Effect::indirect)) {
         float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
-        float3 n = normalize(normalMap[pixel].xyz);
+        float3 n = safeNormalize(normalMap[pixel].xyz);
         float bias = .00125;
 #ifdef TATARA_COOKED
         if (isEyeGlobeProfile(surfaceProfile(motionMap[pixel].w))) bias = .00010;
 #endif
-        float3 incomingLight = traceIndirect(id.xy, p, n, normalize(frame.eyeHours.xyz - p), bias);
-        float z = mul(frame.vp, float4(p,1)).w;
-        result = float4(incomingLight, motionMap[pixel].z < 0 ? -z : z);
+        float3 incomingLight = traceIndirect(id.xy, p, n, safeNormalize(frame.eyeHours.xyz - p, n), bias);
+        float z = mul(frame.vp, float4(p, 1)).w;
+        if (all(isfinite(incomingLight)) && isfinite(z) && z > 0) {
+            float signedZ = clamp(motionMap[pixel].z < 0 ? -z : z, -maxHalf, maxHalf);
+            result = float4(clamp(incomingLight, 0, maxHalf), signedZ);
+        }
     }
     bounceOut[id.xy] = result;
 }

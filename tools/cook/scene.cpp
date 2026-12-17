@@ -21,7 +21,9 @@ Json document(const fs::path& file) {
 
 glm::vec3 vector3(const Json& v) {
     require(v.is_array() && v.size() == 3, "Expected a three-component vector");
-    return {v.at(0).get<float>(), v.at(1).get<float>(), v.at(2).get<float>()};
+    glm::vec3 r{v.at(0).get<float>(), v.at(1).get<float>(), v.at(2).get<float>()};
+    require(std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.z), "Expected a finite three-component vector");
+    return r;
 }
 
 glm::vec3 color(const Json& value) {
@@ -172,7 +174,8 @@ void Cache::scene(const fs::path& path) {
         total += assets[index].triangles;
         require(total <= triangleLimit, id + " placement exceeds scene triangle budget");
         auto scale = vector3(p.at("scale"));
-        require(scale.x && scale.y && scale.z, id + " has zero placement scale");
+        require(scale.x && scale.y && scale.z && std::isfinite(scale.x * scale.y * scale.z) &&
+                std::abs(scale.x * scale.y * scale.z) > 1e-12f, id + " has zero placement scale");
         const auto matrix = glm::translate(glm::mat4(1), vector3(p.at("position"))) *
                             glm::mat4_cast(rotation(p.at("rotation")));
         data.placements.push_back({index, glm::scale(matrix, scale)});

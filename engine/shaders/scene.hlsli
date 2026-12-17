@@ -112,6 +112,30 @@ float3 worldRay(float2 uv) {
     return mul(frame.inverseVP, float4(uv * 2 - 1, 0, 1)).xyz;
 }
 
+static const float maxHalf = 65000.0;
+static const float HALF_MAX = maxHalf;
+
+bool isFinite3(float3 v) {
+    return isfinite(v.x + v.y + v.z);
+}
+
+bool isFinite4(float4 v) {
+    return isfinite(v.x + v.y + v.z + v.w);
+}
+
+float3 clampHalfPos3(float3 v) {
+    return isFinite3(v) ? clamp(v, 0.0, maxHalf) : 0;
+}
+
+float3 safeNormalize(float3 v, float3 fallback = float3(0, 1, 0)) {
+    float l2 = dot(v, v);
+    return (isfinite(l2) && l2 > 1e-12) ? v * rsqrt(l2) : fallback;
+}
+
+float3 orthogonal(float3 n) {
+    return normalize(cross(abs(n.y) > .99 ? float3(0, 0, 1) : float3(0, 1, 0), n));
+}
+
 float2 signNotZero(float2 v) {
     return float2(v.x >= 0 ? 1 : -1, v.y >= 0 ? 1 : -1);
 }
@@ -126,7 +150,7 @@ float2 encodeOct(float3 n) {
 float3 decodeOct(float2 e) {
     float3 n = float3(e.x, e.y, 1 - abs(e.x) - abs(e.y));
     if (n.z < 0) n.xy = (1 - abs(n.yx)) * signNotZero(n.xy);
-    return normalize(n);
+    return safeNormalize(n);
 }
 
 float2 encodeOctUnorm(float3 n) {
@@ -160,25 +184,6 @@ bool isHairKind(uint flags) {
 
 bool isScatterProfile(int profile) {
     return isSkinProfile(profile) || isEyeGlobeProfile(profile);
-}
-
-static const float HALF_MAX = 65504.0;
-
-bool isFinite3(float3 v) {
-    return isfinite(v.x + v.y + v.z);
-}
-
-bool isFinite4(float4 v) {
-    return isfinite(v.x + v.y + v.z + v.w);
-}
-
-float3 clampHalfPos3(float3 v) {
-    return isFinite3(v) ? clamp(v, 0.0, HALF_MAX) : 0;
-}
-
-float3 safeNormalize(float3 v, float3 fallback = float3(0, 1, 0)) {
-    float l2 = dot(v, v);
-    return (isfinite(l2) && l2 > 1e-12) ? v * rsqrt(l2) : fallback;
 }
 
 void computeHairBasis(float3 nVert, float4 tVert, float3 bumpN, float2 flow, out float3 T, out float3 Nf) {
@@ -230,7 +235,7 @@ Surface loadSurface(int2 pixel) {
     Surface s;
     s.albedo = base.rgb;
     s.metallic = base.a;
-    s.normal = normalize(normal.xyz);
+    s.normal = safeNormalize(normal.xyz);
     s.roughness = normal.w;
     s.emission = motionMap[pixel].w;
     s.reflectance = opticsMap[pixel].x;
@@ -290,9 +295,9 @@ void transformBasis(float3x3 basis, inout float3 n, inout float4 t) {
 
 Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, float3 bump, float3 orm,
                  float3 emissive = 1) {
-    float3 normal = normalize(n);
-    float3 tangent = normalize(t.xyz - normal * dot(normal, t.xyz));
-    float3 bitangent = cross(normal, tangent) * t.w;
+    float3 normal = safeNormalize(n);
+    float3 tangent = safeNormalize(t.xyz - normal * dot(normal, t.xyz), orthogonal(normal));
+    float3 bitangent = cross(normal, tangent) * (isfinite(t.w) && t.w < 0 ? -1 : 1);
     float3 v = bump * 2 - 1;
     Surface s;
 #ifdef TATARA_COOKED
@@ -314,7 +319,7 @@ Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, flo
     s.roughness = clamp(mat.roughness * (2 * orm.x), 0.036, 1.0);
     s.metallic = saturate(mat.metallic * orm.y);
 #endif
-    s.normal = normalize(normal * v.z + (tangent * v.x + bitangent * v.y) * mat.normalScale);
+    s.normal = safeNormalize(normal * v.z + (tangent * v.x + bitangent * v.y) * mat.normalScale, normal);
     s.emission = lerp(mat.emission.x, mat.emission.y, frame.sunTint.w);
     s.reflectance = mat.reflectance;
     s.transmission = mat.transmission;

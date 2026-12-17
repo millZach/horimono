@@ -111,15 +111,19 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         if (inspector) inspector->configure(format);
         displayFormat = format;
     }
+    windowed_ = windowed;
     graph = std::make_unique<FrameGraph>(gpu_);
+    VkImageUsageFlags historyUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    if (!windowed) historyUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (options_.poisonFrame) historyUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (auto& image : history) {
         image = std::make_unique<Image>(gpu_);
-        image->create(size, half4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+        image->create(size, half4, historyUsage);
     }
     for (auto& image : indirectHistory) {
         image = std::make_unique<Image>(gpu_);
         VkExtent2D half{(size.width + 1) / 2, (size.height + 1) / 2};
-        image->create(half, half4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+        image->create(half, half4, historyUsage);
     }
     graph->input("History", Access::undefined);
     graph->input("Previous indirect", Access::undefined);
@@ -159,7 +163,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
             pixels.create(gpu_, VkDeviceSize(outputSize.width) * outputSize.height * 4,
                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
         graph->transient("Display", format, 1, outputSize);
-        graph->add("Readback", {{"Display", Access::copyFrom}, {"Pixels", Access::readback}},
+        graph->add("Readback", {{"Display", Access::copyFrom}, {"Resolved", Access::copyFrom},
+                                {"Indirect", Access::copyFrom}, {"Pixels", Access::readback}},
                    [this](auto cmd) { readback(cmd); });
         // Make copy writes available to the host before the submission
         // fence is signalled. The mapped allocation is invalidated on read.
@@ -470,11 +475,100 @@ void Renderer::composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final) {
 
 void Renderer::readback(VkCommandBuffer cmd) {
     if (!copying) return;
-    VkBufferImageCopy copy{};
-    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = {outputSize.width, outputSize.height, 1};
-    vkCmdCopyImageToBuffer(cmd, graph->image("Display").image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           pixels.handle, 1, &copy);
+    auto copyImage = [&](const char* name, const Buffer& dst, VkExtent2D extent) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {extent.width, extent.height, 1};
+        vkCmdCopyImageToBuffer(cmd, graph->image(name).image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dst.handle, 1, &copy);
+    };
+    copyImage("Display", pixels, outputSize);
+    copyImage("Resolved", hdrPixels, hdrExtent);
+    copyImage("Indirect", indirectPixels, indirectExtent);
+}
+
+void Renderer::poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView indirectImg, VkExtent2D indExt,
+                             bool readbackPoisoned) {
+    // Test-only path: overwrite the center quarter of both history images with
+    // non-finite fp16 values (qNaN, +Inf, -Inf, qNaN) to verify self-healing.
+    auto patchOf = [](VkExtent2D e) {
+        return VkRect2D{{static_cast<int32_t>(e.width / 4), static_cast<int32_t>(e.height / 4)},
+                        {std::max(1u, e.width / 2), std::max(1u, e.height / 2)}};
+    };
+    const VkRect2D resPatch = patchOf(resExt), indPatch = patchOf(indExt);
+    const size_t pixelsNeeded = std::max(size_t(resPatch.extent.width) * resPatch.extent.height,
+                                         size_t(indPatch.extent.width) * indPatch.extent.height);
+    std::vector<uint16_t> bad(pixelsNeeded * 4);
+    for (size_t i = 0; i < pixelsNeeded; ++i) {
+        bad[i * 4 + 0] = 0x7e00u; // qNaN
+        bad[i * 4 + 1] = 0x7c00u; // +Inf
+        bad[i * 4 + 2] = 0xfc00u; // -Inf
+        bad[i * 4 + 3] = 0x7e01u; // qNaN alpha
+    }
+    Buffer staging;
+    staging.create(gpu_, bad.size() * sizeof(uint16_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    staging.write(bad.data(), bad.size() * sizeof(uint16_t));
+    const VkImageLayout restLayout = windowed_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    auto barrier = [](VkImage img, VkImageLayout oldL, VkImageLayout newL, VkAccessFlags2 srcA, VkAccessFlags2 dstA) {
+        auto b = vkInfo<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.srcAccessMask = srcA;
+        b.dstAccessMask = dstA;
+        b.oldLayout = oldL;
+        b.newLayout = newL;
+        b.image = img;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        return b;
+    };
+    auto submitBarriers = [](VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> bs,
+                             const VkMemoryBarrier2* mem = nullptr) {
+        auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        dep.imageMemoryBarrierCount = static_cast<uint32_t>(bs.size());
+        dep.pImageMemoryBarriers = bs.data();
+        dep.memoryBarrierCount = mem ? 1u : 0u;
+        dep.pMemoryBarriers = mem;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    };
+    VkCommandBuffer cmd = gpu_.begin();
+    std::array toDst{
+        barrier(resolvedImg.image, restLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+        barrier(indirectImg.image, restLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT)};
+    submitBarriers(cmd, toDst);
+    auto writePatch = [&](VkImage img, VkRect2D patch) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageOffset = {patch.offset.x, patch.offset.y, 0};
+        copy.imageExtent = {patch.extent.width, patch.extent.height, 1};
+        vkCmdCopyBufferToImage(cmd, staging.handle, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    };
+    writePatch(resolvedImg.image, resPatch);
+    writePatch(indirectImg.image, indPatch);
+    std::array toRest{
+        barrier(resolvedImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, restLayout,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
+        barrier(indirectImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, restLayout,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT)};
+    submitBarriers(cmd, toRest);
+    if (readbackPoisoned) {
+        auto copyBack = [&](VkImage img, const Buffer& dst, VkExtent2D ext) {
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {ext.width, ext.height, 1};
+            vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.handle, 1, &copy);
+        };
+        copyBack(resolvedImg.image, hdrPixels, resExt);
+        copyBack(indirectImg.image, indirectPixels, indExt);
+        auto host = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+        host.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        submitBarriers(cmd, {}, &host);
+    }
+    gpu_.submit();
+    gpu_.wait();
 }
 
 void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, float dt) {
@@ -502,14 +596,15 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     // Swap the physical images without copying or reading uninitialised data.
     auto& current = *history[frameNumber & 1];
     auto& last = previousHistory ? *previousHistory : *history[1 - (frameNumber & 1)];
-    graph->bind("History", last, frameNumber ? Access::sample : Access::undefined);
+    const Access historyState = frameNumber ? (windowed_ ? Access::sample : Access::copyFrom) : Access::undefined;
+    graph->bind("History", last, historyState);
     graph->bind("Resolved", current);
     programs.image(Binding::history, last);
     programs.image(Binding::resolved, current);
     programs.image(Binding::resolvedWrite, current);
     auto& indirect = *indirectHistory[frameNumber & 1];
     auto& prior = previousIndirect ? *previousIndirect : *indirectHistory[1 - (frameNumber & 1)];
-    graph->bind("Previous indirect", prior, frameNumber ? Access::sample : Access::undefined);
+    graph->bind("Previous indirect", prior, historyState);
     graph->bind("Indirect", indirect);
     programs.image(Binding::previousIndirect, prior);
     programs.image(Binding::indirect, indirect);
@@ -523,6 +618,18 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     }
     if (inspector) inspector->update(output, size, dt, timing, world, settings, scale);
     copying = readPixels;
+    if (copying) {
+        hdrExtent = size;
+        indirectExtent = {(size.width + 1) / 2, (size.height + 1) / 2};
+        auto ensure = [&](Buffer& buffer, VkDeviceSize need) {
+            if (!buffer.handle || buffer.bytes < need) {
+                buffer.reset();
+                buffer.create(gpu_, need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+            }
+        };
+        ensure(hdrPixels, VkDeviceSize(hdrExtent.width) * hdrExtent.height * 8);
+        ensure(indirectPixels, VkDeviceSize(indirectExtent.width) * indirectExtent.height * 8);
+    }
     parameters(camera, dt);
     graph->record(gpu_.begin());
     if (target) gpu_.submit(target->acquired, target->rendered());
@@ -535,5 +642,9 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     timing.passes = graph->timings;
     resolution.observe(timing.gpuMs);
     ++frameNumber;
+    if (options_.poisonFrame && frameNumber == options_.poisonFrame) {
+        VkExtent2D half{(size.width + 1) / 2, (size.height + 1) / 2};
+        poisonHistory(current, size, indirect, half, copying);
+    }
 }
 } // namespace tatara

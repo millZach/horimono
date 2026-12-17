@@ -10,16 +10,18 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
     float depth = depthMap[pixel];
     float2 uv = (pixel + .5) * frame.size.zw;
     if (depth == 0) {
-        hdrOut[pixel] = frame.controls.z == View::indirect ? 0 : float4(sky(normalize(worldRay(uv))), 0);
+        float3 skyColor = sky(safeNormalize(worldRay(uv), float3(0, 1, 0)));
+        hdrOut[pixel] = frame.controls.z == View::indirect ? 0
+                      : float4(all(isfinite(skyColor)) ? clamp(skyColor, 0, maxHalf) : 0, 0);
         return;
     }
     float3 p = worldPoint(uv, depth);
-    float3 v = normalize(frame.eyeHours.xyz - p);
+    float3 v = safeNormalize(frame.eyeHours.xyz - p, float3(0, 0, 1));
     Surface s = loadSurface(pixel);
 #ifdef TATARA_COOKED
     if (isScatterProfile(s.profile)) {
         if (frame.controls.z == View::indirect) {
-            hdrOut[pixel] = float4(s.albedo * s.glow.a * indirectAt(pixel, p), 0);
+            hdrOut[pixel] = float4(clampHalfPos3(s.albedo * s.glow.a * indirectAt(pixel, p)), 0);
             return;
         }
         float viewZ = mul(frame.vp, float4(p, 1)).w;
@@ -42,13 +44,15 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
             color = skinSharpMap[pixel].rgb + s.albedo * (1.0 - ev) * lerp(D, Dss, w);
         }
         float distance = length(frame.eyeHours.xyz - p);
-        hdrOut[pixel] = float4(clampHalfPos3(aerial(color, -v, distance)), viewZ);
+        float3 outColor = aerial(color, -v, distance);
+        hdrOut[pixel] = float4(clampHalfPos3(outColor), isfinite(viewZ) ? clamp(viewZ, -maxHalf, maxHalf) : 0);
         return;
     }
 #endif
     float3 indirect = indirectAt(pixel,p);
     if (frame.controls.z == View::indirect) {
-        hdrOut[pixel] = float4(clampHalfPos3(indirectDiffuse(s,indirect,v)),0);
+        float3 ind = indirectDiffuse(s, indirect, v);
+        hdrOut[pixel] = float4(all(isfinite(ind)) ? clamp(ind, 0, maxHalf) : 0, 0);
         return;
     }
     float3 color = illuminate(s, p, v, filteredSun(pixel), indirect, pixel);
@@ -61,5 +65,8 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
         if (isFinite3(reflected)) color += F * reflected * (1 - smoothstep(.32, .65, s.roughness));
     }
     float distance = length(frame.eyeHours.xyz - p);
-    hdrOut[pixel] = float4(clampHalfPos3(aerial(color, -v, distance)), mul(frame.vp, float4(p, 1)).w);
+    float3 outColor = aerial(color, -v, distance);
+    float outW = mul(frame.vp, float4(p, 1)).w;
+    hdrOut[pixel] = float4(all(isfinite(outColor)) ? clamp(outColor, 0, maxHalf) : 0,
+                           isfinite(outW) ? clamp(outW, -maxHalf, maxHalf) : 0);
 }

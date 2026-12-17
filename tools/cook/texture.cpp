@@ -32,9 +32,10 @@ void normalizeMip(const DirectX::Image& image) {
         auto pixel = image.pixels + y * image.rowPitch;
         for (size_t x = 0; x < image.width; ++x, pixel += 4) {
             glm::vec3 n = glm::vec3(pixel[0], pixel[1], pixel[2]) / 127.5f - 1.f;
-            n = glm::normalize(n);
+            float len = glm::length(n);
+            n = len > 1e-4f ? n / len : glm::vec3(0, 0, 1);
             for (int i = 0; i < 3; ++i)
-                pixel[i] = static_cast<uint8_t>(std::lround((n[i] + 1.f) * 127.5f));
+                pixel[i] = static_cast<uint8_t>(std::clamp<long>(std::lround((n[i] + 1.f) * 127.5f), 0, 255));
         }
     }
 }

@@ -3,7 +3,7 @@
 // mixing the character and its background across a moving silhouette.
 float3 mirrorBounce(int2 p, float distance) {
     float3 response = f16tof32(mirrorMap[p].yzw >> 16);
-    if (!any(response)) return 0;
+    if (!all(isfinite(response)) || !any(response)) return 0;
     float3 sum = 0;
     float weight = 0;
     float width = .02 + .025 * abs(distance);
@@ -11,14 +11,18 @@ float3 mirrorBounce(int2 p, float distance) {
         [unroll] for (int x = -2; x <= 2; ++x) {
             int2 q = clamp(p + int2(x,y) * 2, 0, int2(frame.size.xy) - 1);
             float hit = reflectionMap[q].a;
-            if (hit * distance <= 0) continue;
-            float delta = (hit - distance) / width;
-            float w = exp2(-.08 * (x*x + y*y) - delta * delta);
-            sum += f16tof32(mirrorMap[q].yzw) * w;
-            weight += w;
+            float3 tap = f16tof32(mirrorMap[q].yzw);
+            if (isfinite(hit) && hit * distance > 0 && all(isfinite(tap))) {
+                float delta = (hit - distance) / width;
+                float w = exp2(-.08 * (x*x + y*y) - delta * delta);
+                if (isfinite(w) && w > 0) {
+                    sum += tap * w;
+                    weight += w;
+                }
+            }
         }
     }
-    return response * sum / max(.001, weight);
+    return weight > 0 && all(isfinite(sum)) ? response * sum / max(.001, weight) : 0;
 }
 
 // A small bilateral filter preserves edges and the thin rims of metallic
@@ -26,9 +30,11 @@ float3 mirrorBounce(int2 p, float distance) {
 float3 filteredReflection(int2 p, float4 n) {
     float4 sample = reflectionMap[p];
     float3 center = sample.rgb;
-    if ((frame.controls.y & Effect::filter) == 0 || n.w >= .65) return center;
-    if (sample.a != 0) return min(center + mirrorBounce(p, sample.a), 8);
-    if (n.w < .105) return center;
+    bool centerValid = all(isfinite(center));
+    if ((frame.controls.y & Effect::filter) == 0 || n.w >= .65) return centerValid ? max(0, center) : 0;
+    if (isfinite(sample.a) && sample.a != 0)
+        return min((centerValid ? max(0, center) : 0) + mirrorBounce(p, sample.a), 8);
+    if (n.w < .105) return centerValid ? max(0, center) : 0;
     float spread = smoothstep(.083,.26,n.w);
     float depth = depthMap[p];
     float3 total = 0;
@@ -38,20 +44,24 @@ float3 filteredReflection(int2 p, float4 n) {
             if (x*x + y*y > 5) continue;
             int2 q = clamp(p + int2(x,y), 0, int2(frame.size.xy) - 1);
             float4 next = normalMap[q];
-            float w = saturate(dot(n.xyz, next.xyz));
-            w *= w;
-            w *= w;
-            w *= w;
-            float cost = .29 * (x*x+y*y) + 25*abs(n.w-next.w) + 9200*abs(depthMap[q]-depth);
-            w = w*w*w*w * exp2(-cost);
             float3 radiance = reflectionMap[q].rgb;
-            if (radiance.x < 0) w = 0;
-            total += radiance * w;
-            weight += w;
+            if (all(isfinite(radiance)) && radiance.x >= 0 && all(isfinite(next))) {
+                float w = saturate(dot(n.xyz, next.xyz));
+                w *= w;
+                w *= w;
+                w *= w;
+                float cost = .29 * (x*x+y*y) + 25*abs(n.w-next.w) + 9200*abs(depthMap[q]-depth);
+                w = w*w*w*w * exp2(-cost);
+                if (isfinite(w) && w > 0) {
+                    total += radiance * w;
+                    weight += w;
+                }
+            }
         }
     }
-    if (center.x < 0) return total / max(.01, weight);
-    return lerp(center, total / max(.01, weight), .56 + .44*spread);
+    float3 filtered = weight > 0 && all(isfinite(total)) ? total / max(.01, weight) : 0;
+    if (!centerValid || center.x < 0) return filtered;
+    return lerp(center, filtered, .56 + .44*spread);
 }
 
 // Two rays that disagree mark partial sun coverage. Reconstruct it before
@@ -59,11 +69,13 @@ float3 filteredReflection(int2 p, float4 n) {
 // A fully lit or blocked neighbourhood keeps even a hard contact edge.
 float filteredSun(int2 p) {
     float center = shadowMap[p];
+    if (!isfinite(center)) center = 1;
     if ((frame.controls.y & Effect::filter) == 0) return center;
     // On a static receiver the temporal pass already integrates the sun
     // disc. Keep that sharper result. The moving and skinned paths have
     // much shorter histories, or none at a newly exposed silhouette.
     float4 motion = motionMap[p];
+    if (!all(isfinite(motion.xyz))) return center;
     float z = motion.z;
     float travel = length(motion.xy * frame.size.xy);
     float blend = z < 0 || !frame.controls.w ? 1 : smoothstep(.035, .5, travel);
@@ -79,17 +91,22 @@ float filteredSun(int2 p) {
             int2 q = clamp(p + int2(x,y),0,int2(frame.size.xy)-1);
             float s = shadowMap[q];
             float4 mq = motionMap[q];
-            // Signed depth separates a skinned mesh from its background.
-            float w = saturate(1 - abs(mq.z - z) / tolerance);
+            if (isfinite(s) && isfinite(mq.z)) {
 #ifdef TATARA_COOKED
-            int qProfile = surfaceProfile(mq.w);
-            if ((skinOrEye || isEyeGlobeProfile(qProfile)) && qProfile != centerProfile) w = 0;
+                int qProfile = surfaceProfile(mq.w);
+                if ((skinOrEye || isEyeGlobeProfile(qProfile)) && qProfile != centerProfile) continue;
 #endif
-            w *= 1 - .07 * (x*x+y*y);
-            sum += w*s;
-            total += w;
-            if (s == .5) splits += w;
+                // Signed depth separates a skinned mesh from its background.
+                float w = saturate(1 - abs(mq.z - z) / tolerance);
+                w *= 1 - .07 * (x*x+y*y);
+                if (w > 0) {
+                    sum += w*s;
+                    total += w;
+                    if (s == .5) splits += w;
+                }
+            }
         }
     }
-    return lerp(center, sum / max(1e-6, total), blend * saturate(8 * splits / max(1e-6, total)));
+    if (total <= 0 || !isfinite(sum)) return center;
+    return lerp(center, sum / total, blend * saturate(8 * splits / total));
 }

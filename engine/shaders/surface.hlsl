@@ -143,22 +143,28 @@ GBuffer shade(Varyings v, bool front, bool masked) {
 #endif
     GBuffer o;
 #ifdef TATARA_COOKED
-    o.glow = s.glow;
+    o.glow = float4(all(isfinite(s.glow.rgb)) ? clamp(s.glow.rgb, 0, maxHalf) : 0, saturate(s.glow.a));
 #endif
     o.base = float4(s.albedo, s.metallic);
     o.normal = float4(s.normal, s.roughness);
     o.optics = float2(s.reflectance, s.transmission);
     float2 prevUV = .5 * v.previous.xy / max(.001, v.previous.w) + .5;
-    o.motion = float4(prevUV - (v.position.xy * frame.size.zw - frame.jitter.xy), v.previous.w, s.emission);
+    float2 motionXY = prevUV - (v.position.xy * frame.size.zw - frame.jitter.xy);
+    motionXY = all(isfinite(motionXY)) ? clamp(motionXY, -64, 64) : 0;
+    float motionZ = v.previous.w;
 #ifdef TATARA_COOKED
-    o.motion.z = v.previous.z;
+    motionZ = v.previous.z;
+#endif
+    motionZ = isfinite(motionZ) ? clamp(motionZ, -maxHalf, maxHalf) : 0;
+    o.motion = float4(motionXY, motionZ, isfinite(s.emission) ? clamp(s.emission, 0, maxHalf) : 0);
+#ifdef TATARA_COOKED
     if (isSkinProfile(s.profile)) {
         float2 octG = encodeOctUnorm(geoN);
         o.base.a = octG.x;
         o.optics = float2(octG.y, 0);
         o.motion.w = float(s.profile);
         if (!any(s.glow.rgb > 0))
-            o.glow = float4(encodeOct(vNorm), 1.0, s.glow.a);
+            o.glow = float4(encodeOct(vNorm), 1.0, saturate(s.glow.a));
     } else if (isEyeGlobeProfile(s.profile)) {
         float scleraMask, irisFocusMask;
         eyeGlobeMasks(v.uv, vNorm, scleraMask, irisFocusMask);
@@ -169,7 +175,7 @@ GBuffer shade(Varyings v, bool front, bool masked) {
         o.base.a = 0;
         o.optics = float2(0.04652057, 0);
         o.motion.w = float(s.profile);
-        o.glow = float4(encodeOct(s.hairTangent), s.hairVariance, s.glow.a);
+        o.glow = float4(encodeOct(s.hairTangent), s.hairVariance, saturate(s.glow.a));
     }
 #endif
     return o;

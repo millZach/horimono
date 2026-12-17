@@ -103,6 +103,8 @@ def check_frames(build, env):
             "--script", ROOT / "tests/scripts" / f"{script}.json", "--frames", str(frames),
             "--capture", image, env=env)
         run(compare, ROOT / "tests/golden" / image.name, image, env=env)
+    run(sys.executable, ROOT / "tools/check_invalid_numbers.py", exe, compare, build / "bin/fixtures",
+        out / "invalid-numbers", env=env)
 
 
 def main():

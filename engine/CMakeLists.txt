@@ -25,8 +25,12 @@ function(tatara_shader source entry profile)
     set(outputs ${outputs} "${out}" PARENT_SCOPE)
 endfunction()
 
-# The executable supplies its sky model, shared by primary and reflected rays.
-function(tatara_shaders target sky_dir)
+# An application may replace the sky shared by primary and reflected rays.
+function(tatara_shaders target)
+    set(sky_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders/default")
+    if(ARGC GREATER 1)
+        set(sky_dir "${ARGV1}")
+    endif()
     set(outputs)
     set(code "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders")
     set(rays "${code}/ray.hlsli")

@@ -74,7 +74,7 @@ struct Scene {
     std::vector<uint32_t> texturePixels;
     std::vector<Light> lights;
     Environment environment;
-    // The game supplies the constant buffer and matching sky shader together.
+    // Empty uses the default sky. Supply a custom constant buffer and sky shaders together.
     std::vector<std::byte> sky;
     std::function<Camera(float)> camera;
 };

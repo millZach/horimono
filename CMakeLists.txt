@@ -26,7 +26,12 @@ find_package(nlohmann_json CONFIG REQUIRED)
 
 enable_testing()
 add_subdirectory(engine)
-add_subdirectory(game)
+option(TATARA_BUILD_GAME "Build the game with its own sky shaders" ON)
+if(TATARA_BUILD_GAME)
+    add_subdirectory(game)
+else()
+    tatara_shaders(tatara)
+endif()
 add_subdirectory(tests)
 
 install(FILES LICENSE README.md THIRD_PARTY.md vcpkg.json DESTINATION .)

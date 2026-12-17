@@ -1,5 +1,8 @@
 #pragma once
 #include "cooked.hpp"
+#include <array>
+#include <atomic>
+#include <mutex>
 
 namespace cook {
 using namespace tatara;
@@ -11,9 +14,15 @@ inline void require(bool condition, const std::string& rule) {
 }
 
 struct Cache {
+    explicit Cache(fs::path output) : folder(std::move(output)) {}
     fs::path folder;
+    size_t jobs = 4;
     uint32_t largest{};
-    size_t newModels{}, newTextures{}, newClips{};
+    std::atomic<size_t> newModels{}, newTextures{};
+    size_t newClips{};
+    // One writer per content key, including on cache repair. A model can
+    // request textures while locked, so the two sets must be disjoint.
+    std::array<std::mutex, 256> modelLocks, textureLocks;
 
     Key hash(Bytes input, uint32_t kind) const;
     void save(const fs::path& path, Bytes bytes) const;

@@ -53,8 +53,11 @@ class Cooker(unittest.TestCase):
         shutil.copytree(FIXTURES, self.source, ignore=shutil.ignore_patterns("characters", "anim", "world"))
         self.card = self.source / "card.glb"
 
-    def cook(self, *errors):
-        result = subprocess.run([COOKER, self.source, self.out], capture_output=True, text=True)
+    def cook(self, *errors, jobs=None):
+        args = [COOKER, self.source, self.out]
+        if jobs is not None:
+            args.extend(["--jobs", str(jobs)])
+        result = subprocess.run(args, capture_output=True, text=True)
         if errors:
             self.assertNotEqual(result.returncode, 0, result.stdout)
             for error in errors:
@@ -208,6 +211,24 @@ class Cooker(unittest.TestCase):
         change_glb(self.card, lambda doc, add: doc["images"][0].update(bufferView=add(png(32))))
         self.assertIn("Built 1 meshes, 1 textures", self.cook())
         self.assertTrue(all(p.stat().st_mtime_ns == t for p, t in before.items() if p.suffix != ".scene"))
+
+    def test_parallel_cook_is_reproducible(self):
+        doc = json.loads((self.source / "fixture.scene.json").read_text())
+        # Identical models and distinct models sharing maps can race to
+        # populate the same cache entries.
+        self.update("scene", assets={**doc["assets"], "another": "beacon.glb"})
+        self.assertIn("Built 4 meshes, 10 textures", self.cook(jobs=1))
+        expected = {p.name: p.read_bytes() for p in self.out.iterdir()}
+        shutil.rmtree(self.out)
+        self.assertIn("Built 4 meshes, 10 textures", self.cook(jobs=8))
+        self.assertEqual(expected, {p.name: p.read_bytes() for p in self.out.iterdir()})
+        next(self.out.glob("*.bc")).write_bytes(b"partial")
+        self.assertIn("1 textures", self.cook(jobs=4))
+        self.assertEqual(expected, {p.name: p.read_bytes() for p in self.out.iterdir()})
+
+    def test_jobs_needs_positive_integer(self):
+        for value in (0, -1, "2.5", "a"):
+            self.cook("--jobs", jobs=value)
 
 
 if __name__ == "__main__":

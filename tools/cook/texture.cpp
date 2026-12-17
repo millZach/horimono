@@ -33,6 +33,7 @@ TextureRef Cache::texture(Bytes png, TextureFormat format) {
     require(width == height && std::has_single_bit(side), "Texture must be square and a power of two");
     require(side <= largest, "Texture exceeds largest_texture (" + std::to_string(largest) + ")");
     TextureRef ref{hash(png, static_cast<uint32_t>(format)), format, side};
+    std::lock_guard lock(textureLocks[ref.key.low % textureLocks.size()]);
     auto path = folder / (ref.key.hex() + ".bc");
     if (fs::exists(path) && fs::file_size(path) == textureBytes(side)) return ref;
 

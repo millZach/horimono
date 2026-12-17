@@ -64,6 +64,7 @@ void Cache::save(const fs::path& path, Bytes bytes) const {
 Key Cache::asset(const fs::path& path, Model& data) {
     auto source = read(path);
     Key key = hash(source, 10);
+    std::lock_guard lock(modelLocks[key.low % modelLocks.size()]);
     auto file = folder / (key.hex() + ".mesh");
     if (fs::exists(file)) {
         try {

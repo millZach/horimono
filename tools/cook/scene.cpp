@@ -2,10 +2,12 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <iostream>
 #include <map>
 #include <set>
+#include <thread>
 
 namespace cook {
 namespace {
@@ -31,6 +33,39 @@ glm::quat rotation(const Json& q) {
 
 Pose pose(const Json& p) {
     return {p.at("name").get<std::string>(), vector3(p.at("position")), rotation(p.at("rotation"))};
+}
+
+struct Asset {
+    std::string id;
+    fs::path file;
+    Key key;
+    uint32_t triangles{};
+    std::vector<TextureRef> textures;
+    std::exception_ptr error;
+};
+
+// Each worker owns one GLB and its mip chains at a time. Keep just the
+// manifest and budget data, so memory scales with jobs, not scene size.
+void buildAssets(Cache& cache, std::vector<Asset>& assets) {
+    std::atomic<size_t> next{};
+    auto worker = [&] {
+        for (;;) {
+            size_t i = next++;
+            if (i >= assets.size()) return;
+            auto& item = assets[i];
+            try {
+                Model model;
+                item.key = cache.asset(item.file, model);
+                item.triangles = model.triangles();
+                item.textures = std::move(model.textures);
+            } catch (...) {
+                item.error = std::current_exception();
+            }
+        }
+    };
+    std::vector<std::jthread> threads;
+    for (size_t i = 1; i < std::min(cache.jobs, assets.size()); ++i) threads.emplace_back(worker);
+    worker();
 }
 } // namespace
 
@@ -60,34 +95,39 @@ void Cache::scene(const fs::path& path) {
     require(data.sun.hour >= 0 && data.sun.hour <= 24 && glm::length(data.sun.direction) > 0,
             "Invalid sun hour or direction");
 
-    // Apply budgets even on cache hits. Count textures once by content and
-    // triangles once for every placement, including repeated models.
-    std::map<std::string, uint32_t> indices;
-    std::vector<uint32_t> triangles;
-    std::set<Key> textures;
-    size_t textureTotal = 0;
+    std::vector<Asset> assets;
+    const auto root = fs::weakly_canonical(path.parent_path());
     for (const auto& [id, filename] : source.at("assets").items()) {
         auto input = fs::path(filename.get<std::string>());
         require(!input.has_root_path() && input.extension() == ".glb" &&
                 std::ranges::find(input, "..") == input.end(), id + " must name a local GLB");
+        auto relative = fs::weakly_canonical(root / input).lexically_relative(root);
+        require(!relative.empty() && *relative.begin() != "..", id + " model leaves the export folder");
+        auto& item = assets.emplace_back();
+        item.id = id;
+        item.file = root / input;
+    }
+    buildAssets(*this, assets);
+
+    // Reduce in source order for deterministic indices, errors and budgets,
+    // including cache hits and textures shared between concurrent imports.
+    std::map<std::string, uint32_t> indices;
+    std::set<Key> textures;
+    size_t textureTotal = 0;
+    for (const auto& item : assets) {
         try {
-            auto relative = fs::weakly_canonical(path.parent_path() / input).lexically_relative(
-                fs::weakly_canonical(path.parent_path()));
-            require(!relative.empty() && *relative.begin() != "..", "Model leaves the export folder");
-            Model model;
-            auto key = asset(path.parent_path() / input, model);
-            require(model.triangles() <= triangleLimit, "Asset exceeds triangle budget");
-            for (auto& ref : model.textures) {
+            if (item.error) std::rethrow_exception(item.error);
+            require(item.triangles <= triangleLimit, "Asset exceeds triangle budget");
+            for (auto& ref : item.textures) {
                 require(ref.size <= largest, "Texture exceeds largest_texture (" + std::to_string(largest) + ")");
                 if (textures.insert(ref.key).second) textureTotal += textureBytes(ref.size);
             }
             require(static_cast<double>(textureTotal) <= textureLimit,
                     "Cooked textures exceed texture_megabytes budget including mip chains");
-            indices.emplace(id, static_cast<uint32_t>(data.assets.size()));
-            triangles.push_back(model.triangles());
-            data.assets.push_back(key);
+            indices.emplace(item.id, static_cast<uint32_t>(data.assets.size()));
+            data.assets.push_back(item.key);
         } catch (const std::exception& error) {
-            throw std::runtime_error(id + " (" + input.string() + "): " + error.what());
+            throw std::runtime_error(item.id + " (" + item.file.filename().string() + "): " + error.what());
         }
     }
     int64_t total = 0;
@@ -95,7 +135,7 @@ void Cache::scene(const fs::path& path) {
         auto id = p.at("asset").get<std::string>();
         require(indices.contains(id), "Unknown placement asset " + id);
         const auto index = indices.at(id);
-        total += triangles[index];
+        total += assets[index].triangles;
         require(total <= triangleLimit, id + " placement exceeds scene triangle budget");
         auto scale = vector3(p.at("scale"));
         require(scale.x && scale.y && scale.z, id + " has zero placement scale");
@@ -167,13 +207,27 @@ void Cache::folderTree(const fs::path& path) {
 
 int main(int argc, char** argv) try {
     namespace fs = std::filesystem;
-    if (argc != 3) {
-        std::cerr << "Usage: tatara-cook <art-root-or-export-folder> <cooked-folder>\n";
+    size_t jobs = 4;
+    std::vector<fs::path> paths;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) != "--jobs") {
+            paths.emplace_back(argv[i]);
+            continue;
+        }
+        cook::require(++i < argc, "--jobs needs a positive integer");
+        const std::string_view value(argv[i]);
+        const auto end = value.data() + value.size();
+        auto [ptr, error] = std::from_chars(value.data(), end, jobs);
+        cook::require(error == std::errc{} && ptr == end && jobs > 0, "--jobs needs a positive integer");
+    }
+    if (paths.size() != 2) {
+        std::cerr << "Usage: tatara-cook [--jobs N] <art-root-or-export-folder> <cooked-folder>\n";
         return 2;
     }
-    cook::Cache cache{fs::path(argv[2])};
+    cook::Cache cache{paths[1]};
+    cache.jobs = jobs;
     fs::create_directories(cache.folder);
-    cache.folderTree(argv[1]);
+    cache.folderTree(paths[0]);
     std::cout << "Built " << cache.newModels << " meshes, " << cache.newTextures << " textures, "
               << cache.newClips << " clips\n";
     return 0;

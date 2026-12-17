@@ -82,6 +82,7 @@ int main(int argc, char** argv) try {
         } else if (arg == "--view") {
             const auto& names = tatara::viewNames;
             auto name = value();
+            if (name == "ambient") name = "indirect"; // Old capture scripts.
             auto found = std::ranges::find(names, name, &tatara::ViewName::argument);
             if (found == names.end()) throw std::runtime_error("Unknown view: " + std::string(name));
             options.settings.view = static_cast<tatara::View>(found - names.begin());

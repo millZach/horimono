@@ -12,8 +12,8 @@ struct Frame {
     float4 size;      // Dimensions and reciprocals
     float4 outputSize; // Window or PNG dimensions and reciprocals
     float4 jitter;    // XY subpixel offset in UV space, Z minimum current weight, W exposure multiplier
-    float4 skyLight;  // Upper hemisphere irradiance, angular light radius
-    float4 groundLight; // Lower hemisphere irradiance, reference-hour blend
+    float4 skyLight;  // Upper default sky radiance, angular light radius
+    float4 groundLight; // Lower default sky radiance, reference-hour blend
     uint4 controls;   // Frame number, enabled effects, debug view, valid history
     float4 lights[12];    // position, inverse squared range
     float4 intensity[12]; // radiant intensity, emitter radius
@@ -75,9 +75,10 @@ static const float alphaCutoff = .5;
 [[vk::binding(9)]] Texture2D<float4> normalMap;
 [[vk::binding(10)]] Texture2D<float4> motionMap;
 [[vk::binding(15)]] Texture2D<float> shadowMap;
-[[vk::binding(17)]] Texture2D<float> ambientMap;
+[[vk::binding(17)]] Texture2D<float4> indirectMap;
 [[vk::binding(19)]] Texture2D<float4> reflectionMap;
 [[vk::binding(24)]] Texture2D<float2> opticsMap;
+[[vk::binding(29)]] Texture2D<uint4> mirrorMap; // velocity XY, incident RGB and response RGB as half pairs
 
 float3 unpackTint(uint v) {
     return float3(v & 255, (v >> 8) & 255, (v >> 16) & 255) / 255.0;

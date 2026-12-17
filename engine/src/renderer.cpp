@@ -18,16 +18,6 @@ struct FrameData {
     glm::vec4 lights[12], intensity[12];
 };
 
-float halton(uint32_t index, uint32_t base) {
-    float value = 0, weight = 1;
-    while (index) {
-        weight /= static_cast<float>(base);
-        value += static_cast<float>(index % base) * weight;
-        index /= base;
-    }
-    return value;
-}
-
 VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
     auto a = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     a.imageView = image.view;
@@ -79,7 +69,8 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
         programs.image(Binding::textures, *world.textures[i], i);
     programs.sampler(Binding::sampler, world.sampler);
     shadowPass = programs.compute("shadowCS");
-    ambientPass = programs.compute("ambientCS");
+    indirectPass = programs.compute("indirectCS");
+    reconstructPass = programs.compute("reconstructCS");
     reflectionPass = programs.compute("reflectionCS");
     auto formats = std::span(surfaceFormats).first(world.compressedBytes ? 5 : 4);
     surfacePass = programs.graphics("surfaceVS", "surfacePS", formats, depthFormat);
@@ -104,7 +95,13 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         image = std::make_unique<Image>(gpu_);
         image->create(size, half4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
     }
+    for (auto& image : indirectHistory) {
+        image = std::make_unique<Image>(gpu_);
+        VkExtent2D half{(size.width + 1) / 2, (size.height + 1) / 2};
+        image->create(half, half4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    }
     graph->input("History", Access::undefined);
+    graph->input("Previous indirect", Access::undefined);
     graph->input("Camera", Access::buffer);
     if (world.skinCount) {
         graph->input("Bind pose", Access::buffer);
@@ -127,9 +124,9 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Optics", surfaceFormats[3]);
     graph->transient("Depth", depthFormat);
     graph->transient("Shadow", VK_FORMAT_R32_SFLOAT);
-    graph->transient("Ambient", VK_FORMAT_R32_SFLOAT, 2);
+    graph->transient("Bounce", half4, 2);
     graph->transient("Reflection", half4);
-    graph->transient("Reflection motion", VK_FORMAT_R32_UINT);
+    graph->transient("Mirror", VK_FORMAT_R32G32B32A32_UINT);
     graph->transient("HDR", half4);
     graph->transient("Bloom", half4, 4);
     if (windowed) {
@@ -149,7 +146,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     const bool scaled = size.width != outputSize.width || size.height != outputSize.height;
     std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
-        {"Reflection", Access::sample}, {"Bloom", Access::sample}};
+        {"Reflection", Access::sample}, {"Mirror", Access::sample}, {"Bloom", Access::sample}};
     if (scaled) {
         graph->transient("Picture", rgba);
         displayUses.push_back({"Picture", Access::color});
@@ -168,7 +165,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->add("Bloom", {{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}},
         [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
     graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
-        {"Reflection", Access::sample}, {"Reflection motion", Access::sample},
+        {"Indirect", Access::sample},
+        {"Reflection", Access::sample}, {"Mirror", Access::sample},
         {"History", Access::sample}, {"Resolved", Access::storage}},
         [this](auto cmd) { dispatch(cmd, temporalPass); });
     // Candidate triangles in every ray pass can now read geometry, UVs and alpha.
@@ -179,8 +177,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         return uses;
     };
     auto lightUses = rayInputs({{"Base", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
-        {"Optics", Access::sample}, {"Ambient", Access::sample}, {"Reflection", Access::sample},
-        {"Sky", Access::buffer}, {"HDR", Access::storage}});
+        {"Optics", Access::sample}, {"Indirect", Access::sample}, {"Reflection", Access::sample}, {"Mirror", Access::sample},
+        {"Sky", Access::buffer}, {"Previous indirect", Access::sample}, {"HDR", Access::storage}});
     std::vector<Use> surfaceUses{{"Camera", Access::buffer}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
         {"Materials", Access::buffer}, {"Textures", Access::sample}, {"Base", Access::color}, {"Normal", Access::color},
         {"Motion", Access::color}, {"Optics", Access::color}, {"Depth", Access::depth}};
@@ -192,10 +190,15 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->add("Lighting", std::move(lightUses), [this](auto cmd) { dispatch(cmd, lightPass); });
     graph->add("Sun shadows", rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}}),
         [this](auto cmd) { dispatch(cmd, shadowPass); });
-    graph->add("Sky light", rayInputs({{"Ambient", Access::storage}}),
-        [this](auto cmd) { dispatch(cmd, ambientPass, 2); });
+    graph->add("Indirect", rayInputs({{"Sky", Access::buffer}, {"Motion", Access::sample},
+        {"Previous indirect", Access::sample}, {"Bounce", Access::storage}}),
+        [this](auto cmd) { dispatch(cmd, indirectPass, 2); });
+    graph->add("Reconstruct", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
+        {"Motion", Access::sample}, {"Previous indirect", Access::sample}, {"Bounce", Access::sample},
+        {"Indirect", Access::storage}}, [this](auto cmd) { dispatch(cmd, reconstructPass, 2); });
     graph->add("Reflections", rayInputs({{"Sky", Access::buffer}, {"Reflection", Access::storage},
-        {"Reflection motion", Access::storage}}), [this](auto cmd) { dispatch(cmd, reflectionPass); });
+        {"Previous indirect", Access::sample}, {"Mirror", Access::storage}}),
+        [this](auto cmd) { dispatch(cmd, reflectionPass); });
     graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
         [this](auto cmd) { acceleration.update(cmd, world); });
     graph->add("Surfaces", std::move(surfaceUses), [this](auto cmd) { surfaces(cmd); });
@@ -210,12 +213,12 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::depth, graph->image("Depth"));
     programs.image(Binding::shadowWrite, graph->image("Shadow"));
     programs.image(Binding::shadow, graph->image("Shadow"));
-    programs.image(Binding::ambientWrite, graph->image("Ambient"));
-    programs.image(Binding::ambient, graph->image("Ambient"));
+    programs.image(Binding::bounceWrite, graph->image("Bounce"));
+    programs.image(Binding::bounce, graph->image("Bounce"));
     programs.image(Binding::reflectionWrite, graph->image("Reflection"));
     programs.image(Binding::reflection, graph->image("Reflection"));
-    programs.image(Binding::reflectionMotionWrite, graph->image("Reflection motion"));
-    programs.image(Binding::reflectionMotion, graph->image("Reflection motion"));
+    programs.image(Binding::mirrorWrite, graph->image("Mirror"));
+    programs.image(Binding::mirror, graph->image("Mirror"));
     programs.image(Binding::hdrWrite, graph->image("HDR"));
     programs.image(Binding::hdr, graph->image("HDR"));
     programs.image(Binding::bloomWrite, graph->image("Bloom"));
@@ -232,8 +235,12 @@ void Renderer::parameters(const Camera& camera) {
     previousVP = projection;
     glm::mat4 shift{1};
     if (settings.filter && settings.view == View::lit) {
-        const uint32_t index = frameNumber % 32 + 1;
-        data.jitter = {(halton(index, 2) - .5f) / w, (halton(index, 3) - .5f) / h, 0, 0};
+        // A centred rank-1 lattice. Every sixteen frames cover both
+        // axes evenly without drifting when the render extent changes.
+        auto sample = [this](uint32_t stride) {
+            return (static_cast<float>((frameNumber * stride) % 16) + .5f) / 16.f - .5f;
+        };
+        data.jitter = {sample(7) / w, sample(11) / h, 0, 0};
         shift[3][0] = 2 * data.jitter.x;
         shift[3][1] = 2 * data.jitter.y;
     }
@@ -249,7 +256,7 @@ void Renderer::parameters(const Camera& camera) {
     data.groundLight = {glm::mix(env.groundNight, env.groundDay, day), daylight.reference};
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
-    uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.ambient ? Effect::ambient : 0u) |
+    uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.indirect ? Effect::indirect : 0u) |
                        (settings.reflections ? Effect::reflections : 0u) | (settings.filter ? Effect::filter : 0u);
     // A held time key should still get antialiasing as the light changes.
     float delta = std::abs(previousSettings.hours - settings.hours);
@@ -323,14 +330,17 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     VkExtent2D output = target ? target->extent : VkExtent2D{options_.width, options_.height};
     auto size = resolution.select(output, scale);
     VkFormat format = target ? target->format : rgba;
-    std::unique_ptr<Image> previousHistory;
+    std::unique_ptr<Image> previousHistory, previousIndirect;
     const bool displayChanged = outputSize.width != output.width || outputSize.height != output.height ||
                                 format != displayFormat;
     if (!graph || displayChanged || graph->size().width != size.width || graph->size().height != size.height) {
         // A render scale change keeps the projection and jitter sequence.
         // Keep the last result alive until the new frame has sampled it.
         if (displayChanged) frameNumber = 0;
-        else if (frameNumber) previousHistory = std::move(history[1 - (frameNumber & 1)]);
+        else if (frameNumber) {
+            previousHistory = std::move(history[1 - (frameNumber & 1)]);
+            previousIndirect = std::move(indirectHistory[1 - (frameNumber & 1)]);
+        }
         outputSize = output;
         resize(size, format, target != nullptr);
     }
@@ -344,6 +354,13 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     programs.image(Binding::history, last);
     programs.image(Binding::resolved, current);
     programs.image(Binding::resolvedWrite, current);
+    auto& indirect = *indirectHistory[frameNumber & 1];
+    auto& prior = previousIndirect ? *previousIndirect : *indirectHistory[1 - (frameNumber & 1)];
+    graph->bind("Previous indirect", prior, frameNumber ? Access::sample : Access::undefined);
+    graph->bind("Indirect", indirect);
+    programs.image(Binding::previousIndirect, prior);
+    programs.image(Binding::indirect, indirect);
+    programs.image(Binding::indirectWrite, indirect);
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
     if (auto capacity = world.update(scene_)) {

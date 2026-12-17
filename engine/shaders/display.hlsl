@@ -53,7 +53,7 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     if (view == View::normals) c = .5 + .5 * normalMap[p].xyz;
     if (view == View::roughness) c = normalMap[p].www;
     if (view == View::shadow) c = shadowMap[p];
-    if (view == View::ambient) c = resolved[p].rgb;
+    if (view == View::indirect) c = tonemap(resolved[p].rgb);
     if (view == View::reflection) c = tonemap(filteredReflection(p, normalMap[p]));
     if (view == View::motion) {
         float2 delta = motionMap[p].xy * frame.size.xy;

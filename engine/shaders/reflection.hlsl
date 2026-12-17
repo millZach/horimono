@@ -1,93 +1,57 @@
-#include "light.hlsli"
+#include "indirect.hlsli"
 [[vk::binding(18)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> reflectionOut;
-[[vk::binding(28)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> reflectionMotionOut;
-
-#ifdef TATARA_COOKED
-float3 sampleHit(uint index, float2 uv, float footprint) {
-    uint w, h;
-    MAP(index).GetDimensions(w, h);
-    float lod = log2(max(1, w * footprint));
-    return MAP(index).SampleLevel(repeatSampler, uv, lod).rgb;
-}
-#endif
-
-Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3 dir, out float3 previousDelta) {
-    Object obj = objects[instance];
-    uint start = obj.range.x + 3 * primitive;
-    Vertex a = vertices[indices[start]];
-    Vertex b = vertices[indices[start+1]];
-    Vertex c = vertices[indices[start+2]];
-    float3 w = float3(1 - bary.x - bary.y, bary.x, bary.y);
-    float4 local = float4(a.position*w.x + b.position*w.y + c.position*w.z, 1);
-    previousDelta = mul(obj.previous - obj.transform, local).xyz;
-#ifdef TATARA_COOKED
-    if (obj.range.w != 0xffffffffu) {
-        float4 old = previousPositions[indices[start] - obj.range.w] * w.x
-                   + previousPositions[indices[start+1] - obj.range.w] * w.y
-                   + previousPositions[indices[start+2] - obj.range.w] * w.z;
-        previousDelta = mul(obj.previous, old).xyz - mul(obj.transform, local).xyz;
-    }
-#endif
-    float2 uv = a.uv*w.x + b.uv*w.y + c.uv*w.z;
-    float3 tint = unpackTint(a.tint)*w.x + unpackTint(b.tint)*w.y + unpackTint(c.tint)*w.z;
-    float3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
-    float4 t = a.tangent*w.x + b.tangent*w.y + c.tangent*w.z;
-    transformBasis((float3x3)obj.transform, n, t);
-    Material mat = materials[a.material];
-#ifdef TATARA_COOKED
-    float3 glow = 1;
-    if (mat.emissiveMap != 0xffffffffu) glow = sampleHit(mat.emissiveMap, uv, lod);
-    Surface s = evaluate(mat, tint, n, t, sampleHit(mat.albedoMap, uv, lod),
-        sampleHit(mat.normalMap, uv, lod), sampleHit(mat.surfaceMap, uv, lod), glow);
-    if (mat.doubleSided && dot(s.normal, dir) > 0) s.normal = -s.normal;
-    return s;
-#else
-    return evaluate(mat, tint, n, t,
-        maps.SampleLevel(repeatSampler, float3(uv, mat.albedoMap), lod).rgb,
-        maps.SampleLevel(repeatSampler, float3(uv, mat.normalMap), lod).rgb,
-        maps.SampleLevel(repeatSampler, float3(uv, mat.surfaceMap), lod).rgb);
-#endif
-}
+[[vk::binding(28)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> mirrorOut;
 
 float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pixel,
-                       out float distance, out float3 previousDelta) {
+                       out float distance, out float3 previousDelta, out uint3 bounce) {
     RayDesc ray;
-    ray.Origin = p + n * offsetFor(p);
+    ray.Origin = rayOrigin(p,n,normalize(frame.eyeHours.xyz - p));
     ray.Direction = dir;
-    ray.TMin = .001;
-    ray.TMax = 410;
+    ray.TMin = 0;
+    ray.TMax = rayLimit;
     Hit result = trace(ray, RAY_FLAG_NONE);
     distance = 1000;
     previousDelta = 0;
+    bounce = 0;
     if (!result.found) return sky(dir);
 
     float t = result.distance;
     distance = t;
+    bool skinned = false;
 #ifdef TATARA_COOKED
     // Mirror hits use the same signed-depth convention as rasterized surfaces.
-    if (objects[result.instance].range.w != 0xffffffffu) distance = -t;
+    skinned = objects[result.instance].range.w != 0xffffffffu;
+    if (skinned) distance = -t;
 #endif
     float3 hit = ray.Origin + t * dir;
-#ifdef TATARA_COOKED
-    float lod = t * (.002 + roughness*roughness*.18);
-#else
-    uint w, h, layers;
-    maps.GetDimensions(w,h,layers);
-    float lod = log2(max(1, w * t * (.002 + roughness*roughness*.18)));
-#endif
+    float lod = footprint(t, .002 + roughness*roughness*.18);
     Surface s = hitSurface(result.instance, result.primitive, result.bary, lod, dir, previousDelta);
     float3 toward = s.normal;
     if (s.transmission > 0 && dot(toward,frame.sun.xyz) < 0) toward = -toward;
-    float sun = visibility(hit, toward, frame.sun.xyz);
-    float3 color = illuminate(s, hit, -dir, sun, .85, pixel);
-    if (s.metallic > 0) {
-        // A conductor has no diffuse lobe. At the end of the traced path,
-        // sample the environment in its mirror direction, broadening towards
-        // hemispherical light with roughness. Direct sun was evaluated above.
+    float sun = visibility(hit, toward, frame.sun.xyz, -dir);
+    float3 diffuse = 0;
+    if ((frame.controls.y & Effect::indirect) && (s.metallic < 1 || s.roughness > .32)) {
+        float4 measured = previousLight(hit + previousDelta, s.normal, skinned);
+        if (measured.a != 0) diffuse = measured.rgb;
+        else diffuse = traceIndirect(pixel, hit, s.normal, -dir);
+    }
+    // For a mirror, separate incident radiance from the material response.
+    // We can then denoise the reflected bounce without blurring a texture,
+    // the direct light, a moving silhouette or the reflection of the sky.
+    if (roughness < .105 && (frame.controls.y & Effect::filter)) {
+        float3 response = indirectDiffuse(s, 1, -dir);
+        response = haze(response, dir, t) - haze(0, dir, t);
+        bounce = f32tof16(diffuse) | (f32tof16(response) << 16);
+        diffuse = 0;
+    }
+    float3 color = illuminate(s, hit, -dir, sun, diffuse, pixel);
+    float mirror = s.metallic * (1 - smoothstep(.32, .65, s.roughness));
+    if (mirror > 0) {
+        // A conductor reflects another direction. Only a ray that escapes
+        // the scene sees the environment, even inside another reflection.
         float3 r = reflect(dir, s.normal);
-        float detail = smoothstep(0, .16, r.y) * (1 - s.roughness * s.roughness);
-        float3 environment = lerp(hemisphere(r), sky(r, false), detail);
-        color += environment * fresnel(s.albedo, dot(s.normal, -dir)) * s.metallic;
+        float3 l = normalize(r + s.roughness * s.roughness * disk(r, sample2D(pixel, 5)));
+        color += incoming(hit, s.normal, l, -dir) * fresnel(s.albedo, dot(s.normal, -dir)) * mirror;
     }
     return haze(color, dir, t);
 }
@@ -102,6 +66,18 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
         reflectionOut[pixel] = 0;
         return;
     }
+    // Smooth mirrors need a ray at every pixel. Broad lobes already
+    // gather nearby rays. Reuse the 2x2 representative only when the
+    // filter has a strong matching tap, tracing creases at full rate.
+    if (n.w >= .26 && (frame.controls.y & Effect::filter)) {
+        int2 q = indirectPixel(pixel / 2);
+        float4 other = normalMap[q];
+        if (any(q != pixel) && other.w < .65 && abs(n.w - other.w) < .06 &&
+            dot(n.xyz, other.xyz) > .985 && abs(depth - depthMap[q]) < .00016) {
+            reflectionOut[pixel] = float4(-1,-1,-1,0);
+            return;
+        }
+    }
     float3 p = worldPoint((pixel + .5) * frame.size.zw, depth);
     float3 normal = normalize(n.xyz);
     float3 dir = reflect(normalize(p - frame.eyeHours.xyz), normal);
@@ -109,7 +85,8 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     float3 direction = normalize(dir + spread * disk(dir, sample2D(pixel, 3)));
     float distance;
     float3 previousDelta;
-    float3 color = traceReflection(p, normal, direction, n.w, pixel, distance, previousDelta);
+    uint3 bounce;
+    float3 color = traceReflection(p, normal, direction, n.w, pixel, distance, previousDelta, bounce);
     bool polished = n.w < .105;
     if (polished) {
         // Mirror the hit's displacement across the plane. This follows its
@@ -119,9 +96,8 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
         float4 prev = mul(frame.previousVP, float4(previousPoint,1));
         float2 uv = (pixel + .5) * frame.size.zw - frame.jitter.xy;
         float2 velocity = .5 * prev.xy / max(.001, prev.w) + .5 - uv;
-        // Two halves in core R32_UINT need no extended storage image formats.
         uint2 bits = f32tof16(velocity);
-        reflectionMotionOut[pixel] = bits.x | (bits.y << 16);
+        mirrorOut[pixel] = uint4(bits.x | (bits.y << 16), bounce);
     }
     // Nonzero alpha identifies a mirror and carries the signed hit distance.
     reflectionOut[pixel] = float4(min(color, 8), polished ? distance : 0);

@@ -92,7 +92,7 @@ void controls(Settings& settings, float unit) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {2 * unit, 2 * unit});
     ImGui::Checkbox("Shadows", &settings.shadows);
     ImGui::SameLine(164 * unit);
-    ImGui::Checkbox("Ambient", &settings.ambient);
+    ImGui::Checkbox("Indirect", &settings.indirect);
     ImGui::Checkbox("Reflections", &settings.reflections);
     ImGui::SameLine(164 * unit);
     ImGui::Checkbox("Noise filter", &settings.filter);

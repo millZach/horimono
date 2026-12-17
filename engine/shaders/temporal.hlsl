@@ -2,7 +2,6 @@
 [[vk::binding(12)]] Texture2D<float4> hdr;
 [[vk::binding(20)]] Texture2D<float4> lastFrame;
 [[vk::binding(21)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> resolvedOut;
-[[vk::binding(29)]] Texture2D<uint> reflectionMotion;
 
 float2 withinImage(float2 uv, float2 texel) {
     return clamp(uv, .5*texel, 1-.5*texel);
@@ -69,7 +68,7 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     bool skinned = polished ? reflected < 0 : motion.z < 0;
     motion.z = abs(motion.z);
     if (polished) {
-        uint packed = reflectionMotion[pixel];
+        uint packed = mirrorMap[pixel].x;
         motion.xy = f16tof32(uint2(packed, packed >> 16));
         // A skinned hit moves independently of the plane.
         if (skinned) {
@@ -110,19 +109,28 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
 #endif
     float4 history = lastFrame.SampleLevel(repeatSampler, historyUV, 0);
     float3 low = current.rgb, high = current.rgb;
-    float3 mean = 0, squares = 0;
+    float3 mean = 0, squares = 0, centeredColor = 0;
+    float totalWeight = 0;
+    float2 shift = frame.jitter.xy * frame.size.xy;
     [unroll] for (int y = -1; y <= 1; ++y) {
         [unroll] for (int x = -1; x <= 1; ++x) {
             int2 q = clamp(pixel + int2(x,y), 0, int2(frame.size.xy) - 1);
             float3 sampleColor = hdr[q].rgb;
             low = min(low, sampleColor);
             high = max(high, sampleColor);
+            float2 offset = float2(x,y) - shift;
+            float w = saturate(1 - dot(offset,offset));
+            centeredColor += sampleColor * (w*w);
+            totalWeight += w*w;
             mean += sampleColor;
             squares += sampleColor * sampleColor;
         }
     }
     mean /= 9;
     float3 sigma = sqrt(max(0, squares / 9 - mean * mean));
+    // A compact reconstruction kernel recentres each subpixel sample
+    // without widening edges that already fall at the pixel centre.
+    current.rgb = centeredColor / totalWeight;
     float moving = saturate(travel * 2);
     float3 radius = lerp(3.0, 1.4, moving) * sigma;
     float3 margin = (mean + .04) * lerp(.21, .02, moving);
@@ -135,6 +143,16 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         prior = historyColor(prevUV, dimensions, texel);
     prior = clamp(prior, low, high);
     float weight = max(1.0 / (frame.controls.x + 1), lerp(.042, .19, moving));
+    // Avoid holding on to the first, noisy result after a camera cut.
+    // At a silhouette a changing representative is expected, so retain
+    // the temporal coverage there even if its lighting history is short.
+    float indirectZ = indirectMap[pixel / 2].w;
+    uint age = f32tof16(indirectZ) & 7u;
+    if (indirectZ != 0 && age < 7) {
+        float3 contrast = sigma / (mean + .04);
+        float flatness = saturate(1 - 9 * max(contrast.x, max(contrast.y, contrast.z)));
+        weight = max(weight, flatness / (age + 2));
+    }
     float tolerance = .025 * max(1, motion.z);
     if (travel > .035 && abs(abs(history.w) - motion.z) > tolerance) {
         // Bilinear depth straddles silhouettes. Only treat the surface as

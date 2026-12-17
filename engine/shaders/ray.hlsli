@@ -3,13 +3,20 @@
 
 // A per-pixel rotation of a low-discrepancy sequence distributes directions
 // across both a neighbourhood and the temporal history of a surface.
-float2 sample2D(uint2 p, uint salt) {
+float2 sampleOffset(uint2 p, uint salt) {
     uint seed = p.x * 1973 + p.y * 9277 + salt * 26699;
     seed = (seed ^ (seed >> 16)) * 0x7feb352d;
     seed = (seed ^ (seed >> 15)) * 0x846ca68b;
     seed ^= seed >> 16;
-    float2 offset = float2(seed & 65535, seed >> 16) / 65536.0;
+    return float2(seed & 65535, seed >> 16) / 65536.0;
+}
+
+float2 rotateSample(float2 offset) {
     return frac(offset + (frame.controls.x & 1023) * float2(.754877666, .56984029));
+}
+
+float2 sample2D(uint2 p, uint salt) {
+    return rotateSample(sampleOffset(p, salt));
 }
 
 float3 disk(float3 n, float2 sampleUV) {
@@ -22,6 +29,13 @@ float3 disk(float3 n, float2 sampleUV) {
 float offsetFor(float3 p) {
     float3 d = frame.eyeHours.xyz - p;
     return .00125 + .00000165 * dot(d, d);
+}
+
+// At an inside corner even a small normal offset can cross the adjacent
+// wall. Pull back along the known clear incident segment as well. Keep
+// TMin at zero so a nearby second wall cannot fall in a blind interval.
+float3 rayOrigin(float3 p, float3 n, float3 toSource) {
+    return p + (n + .5 * toSource) * offsetFor(p);
 }
 
 struct Hit {
@@ -74,40 +88,22 @@ bool occluded(float3 origin, float3 direction, float distance) {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
-    ray.TMin = .0005;
+    ray.TMin = 0;
     ray.TMax = distance;
     return trace(ray, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).found;
 }
 
-float visibility(float3 p, float3 n, float3 l) {
+static const float rayLimit = 65504;
+
+float visibility(float3 p, float3 n, float3 l, float3 toSource) {
     if ((frame.controls.y & Effect::shadows) == 0) return 1;
     if (dot(n, l) <= 0) return 0;
-    float bias = offsetFor(p);
-    return occluded(p + (n + l*.22)*bias, l, 450) ? 0 : 1;
+    return occluded(rayOrigin(p,n,toSource), l, rayLimit) ? 0 : 1;
 }
 
 // Rotate the representative surface in each 2x2 cell. Reconstruction uses
 // the exact same sample coordinates, including the last odd row and column.
-int2 ambientPixel(int2 cell) {
+int2 indirectPixel(int2 cell) {
     int2 phase = int2(frame.controls.x & 1, (frame.controls.x >> 1) & 1);
     return min(cell * 2 + phase, int2(frame.size.xy) - 1);
-}
-
-float skyAccess(float3 p, float3 n, float2 xi) {
-    RayDesc ray;
-    ray.Origin = p + n * offsetFor(p);
-    ray.Direction = n * sqrt(1 - xi.x) + disk(n, xi);
-    ray.TMin = .001;
-    ray.TMax = 380;
-    Hit hit = trace(ray, RAY_FLAG_NONE);
-    // A blocked direction cannot see the sky. Retain a low diffuse floor
-    // and soften contact occlusion with distance to the closest blocker.
-    if (hit.found)
-        return .044 + .55 * (1 - exp(-.44 * hit.distance));
-    return .69 + .43 * saturate(ray.Direction.y);
-}
-
-float traceAmbient(int2 pixel, float3 p, float3 n) {
-    float2 xi = sample2D(pixel, 2);
-    return .5 * (skyAccess(p,n,xi) + skyAccess(p,n,float2(1-xi.x,xi.y+.5)));
 }

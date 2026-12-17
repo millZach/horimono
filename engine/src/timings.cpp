@@ -30,7 +30,7 @@ void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTi
         {"hours", settings.hours}, {"warmup", options.warmup}, {"step_hz", 60},
         {"render_scale", options.renderScale.automatic ? json("auto") : json(options.renderScale.fixed)},
         {"frame_budget_ms", options.renderScale.budgetMs},
-        {"effects", {{"shadows", settings.shadows}, {"ambient", settings.ambient},
+        {"effects", {{"shadows", settings.shadows}, {"ambient", settings.indirect}, {"indirect", settings.indirect},
                      {"reflections", settings.reflections}, {"filter", settings.filter}}},
         {"summary", {{"frame_ms", distribution(samples, &FrameTime::frameMs)},
                      {"cpu_ms", distribution(samples, &FrameTime::cpuMs)},

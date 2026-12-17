@@ -26,7 +26,7 @@ float3 brdf(Surface s, float3 v, float3 l) {
     return (diffuse + F * distribution * visibility) * nl;
 }
 
-// The application's sky model supplies SkyData, sky() and haze().
+// The application's sky model supplies SkyData, sky(), skyRadiance() and haze().
 #include <sky_data.h>
 [[vk::binding(30)]] ConstantBuffer<SkyData> skyData;
 #include <sky.hlsli>
@@ -52,7 +52,7 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
             float visible = 1;
             if ((frame.controls.y & Effect::shadows) && reach > .002) {
                 float3 n = dot(s.normal,l) < 0 ? -s.normal : s.normal;
-                float3 origin = p + (n + .15*l)*offsetFor(p);
+                float3 origin = rayOrigin(p,n,v);
                 float3 span = .4 * frame.intensity[i].w * disk(l, sample2D(pixel, 4+i));
                 if (occluded(origin, normalize(delta + span), reach)) visible -= .5;
                 if (occluded(origin, normalize(delta - span), reach)) visible -= .5;
@@ -63,17 +63,27 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
     return sum;
 }
 
-float3 hemisphere(float3 direction) {
-    return lerp(frame.groundLight.rgb, frame.skyLight.rgb, saturate(.5 + .5 * direction.y));
+float3 indirectDiffuse(Surface s, float3 incident, float3 v) {
+    // The broad specular lobe shares the diffuse sample when the narrow
+    // reflection pass fades out. For GGX at unit roughness the hemisphere
+    // integral of the Smith term is 1 - N.V * log(1 + 1 / N.V).
+    float nv = max(.001, dot(s.normal, v));
+    float broad = smoothstep(.32, .65, s.roughness);
+    float smith = 1 - nv * log(1 + 1 / nv);
+    float spec = lerp(1, smith, s.roughness * s.roughness);
+    float3 f0 = lerp(s.reflectance, s.albedo, s.metallic);
+    float3 base = s.albedo * (1 - s.metallic) * (1 - s.transmission);
+    float3 color = incident * (base * (1 - spec * s.reflectance) + f0 * spec * broad);
+#ifdef TATARA_COOKED
+    color *= s.glow.a;
+#endif
+    return color;
 }
 
-float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient, uint2 pixel) {
+float3 illuminate(Surface s, float3 p, float3 v, float shadow, float3 incident, uint2 pixel) {
     float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
-    float3 indirect = hemisphere(s.normal) * s.albedo * (1 - s.metallic) * ambient;
 #ifdef TATARA_COOKED
     direct += s.glow.rgb;
-    indirect *= s.glow.a;
 #endif
-    if ((frame.controls.y & Effect::ambient) == 0) indirect = 0;
-    return direct + indirect + s.albedo * s.emission + localLights(p, s, v, pixel);
+    return direct + indirectDiffuse(s, incident, v) + s.albedo * s.emission + localLights(p, s, v, pixel);
 }

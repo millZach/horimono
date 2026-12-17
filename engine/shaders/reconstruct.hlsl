@@ -1,0 +1,103 @@
+#include "ray.hlsli"
+[[vk::binding(35)]] Texture2D<float4> previousIndirect;
+[[vk::binding(36)]] Texture2D<float4> bounceMap;
+[[vk::binding(37)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> indirectOut;
+
+// History is incident radiance at half resolution. A separate depth test
+// on each bilinear tap keeps the far side of a moving edge out of the sum.
+float3 accumulate(int2 cell, int2 pixel, float3 value, out uint age) {
+    age = 0;
+    if (frame.controls.w == 0 || (frame.controls.y & Effect::filter) == 0) return value;
+    float3 motion = motionMap[pixel].xyz;
+    uint2 dimensions;
+    previousIndirect.GetDimensions(dimensions.x, dimensions.y);
+    float2 uv = (cell + .5) / ceil(frame.size.xy * .5) + motion.xy;
+    // A small rotating sub-texel offset widens the temporal footprint.
+    // Its zero-mean cycle shares samples on flat surfaces, never across depth steps.
+    float2 phase = float2(frame.controls.x & 1, (frame.controls.x >> 1) & 1) - .5;
+    float2 previous = uv * float2(dimensions) - .5 + phase * .42;
+    int2 corner = int2(floor(previous));
+    float2 f = frac(previous);
+    float3 total = 0;
+    float weight = 0;
+    float ages = 0;
+    float tolerance = max(.025, .025 * abs(motion.z));
+    [unroll] for (int y = 0; y <= 1; ++y) {
+        [unroll] for (int x = 0; x <= 1; ++x) {
+            int2 q = corner + int2(x,y);
+            float4 old = previousIndirect[clamp(q, 0, int2(dimensions)-1)];
+            float w = (x ? f.x : 1-f.x) * (y ? f.y : 1-f.y);
+            uint bits = f32tof16(old.w);
+            float z = f16tof32((bits & ~7u) | 4u);
+            if (abs(z - motion.z) > tolerance || old.w == 0 || any(q < 0) || any(q >= int2(dimensions))) w = 0;
+            total += old.rgb * w;
+            ages += (bits & 7u) * w;
+            weight += w;
+        }
+    }
+    if (weight < .1) return value;
+    float travel = length(motion.xy * frame.size.xy);
+    // A newly exposed wall has one sample no matter how long the game
+    // has run. Average its first frames before trusting its history.
+    age = min(7u, 1u + uint(round(ages / weight)));
+    float blend = max(frame.jitter.z, .035 + .065 * saturate(travel*.25));
+    if (age < 7) blend = max(blend, 1.0 / (age+1));
+    return lerp(total / weight, value, blend);
+}
+
+// Denoise before updating history, so a newly revealed surface already
+// has a neighbourhood of samples in its first frame. The four-cell border
+// extends the kernel over an eight-pixel radius at half resolution.
+struct Tap {
+    float4 light;
+    float3 normal, position;
+};
+groupshared Tap tile[16][16];
+
+float3 reconstruct(uint2 coord, Tap center) {
+    float3 sum = 0;
+    float weight = 0;
+    float tolerance = .008 + abs(center.light.w) * .004;
+    [unroll] for (int y = -4; y <= 4; y += 2) {
+        [unroll] for (int x = -4; x <= 4; x += 2) {
+            Tap sample = tile[coord.y + y][coord.x + x];
+            float align = saturate(dot(center.normal, sample.normal));
+            float plane = dot(sample.position - center.position, center.normal) / tolerance;
+            float w = align * align;
+            w = w * w * w * w * exp2(-.04 * (x*x + y*y) - plane * plane);
+            if (center.light.w * sample.light.w <= 0) w = 0;
+            sum += sample.light.rgb * w;
+            weight += w;
+        }
+    }
+    return sum / max(.001, weight);
+}
+
+[numthreads(8,8,1)]
+void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThreadID) {
+    int2 limit = (int2(frame.size.xy) - 1) / 2;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        int2 offset = int2(i & 1, i >> 1) * 8;
+        int2 cell = clamp(int2(id.xy) + offset - 4, 0, limit);
+        int2 pixel = indirectPixel(cell);
+        Tap tap;
+        tap.light = bounceMap[cell];
+        tap.normal = normalMap[pixel].xyz;
+        tap.position = worldPoint((pixel + .5) * frame.size.zw, depthMap[pixel]);
+        tile[thread.y + offset.y][thread.x + offset.x] = tap;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(id.xy > uint2(limit))) return;
+    uint2 coord = thread.xy + 4;
+    Tap center = tile[coord.y][coord.x];
+    float4 result = center.light;
+    if (result.w != 0 && (frame.controls.y & Effect::filter)) {
+        float3 light = reconstruct(coord, center);
+        uint age;
+        result.rgb = accumulate(id.xy, indirectPixel(id.xy), light, age);
+        // Three low bits in the half-depth hold age. The remaining seven
+        // fraction bits give <0.4% midpoint error for a 2.5% depth test.
+        result.w = f16tof32((f32tof16(result.w) & ~7u) | age);
+    }
+    indirectOut[id.xy] = result;
+}

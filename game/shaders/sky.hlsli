@@ -1,4 +1,4 @@
-// Single sky model for visible rays, reflections and the fog colour.
+// Sky for camera rays, reflections, diffuse light and distant haze.
 float twilight() {
     return 1 - smoothstep(.08, 1.22, abs(abs(frame.eyeHours.w - 12) - 6));
 }
@@ -160,6 +160,16 @@ float3 sky(float3 ray, bool includeSun = true) {
     color = morningCloud(ray, color);
     if (weight >= 1) return color;
     return lerp(daylightSky(ray, includeSun), color, weight);
+}
+
+// A diffuse miss sees the world before the camera-only colour adjustment.
+// The direct source is sampled separately by the shadow pass.
+float3 skyRadiance(float3 ray) {
+    float weight = frame.groundLight.w;
+    if (weight >= 1) return referenceLight(ray);
+    float3 color = daylightSky(ray, false);
+    if (weight <= 0) return color;
+    return lerp(color, referenceLight(ray), weight);
 }
 
 float3 haze(float3 color, float3 d, float distance) {

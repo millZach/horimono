@@ -13,14 +13,14 @@ struct ViewName {
 };
 inline constexpr auto viewNames = std::to_array<ViewName>({
     {"lit", "Lit"}, {"base", "Base colour"}, {"normals", "Normals"}, {"roughness", "Roughness"},
-    {"shadow", "Shadow"}, {"ambient", "Ambient"}, {"reflection", "Reflection"}, {"motion", "Motion"}
+    {"shadow", "Shadow"}, {"indirect", "Indirect"}, {"reflection", "Reflection"}, {"motion", "Motion"}
 });
 static_assert(viewNames.size() == static_cast<size_t>(View::motion) + 1);
 
 struct Settings {
     float hours = 12;
     View view = View::lit;
-    bool shadows = true, ambient = true, reflections = true, filter = true;
+    bool shadows = true, indirect = true, reflections = true, filter = true;
     bool operator==(const Settings&) const = default;
 };
 

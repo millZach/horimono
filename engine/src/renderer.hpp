@@ -31,13 +31,14 @@ private:
     Acceleration acceleration;
     Programs programs;
     std::unique_ptr<Overlay> inspector;
-    VkPipeline skinPass{}, surfacePass{}, maskedPass{}, shadowPass{}, ambientPass{}, reflectionPass{};
+    VkPipeline skinPass{}, surfacePass{}, maskedPass{}, shadowPass{};
+    VkPipeline indirectPass{}, reconstructPass{}, reflectionPass{};
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
     Buffer frame, pixels;
     std::unique_ptr<FrameGraph> graph;
-    std::array<std::unique_ptr<Image>, 2> history;
+    std::array<std::unique_ptr<Image>, 2> history, indirectHistory;
     Settings previousSettings{};
     glm::mat4 previousVP{1};
     uint32_t frameNumber{};

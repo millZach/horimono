@@ -13,7 +13,8 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
         float3 n = normalize(normalMap[pixel].xyz);
         if (opticsMap[pixel].y > 0 && dot(n,l) < 0) n = -n;
         float3 delta = frame.skyLight.w * disk(l, sample2D(pixel, 1));
-        shadow = .5 * (visibility(p,n,normalize(l+delta)) + visibility(p,n,normalize(l-delta)));
+        float3 v = normalize(frame.eyeHours.xyz - p);
+        shadow = .5 * (visibility(p,n,normalize(l+delta),v) + visibility(p,n,normalize(l-delta),v));
     }
     shadowOut[pixel] = shadow;
 }

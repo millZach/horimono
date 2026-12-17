@@ -1,0 +1,140 @@
+#include "light.hlsli"
+
+#ifdef TATARA_COOKED
+float3 sampleHit(uint index, float2 uv, float footprint) {
+    uint w, h;
+    MAP(index).GetDimensions(w, h);
+    float lod = log2(max(1, w * footprint));
+    return MAP(index).SampleLevel(repeatSampler, uv, lod).rgb;
+}
+#endif
+
+Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3 dir, out float3 previousDelta) {
+    Object obj = objects[instance];
+    uint start = obj.range.x + 3 * primitive;
+    Vertex a = vertices[indices[start]];
+    Vertex b = vertices[indices[start+1]];
+    Vertex c = vertices[indices[start+2]];
+    float3 w = float3(1 - bary.x - bary.y, bary.x, bary.y);
+    float4 local = float4(a.position*w.x + b.position*w.y + c.position*w.z, 1);
+    previousDelta = mul(obj.previous - obj.transform, local).xyz;
+#ifdef TATARA_COOKED
+    if (obj.range.w != 0xffffffffu) {
+        float4 old = previousPositions[indices[start] - obj.range.w] * w.x
+                   + previousPositions[indices[start+1] - obj.range.w] * w.y
+                   + previousPositions[indices[start+2] - obj.range.w] * w.z;
+        previousDelta = mul(obj.previous, old).xyz - mul(obj.transform, local).xyz;
+    }
+#endif
+    float2 uv = a.uv*w.x + b.uv*w.y + c.uv*w.z;
+    float3 tint = unpackTint(a.tint)*w.x + unpackTint(b.tint)*w.y + unpackTint(c.tint)*w.z;
+    float3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
+    float4 t = a.tangent*w.x + b.tangent*w.y + c.tangent*w.z;
+    transformBasis((float3x3)obj.transform, n, t);
+    Material mat = materials[a.material];
+#ifdef TATARA_COOKED
+    float3 glow = 1;
+    if (mat.emissiveMap != 0xffffffffu) glow = sampleHit(mat.emissiveMap, uv, lod);
+    Surface s = evaluate(mat, tint, n, t, sampleHit(mat.albedoMap, uv, lod),
+        sampleHit(mat.normalMap, uv, lod), sampleHit(mat.surfaceMap, uv, lod), glow);
+    if (mat.doubleSided && dot(n, dir) > 0) s.normal = -s.normal;
+    return s;
+#else
+    return evaluate(mat, tint, n, t,
+        maps.SampleLevel(repeatSampler, float3(uv, mat.albedoMap), lod).rgb,
+        maps.SampleLevel(repeatSampler, float3(uv, mat.normalMap), lod).rgb,
+        maps.SampleLevel(repeatSampler, float3(uv, mat.surfaceMap), lod).rgb);
+#endif
+}
+
+float footprint(float t, float spread) {
+#ifdef TATARA_COOKED
+    return t * spread;
+#else
+    uint w, h, layers;
+    maps.GetDimensions(w, h, layers);
+    return log2(max(1, w * t * spread));
+#endif
+}
+
+[[vk::binding(35)]] Texture2D<float4> previousIndirect;
+
+// Reuse only illumination measured by a previous frame at this hit. A
+// disoccluded, back-facing or off-screen hit has no history. Never launch
+// another diffuse ray or assume a light level for a hidden surface.
+float4 previousLight(float3 at, float3 n, bool skinned) {
+    if (!frame.controls.w || !(frame.controls.y & Effect::filter) || dot(frame.eyeHours.xyz - at, n) <= 0) return 0;
+    float4 clip = mul(frame.previousVP, float4(at, 1));
+    if (clip.w <= 0 || any(abs(clip.xy) >= clip.w)) return 0;
+    uint2 size;
+    previousIndirect.GetDimensions(size.x, size.y);
+    float2 uv = .5 * clip.xy / clip.w + .5;
+    float2 edge = .5 / float2(size);
+    float4 sample = previousIndirect.SampleLevel(repeatSampler, clamp(uv, edge, 1-edge), 0);
+    float expected = skinned ? -clip.w : clip.w;
+    return abs(sample.w - expected) < .008 * clip.w ? float4(sample.rgb, 1) : 0;
+}
+
+// Small emitters are also sampled explicitly. Use the balance between
+// their projected solid angle and the cosine sampler to avoid counting
+// a rare high-energy hit as a second full copy of a direct light.
+float emissionWeight(float3 at, float distance) {
+    [loop] for (uint i = 0; i < 12; ++i) {
+        if (frame.lights[i].w <= 0) break;
+        float3 delta = at - frame.lights[i].xyz;
+        float radius2 = frame.intensity[i].w * frame.intensity[i].w;
+        if (radius2 > 0 && dot(delta, delta) <= radius2)
+            return radius2 / (radius2 + distance * distance);
+    }
+    return 1;
+}
+
+// End the diffuse path here. A miss samples the directional environment.
+// A hit returns its emission, visible sun and any measured history.
+float3 incoming(float3 p, float3 n, float3 direction, float3 v) {
+    RayDesc ray;
+    ray.Origin = rayOrigin(p,n,v);
+    ray.Direction = direction;
+    ray.TMin = 0;
+    ray.TMax = rayLimit;
+    Hit hit = trace(ray, RAY_FLAG_NONE);
+    if (!hit.found) return skyRadiance(direction);
+    float3 previousDelta;
+    Surface s = hitSurface(hit.instance, hit.primitive, hit.bary,
+                           footprint(hit.distance, .035), direction, previousDelta);
+    float3 color = s.albedo * s.emission;
+#ifdef TATARA_COOKED
+    color += s.glow.rgb;
+#endif
+    float3 at = ray.Origin + hit.distance * direction;
+    if (any(color > 0)) color *= emissionWeight(at, hit.distance);
+    float nl = dot(s.normal, frame.sun.xyz);
+    float facing = nl < 0 ? -1 : 1;
+    if (dot(s.normal, direction) >= 0) return color;
+    if ((nl > 0 || s.transmission > 0) && frame.sun.w > 0) {
+        float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction);
+        // Integrate the solar highlight over a broad lobe on a diffuse
+        // path. A point sample of polished metal can otherwise dominate
+        // thousands of diffuse samples. The mirror path remains sharp.
+        s.roughness = max(.5, s.roughness);
+        color += brdf(s, -direction, frame.sun.xyz) * frame.sunTint.rgb * (sun * frame.sun.w);
+    }
+    bool skinned = false;
+#ifdef TATARA_COOKED
+    skinned = objects[hit.instance].range.w != 0xffffffffu;
+#endif
+    color += indirectDiffuse(s, previousLight(at + previousDelta, s.normal, skinned).rgb, -direction);
+    return color;
+}
+
+// Cosine sampling cancels both the receiving Lambertian 1/pi and cosine.
+// Store incident light so neighbouring samples can cross albedo changes.
+float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v) {
+    // The 5x5 reconstruction footprint visits each stratum once. The
+    // permutation remains bijective with two-cell spacing. Jitter each
+    // sample within its stratum and rotate the whole set over time.
+    uint2 bin = uint2(2*pixel.x + pixel.y, 2*pixel.x + 2*pixel.y) % 5;
+    float2 xi = rotateSample((bin + sampleOffset(pixel, 2)) / 5);
+    float3 direction = n * sqrt(1 - xi.x) + disk(n, xi);
+    return incoming(p, n, direction, v);
+}

@@ -7,7 +7,7 @@ namespace tatara {
 
 namespace Effect {
 static const unsigned int shadows = 1u;
-static const unsigned int ambient = 2u;
+static const unsigned int indirect = 2u;
 static const unsigned int reflections = 4u;
 static const unsigned int filter = 8u;
 }
@@ -24,7 +24,7 @@ namespace View {
     TATARA_VIEW(normals, 2)
     TATARA_VIEW(roughness, 3)
     TATARA_VIEW(shadow, 4)
-    TATARA_VIEW(ambient, 5)
+    TATARA_VIEW(indirect, 5)
     TATARA_VIEW(reflection, 6)
     TATARA_VIEW(motion, 7)
 #undef TATARA_VIEW

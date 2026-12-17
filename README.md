@@ -8,17 +8,17 @@ A horimono is a tattoo. It is also the engraving cut into a sword blade.
 
 ## Status
 
-[Milestone 1](docs/milestones/01-a-lit-scene.md) opens on a training yard. Fly around it, change the hour and inspect the ray-traced lighting. The game generates the scene and textures at startup. The [game bible](docs/bible/README.md) describes the planned two-hour slice.
+[Milestone 2](docs/milestones/02-arata-in-the-training-yard.md) is in progress. You can load a scene exported from Blender, fly through it, change the hour and inspect the ray-traced lighting. The [game bible](docs/bible/README.md) describes the planned two-hour slice.
 
 **Tatara** is the C++20 and Vulkan engine in `engine/`. The executable in `game/` links it as a static library.
 
-![The midday frame from the automated check](tests/golden/wide.png)
+## Run the game
 
-## Run the yard
+Use a Windows or Linux x64 desktop with a current Vulkan 1.3 driver and a GPU supporting `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, BC textures, non-uniform indexing of runtime texture arrays and `shaderDemoteToHelperInvocation`. The performance target is 1080p on an RTX 4060.
 
-Use a Windows or Linux x64 desktop with a current Vulkan 1.3 driver and a GPU supporting `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`. The performance target is 1080p on an RTX 4060.
+Unpack **horimono-windows.zip** or **horimono-linux.tar.gz** from the Desktop workflow. Keep `shaders/` and `fixtures/` beside `horimono.exe` or `horimono`. Launch the executable from any directory. On Linux use an X11 or Wayland desktop with a recent C++ runtime.
 
-Unpack **horimono-windows.zip** or **horimono-linux.tar.gz** from the Desktop workflow. Keep `shaders/` beside `horimono.exe` or `horimono`. Launch the executable from any directory. On Linux use an X11 or Wayland desktop with a recent C++ runtime.
+At startup the game looks for `horimono-art/cooked/yard.scene` beside the source checkout or unpacked game folder. Without a cooked yard it opens a small test fixture. The private game art is distributed separately.
 
 | Action | Keyboard and mouse | Gamepad |
 | --- | --- | --- |
@@ -35,13 +35,13 @@ Unpack **horimono-windows.zip** or **horimono-linux.tar.gz** from the Desktop wo
 
 The window starts in **Auto**. It keeps the display's shape and renders up to 2,073,600 pixels. When GPU time stays above 14 ms it reduces the scene resolution, down to 60% of that starting width and height. It increases resolution again with sustained headroom. The final image is scaled to the display with a cubic filter. Text stays at native resolution.
 
-Press F1 to see the render size. Choose **Fixed** to set a percentage of the window from 50% to 100%, or **Auto** to resume tracking GPU time.
+Press F1 to see the render size, graphics memory in use, object and triangle counts, and the number and compressed size of cooked textures. Choose **Fixed** to set a percentage of the window from 50% to 100%, or **Auto** to resume tracking GPU time.
 
 Captures default to the requested size. Pass `--render-scale auto` for adaptive resolution or `--render-scale 0.75` for 75% of each axis. A positive `--frame-budget` in milliseconds selects Auto unless a fixed scale is explicitly set.
 
 ## Build from source
 
-Install Git, Python 3, CMake 3.24 or later and Ninja. The first build needs network access. The build script checks out the pinned vcpkg revision, bootstraps it, installs the [dependencies](THIRD_PARTY.md) including DXC, compiles HLSL and C++20, and runs the CPU tests.
+Install Git, Python 3, CMake 3.24 or later and Ninja. The first build needs network access. The build script checks out the pinned vcpkg revision, bootstraps it, installs the [dependencies](THIRD_PARTY.md) including DXC, compiles HLSL and C++20, cooks the bundled [test assets](tests/assets/) and runs the CPU tests. Building and testing the cooker and loader requires neither a GPU nor Blender.
 
 - On Windows install Visual Studio with Desktop development with C++ and the Windows SDK. A normal terminal works.
 - On Linux use GCC or Clang. On Ubuntu 24.04 the build prerequisites are available with `sudo apt install build-essential git python3 cmake ninja-build curl zip unzip tar pkg-config libwayland-dev libxkbcommon-dev libegl-dev libx11-dev libxft-dev libxext-dev libxi-dev`.
@@ -54,6 +54,21 @@ python tools/build.py
 
 The release executable is in `build/release/bin/`. The default is four parallel jobs. Use `--jobs N` to change it, `--debug` for `build/debug/bin/` or `--package` for the release archive in `build/`. The **Windows (MSVC)** and **Linux (GCC)** jobs run the build, CPU tests and packaging on every push.
 
+## Cook and load art
+
+The [export contract](docs/art-export.md) describes the GLB assets, scene file and budget file. From the source checkout, with the art checkout beside it, run
+
+```sh
+build/release/bin/tatara-cook ../horimono-art/world/shiromine/yard/export ../horimono-art/cooked
+build/release/bin/horimono --art ../horimono-art --scene yard
+```
+
+The cooker takes an export directory and an output directory. It checks budgets, shares repeated meshes and writes full BC7 and BC5 mip chains. Run it again after an edit. Content hashes let it reuse unchanged meshes and textures. The game reads only the cooked files. Pass the parent of `cooked/` to `--art` and the scene name without an extension to `--scene`. An explicit folder or scene that cannot be loaded reports an error.
+
+The first camera and sun hour come from the scene. Select a named camera with `--camera` and override the hour with `--time`. If the scene has no camera, the game starts at the `player-start` marker.
+
+Use `--scene fixture` for the bundled test assets or `--scene test` for the procedural [milestone 1](docs/milestones/01-a-lit-scene.md) renderer checks. To regenerate the tiny Blender fixtures, run `blender -b --factory-startup --python-exit-code 1 -P tools/make_test_assets.py` with Blender 5.2, then rebuild.
+
 ## Check the renderer
 
 Debug builds, `--validate` and frame checks require `VK_LAYER_KHRONOS_validation`. Install the Vulkan SDK on Windows or `vulkan-validationlayers` on Ubuntu. A validation warning or error fails the run. In a release build, `./horimono --selftest window` also works on machines without the layer.
@@ -63,19 +78,19 @@ python tools/build.py --frame-check
 python tools/perf.py
 ```
 
-- **Frame check** renders six views at 960 × 540 and a seventh at 1440 × 810 scaled to 1920 × 1080 without a desktop. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average.
+- **Frame check** renders nine views without a desktop. The seven milestone 1 checks cover six views at 960 × 540 and one at 1440 × 810 scaled to 1920 × 1080. Two fixture checks at 960 × 540 show the full scene and a close-up of the cutout, its shadow and its reflection. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average.
 - **Render size change** runs within the frame check. A 0.5 ms budget forces Auto from 1920 × 1080 to 1152 × 648 on frame 17 at night. The first frame at that size must be within 1/255 mean absolute RGB error of a capture with 60 more frames of history. The extra frames run as warm-up so the drum and its reflection reach the same pose. Inspect the captures and render sizes in `build/release/frames/`.
-- **Performance** measures four uncapped camera paths in Auto at 1920 × 1080 and 2560 × 1600, at noon and 22:00. Each warms up for 60 frames and measures 600 frames with every effect enabled. Each must meet 13.3 ms mean, 16.6 ms at the 99th percentile and 25 ms maximum.
+- **Performance** uses `--scene test` for all five runs. It measures four uncapped camera paths in Auto at 1920 × 1080 and 2560 × 1600, at noon and 22:00. Each warms up for 60 frames and measures 600 frames with every effect enabled. Each must meet 13.3 ms mean, 16.6 ms at the 99th percentile and 25 ms maximum.
 - **Budget** is the fifth performance run. It holds the wide camera at 22:00 for 600 frames at 1920 × 1080 with an 8 ms budget. The last 300 frames must average at most 8.8 ms and hold one render size. All five runs save their raw timings and last frame in separate folders under `build/perf/`.
 
 Run these examples from the package or build output directory. The first needs a desktop. The second works headless.
 
 ```sh
-./horimono --selftest window --validate
-./horimono --capture yard.png --frames 60 --size 960x540 --camera wide --time 17.9 --timings yard.json --dump-graph graph.json
+./horimono --scene fixture --selftest window --validate
+./horimono --scene fixture --capture card.png --frames 60 --size 960x540 --camera cutout --timings card.json --dump-graph graph.json
 ```
 
-Choose `wide`, `spheres`, `basin`, `gate`, `blade`, `drum` or `path`. Set `--time` in decimal hours from 0 to 24. Capture advances the scene in fixed 1/60 second steps and holds the chosen hour. The path takes ten seconds and loops. Use `--help` for intermediate views. The graph dump lists live passes, reads, writes, transitions and transient images.
+The fixture has `wide` and `cutout` cameras. With `--scene test` choose `wide`, `spheres`, `basin`, `gate`, `blade`, `drum` or `path`. Set `--time` in decimal hours from 0 to 24. Capture advances the scene in fixed 1/60 second steps and holds the chosen hour. The path takes ten seconds and loops. Use `--help` for intermediate views. The graph dump lists live passes, reads, writes, transitions and transient images.
 
 Frame time is elapsed time through GPU completion. CPU time covers preparation, recording and submission. GPU time comes from Vulkan timestamps. The timings JSON includes each frame's `render_width` and `render_height`, per-pass CPU and GPU measurements, the driver and the peak device-local bytes allocated through Vulkan Memory Allocator.
 
@@ -83,7 +98,7 @@ Frame time is elapsed time through GPU completion. CPU time covers preparation, 
 
 Code, tools and design documents, under the [MIT licence](LICENSE).
 
-The game's art (models, textures, animation and audio) is kept in a separate private repository and is not covered by that licence. This build and its checks use only the public procedural scene.
+The game's art (models, textures, animation and audio) is kept in a separate private repository and is not covered by that licence. The public build and its checks use only original test assets and the procedural renderer test.
 
 ## How it is built
 

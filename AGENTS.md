@@ -28,7 +28,9 @@ Astra 6.3 builders write the code. Claude oversees and reviews. Zach, the owner,
 ## Run, test, prove
 
 - `python3 tools/render_bible.py` renders the bible to web pages in `review/bible/`.
-- `python tools/build.py` installs pinned dependencies, compiles shaders and C++ and runs CPU tests. Use `--package` for the standalone archive. On a ray-tracing GPU run `python tools/build.py --frame-check`, `python tools/perf.py` and `build/release/bin/horimono --selftest window --validate`. The merge bar in `.github/workflows/ci.yml` is **Windows (MSVC)** and **Linux (GCC)**.
+- `python tools/build.py` installs pinned dependencies, builds the engine, game and cooker, cooks `tests/assets/` and runs the CPU tests. Use `--package` for the standalone archive. The merge bar in `.github/workflows/ci.yml` is **Windows (MSVC)** and **Linux (GCC)**.
+- Cook the private yard with `build/release/bin/tatara-cook ../horimono-art/world/shiromine/yard/export ../horimono-art/cooked`. Repeat after changing exports. Run `build/release/bin/horimono --art ../horimono-art --scene yard`. Without arguments it opens that cooked yard if available, otherwise the bundled fixture.
+- On a ray-tracing GPU run `python tools/build.py --frame-check` for the seven `--scene test` views and two `--scene fixture` views, `python tools/perf.py` for the five milestone 1 timing runs and `build/release/bin/horimono --scene fixture --selftest window --validate` for window and resize validation.
 - Prove a change on what Zach will play: the desktop build on Windows and on Linux, with ray tracing, at 60 frames a second on an RTX 4060.
 - Scripts that agents or judges run go in `tools/`, each starting with a usage comment. Put multi-line shell logic in a script file there and run the file.
 - `review/` is local output for review pages and proof screenshots, and git ignores it.

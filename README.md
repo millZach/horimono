@@ -56,7 +56,7 @@ The release executable is in `build/release/bin/`. The default is four parallel 
 
 ## Check the renderer
 
-Debug builds, `--validate`, the window self-test and frame checks require `VK_LAYER_KHRONOS_validation`. Install the Vulkan SDK on Windows or `vulkan-validationlayers` on Ubuntu. A validation warning or error fails the run.
+Debug builds, `--validate` and frame checks require `VK_LAYER_KHRONOS_validation`. Install the Vulkan SDK on Windows or `vulkan-validationlayers` on Ubuntu. A validation warning or error fails the run. In a release build, `./horimono --selftest window` also works on machines without the layer.
 
 ```sh
 python tools/build.py --frame-check

@@ -131,7 +131,7 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
     auto window = owner.get();
     require(window != nullptr);
     Gpu gpu;
-    gpu.open(window, options.validate || options.testWindow, validation);
+    gpu.open(window, options.validate, validation);
     Swapchain target(gpu);
     Renderer renderer(gpu, scene, options);
     Flight flight;

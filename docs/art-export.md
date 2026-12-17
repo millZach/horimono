@@ -88,3 +88,50 @@ A place's scene file also carries the light its art was checked under (`docs/adr
 ```
 
 `texture_megabytes` counts the cooked, compressed textures with their mip chains.
+
+## Character body colliders (Draft)
+
+Characters with simulated hair or cloth export a sibling `<character>.colliders.json` beside `<character>.glb` (`docs/adr/0013-shared-simulation-foundation.md`). Each entry is a linearly tapered capsule bound to a skeleton joint in bind-pose metres:
+
+```json
+{
+  "capsules": [
+    {
+      "name": "head",
+      "joint": "head",
+      "a": [0.0, 1.66, 0.005], "radius_a": 0.094,
+      "b": [0.0, 1.62, 0.015], "radius_b": 0.082,
+      "layers": ["hair"],
+      "friction": 0.30
+    }
+  ]
+}
+```
+
+- Joint names must match the character's skeleton. `layers` lists one or both of `"hair"` and `"cloth"`.
+- Keep collider counts small (about 6 for head/neck/shoulders, 12 for torso/arms/legs).
+
+## Strand grooms (Draft)
+
+Simulated strand hair exports as `<character>-groom.json` plus binary curve buffers (or a Blender-exported curves container) and an optional `<character>-hair-proxy.glb` (`docs/adr/0014-simulated-strand-hair.md`). The cooker writes a `TGRM` v1 file.
+
+- **Guides:** Up to `3,000` guide curves sampled to `16` points each in head-local metres, naming `root_joint` (typically `head`) and optional `tie_joint` (for low-tied styles). Each guide carries a `clump_id`, region flags (`pinned_at_tie`, `brush_tail`, `hero_wisp`), per-point `inv_mass` (`0` at scalp roots and pinned tie anchors), stiffness frequency, bend compliance and inertial scale.
+- **Render strands:** `20,000–50,000` render curves sampled to `16` points each (stored in stratified nested order so LOD prefixes preserve the mix of crown, tail, bangs/tendrils and wisps), carrying `clump_id`, root and tip physical radii in metres (`36–44 μm` root tapering to `10–16 μm` tip), deterministic pigment/roughness/cuticle variation seed, and explicit bindings to 1–3 guide curves from the same clump and tie side.
+- **Ray-query proxy (`<character>-hair-proxy.glb`):** Optional custom proxy mesh in head-local metres (target `<= 8,192` triangles: solid tapered core locks plus alpha-MASK silhouette/fringe ribbons). If omitted, the cooker generates the proxy from guide clumps.
+- **Card fallback:** Keep the character's skinned hair-card mesh in `<character>.glb` (`m.hair-*` cut-outs); the engine switches to it automatically at distance or when strand hair is disabled.
+
+## Simulated cloth (Draft)
+
+Each simulated garment exports a single-sheet simulation mesh alongside its thickened watertight render mesh inside `<character>-clothes.glb` (`docs/adr/0015-simulated-cloth.md`). The cooker binds them into a `TCLT` v1 file.
+
+- **Naming:** The single-sheet mesh is named `sim.<garment>` (for example `sim.trousers`, `sim.jacket`, `sim.sash-tail`) and is not drawn directly. The matching render mesh keeps its normal name and `m.cloth-*` material.
+- **Mesh topology:** Triangles only on `sim.<garment>`, clean manifold edges (every interior edge shared by exactly two triangles after welding by `_CLOTH_ID`) with per-corner UV coordinates aligned to fabric warp (+U) and weft (+V) grain in metres. Pressed knife pleats must have continuous edge chains along both mountain and valley fold lines. Target `~4,500` simulation vertices total across a hero's outfit.
+- **Authoring creases cleanly through glTF:** Blender's glTF exporter skips `EDGE` domain attributes, and painting creases on vertices creates false diagonal creases between adjacent crease vertices. Author creases as a Blender `EDGE` boolean attribute before triangulation, triangulate `sim.<garment>`, and export two attributes on the triangulated mesh:
+  - `_CLOTH_ID` (POINT integer: unique simulation-particle ID preserved across UV seam splits so the cooker reconstructs exact manifold topology while retaining per-corner grain UVs);
+  - `_CLOTH_OPPOSITE_CREASE` (CORNER float/bool: `1.0` on the triangle corner opposite a pressed crease edge, `0.0` otherwise — unambiguously naming the exact opposite edge across glTF round-trips).
+- **Painted vertex attributes** (exported with glTF "Attributes" enabled):
+  - `_CLOTH_PIN` (float, `0` free to `1` pinned; `>= 0.5` sets `inv_mass = 0` at waists, cuffs, collars and under-sash bands);
+  - `_CLOTH_MAX_DIST` (float, metres of allowed travel from the skinned reference);
+  - `_CLOTH_BACKSTOP` (vec2: allowed inward travel and backstop sphere radius in metres);
+  - `_CLOTH_LAYER` (int/float: `0` innermost garment over skin, `1` middle layer, `2` outermost layer).
+- **Skinned fallback:** Both `sim.<garment>` and the render mesh carry valid 4-weight skeleton influences so pinned vertices follow animation cleanly and distant characters fall back to ordinary skinning without a second mesh.

@@ -1,0 +1,25 @@
+{
+  "name": "horimono",
+  "version-string": "0.1.0",
+  "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",
+  "dependencies": [
+    "directx-dxc",
+    "doctest",
+    "glm",
+    "imgui",
+    "nlohmann-json",
+    {
+      "name": "sdl3",
+      "default-features": false,
+      "features": [
+        "vulkan",
+        { "name": "wayland", "platform": "linux" },
+        { "name": "x11", "platform": "linux" }
+      ]
+    },
+    "stb",
+    "volk",
+    "vulkan-headers",
+    "vulkan-memory-allocator"
+  ]
+}

@@ -1,0 +1,14 @@
+#pragma once
+#include "frame_graph.hpp"
+#include <tatara/application.hpp>
+#include <span>
+
+namespace tatara {
+struct FrameTime {
+    double frameMs{}, cpuMs{}, gpuMs{};
+    VkExtent2D renderSize{};
+    std::vector<PassTime> passes;
+};
+
+void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTime> samples);
+} // namespace tatara

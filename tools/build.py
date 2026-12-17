@@ -1,0 +1,139 @@
+# Usage: python tools/build.py [--jobs 4] [--debug] [--frame-check] [--package]
+"""The same configure, shader, compile and test path on both desktops."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+VCPKG = ROOT / ".vcpkg"
+WINDOWS = os.name == "nt"
+SUFFIX = ".exe" if WINDOWS else ""
+
+
+def run(*args, cwd=ROOT, env=None):
+    print("+", *args, flush=True)
+    subprocess.run(args, check=True, cwd=cwd, env=env)
+
+
+def compiler_environment():
+    env = os.environ.copy()
+    if not WINDOWS or (shutil.which("cl.exe") and env.get("INCLUDE")):
+        return env
+    # Accept a normal Windows terminal as well as a Developer Command Prompt.
+    locator = Path(env["PROGRAMFILES(X86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    installation = subprocess.check_output([
+        locator, "-latest", "-products", "*", "-requires",
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"
+    ], text=True).strip()
+    if not installation:
+        sys.exit("Install Visual Studio C++ x64 tools and the Windows SDK.")
+    setup = Path(installation) / "Common7/Tools/VsDevCmd.bat"
+    command = f'cmd.exe /d /s /u /c ""{setup}" -no_logo -arch=x64 -host_arch=x64 >nul && set"'
+    lines = subprocess.check_output(command, encoding="utf-16le").splitlines()
+    return {k.upper(): v for k, v in (line.split("=", 1) for line in lines if line.find("=") > 0)}
+
+
+def bootstrap(env):
+    # One Git object pins both the executable's bootstrap checksums and the ports.
+    pin = json.loads((ROOT / "vcpkg.json").read_text())["builtin-baseline"]
+    VCPKG.mkdir(exist_ok=True)
+    if not (VCPKG / ".git").is_dir():
+        run("git", "init", "--quiet", cwd=VCPKG)
+    head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"],
+                          cwd=VCPKG, text=True, stdout=subprocess.PIPE).stdout.strip()
+    if head != pin:
+        run("git", "fetch", "--depth=1", "https://github.com/microsoft/vcpkg.git", pin, cwd=VCPKG)
+        run("git", "checkout", "--detach", pin, cwd=VCPKG)
+    if head != pin or not (VCPKG / ("vcpkg" + SUFFIX)).is_file():
+        script = "bootstrap-vcpkg.bat" if WINDOWS else "bootstrap-vcpkg.sh"
+        run(VCPKG / script, "-disableMetrics", env=env, cwd=VCPKG)
+
+
+def check_scale_change(exe, compare, out, env):
+    # Force Auto to its floor after the first 16 GPU samples. Warm-up renders
+    # 60 extra frames before scene time zero, so the drum and reflection have
+    # the same pose in both captures, with 1 vs 61 frames at the new size.
+    first, settled = out / "scale-change.png", out / "scale-settled.png"
+    full, floor = (1920, 1080), (1152, 648)
+    for image, warmup in ((first, 0), (settled, 60)):
+        log = image.with_suffix(".json")
+        run(exe, "--validate", "--capture", image, "--timings", log, "--size", "1920x1080",
+            "--camera", "wide", "--time", "22", "--render-scale", "auto", "--frame-budget", "0.5",
+            "--warmup", str(warmup), "--frames", "17", env=env)
+        data = json.loads(log.read_text())
+        sizes = [(s["render_width"], s["render_height"]) for s in data["frames"]]
+        expected = [full] * 16 + [floor] if warmup == 0 else [floor] * 17
+        if data["warmup"] != warmup or sizes != expected:
+            sys.exit(f"Expected Auto to drop from 1920x1080 to 1152x648 on frame 17. See {log}")
+    run(compare, settled, first, "--scale-change", env=env)
+
+
+def check_frames(build, env):
+    exe = build / "bin" / ("horimono" + SUFFIX)
+    compare = build / "bin" / ("compare_frames" + SUFFIX)
+    out = build / "frames"
+    out.mkdir(exist_ok=True)
+    for name, camera, hour in (("wide", "wide", 12), ("dusk", "wide", 17.9), ("night", "wide", 22),
+                               ("spheres", "spheres", 12), ("basin", "basin", 12), ("gate", "gate", 12),
+                               ("wide-scaled", "wide", 12)):
+        image = out / (name + ".png")
+        args = [exe, "--validate", "--camera", camera, "--time", str(hour)]
+        if name == "wide-scaled":
+            args += ["--size", "1920x1080", "--render-scale", "0.75"]
+        else:
+            args += ["--size", "960x540"]
+        run(*args, "--capture", image, "--frames", "60", env=env)
+        flags = {"night": ["--night"], "wide-scaled": ["--scaled"]}.get(name, [])
+        run(compare, ROOT / "tests/golden" / image.name, image, *flags, env=env)
+        if name == "wide":
+            next_frame = out / "wide61.png"
+            run(*args, "--capture", next_frame, "--frames", "61", env=env)
+            run(compare, image, next_frame, "--stability", env=env)
+    check_scale_change(exe, compare, out, env)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", "-j", type=int, default=4)
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--frame-check", action="store_true", help="check seven goldens, stability and a scale change")
+    parser.add_argument("--package", action="store_true", help="stage and archive the release")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.debug and args.package:
+        parser.error("packages use the release build")
+    env = compiler_environment()
+    env["TATARA_TRIPLET"] = "x64-windows-static" if WINDOWS else "x64-linux-desktop"
+    env.update(VCPKG_ROOT=str(VCPKG), VCPKG_DISABLE_METRICS="1", VCPKG_MAX_CONCURRENCY=str(args.jobs))
+    cache = VCPKG / "archives"
+    cache.mkdir(parents=True, exist_ok=True)
+    env.setdefault("VCPKG_DEFAULT_BINARY_CACHE", str(cache))
+    bootstrap(env)
+    preset = "debug" if args.debug else "release"
+    build = ROOT / "build" / preset
+    run("cmake", "--preset", preset, env=env)
+    run("cmake", "--build", build, "--parallel", str(args.jobs), env=env)
+    run("ctest", "--test-dir", build, "--output-on-failure", env=env)
+    if args.frame_check:
+        check_frames(build, env)
+    if args.package:
+        stage = build / "package"
+        if stage.exists():
+            shutil.rmtree(stage)
+        run("cmake", "--install", build, "--prefix", stage, env=env)
+        run(stage / ("horimono" + SUFFIX), "--version", cwd=ROOT.parent, env=env)
+        platform = "windows" if WINDOWS else "linux"
+        print(shutil.make_archive(str(ROOT / "build" / ("horimono-" + platform)),
+                                  "zip" if WINDOWS else "gztar", stage))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (subprocess.CalledProcessError, OSError) as error:
+        sys.exit(str(error))

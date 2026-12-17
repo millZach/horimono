@@ -1,0 +1,50 @@
+add_library(tatara STATIC
+    src/allocator.cpp src/application.cpp src/camera.cpp src/device.cpp src/gpu.cpp src/swapchain.cpp
+    src/frame_graph.cpp src/render_graph.cpp src/image.cpp src/buffer.cpp src/programs.cpp src/world.cpp
+    src/acceleration.cpp src/renderer.cpp src/resolution.cpp src/png.cpp src/flight.cpp src/timings.cpp src/overlay.cpp)
+target_compile_definitions(tatara PRIVATE VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
+target_include_directories(tatara PUBLIC include)
+target_include_directories(tatara SYSTEM PRIVATE ${Stb_INCLUDE_DIR})
+target_compile_definitions(tatara PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
+target_link_libraries(tatara
+    PUBLIC glm::glm-header-only
+    PRIVATE SDL3::SDL3 volk::volk Vulkan::Headers GPUOpen::VulkanMemoryAllocator
+            imgui::imgui nlohmann_json::nlohmann_json)
+
+function(tatara_shader source entry profile)
+    set(out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders/${entry}.spv")
+    set(code "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders")
+    add_custom_command(OUTPUT "${out}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders"
+        COMMAND "${DIRECTX_DXC_TOOL}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout
+                -T "${profile}_6_6" -E "${entry}" -O3 -Ges -WX -Fo "${out}"
+                -I "${sky_dir}" "${code}/${source}.hlsl"
+        DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli" ${ARGN} "${DIRECTX_DXC_TOOL}"
+        VERBATIM)
+    set(outputs ${outputs} "${out}" PARENT_SCOPE)
+endfunction()
+
+# The executable supplies its sky model, shared by primary and reflected rays.
+function(tatara_shaders target sky_dir)
+    set(outputs)
+    set(code "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders")
+    set(rays "${code}/ray.hlsli")
+    set(filter "${code}/filter.hlsli")
+    set(light ${rays} "${code}/light.hlsli" "${sky_dir}/sky_data.h" "${sky_dir}/sky.hlsli")
+    tatara_shader(surface surfaceVS vs)
+    tatara_shader(surface surfacePS ps)
+    tatara_shader(shadow shadowCS cs ${rays})
+    tatara_shader(ambient ambientCS cs ${rays})
+    tatara_shader(reflection reflectionCS cs ${light})
+    tatara_shader(lighting lightingCS cs ${light} ${filter})
+    tatara_shader(temporal temporalCS cs)
+    tatara_shader(bloom bloomCS cs)
+    tatara_shader(display displayVS vs ${filter})
+    tatara_shader(display displayPS ps ${filter})
+    tatara_shader(scale scalePS ps)
+    tatara_shader(overlay overlayVS vs)
+    tatara_shader(overlay overlayPS ps)
+    add_custom_target(shaders DEPENDS ${outputs})
+    add_dependencies(${target} shaders)
+    install(FILES ${outputs} DESTINATION shaders)
+endfunction()

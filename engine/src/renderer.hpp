@@ -1,0 +1,46 @@
+#pragma once
+#include "acceleration.hpp"
+#include "overlay.hpp"
+#include "resolution.hpp"
+#include <tatara/application.hpp>
+
+namespace tatara {
+class Renderer {
+public:
+    Renderer(Gpu& gpu, Scene& scene, const Options& options);
+    void draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels, float dt = 0);
+    Overlay& overlay() { return *inspector; }
+    void save(const std::string& path);
+
+    Settings settings;
+    FrameTime timing;
+private:
+    void resize(VkExtent2D size, VkFormat format, bool windowed);
+    void parameters(const Camera& camera);
+    void surfaces(VkCommandBuffer cmd);
+    void composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final);
+    void readback(VkCommandBuffer cmd);
+    void dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor = 1);
+    Gpu& gpu_;
+    const Scene& scene_;
+    const Options& options_;
+    RenderScale scale;
+    Resolution resolution;
+    VkExtent2D outputSize{};
+    World world;
+    Acceleration acceleration;
+    Programs programs;
+    std::unique_ptr<Overlay> inspector;
+    VkPipeline surfacePass{}, shadowPass{}, ambientPass{}, reflectionPass{};
+    VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
+    VkPipeline picturePass{}, scalePass{};
+    VkFormat displayFormat{};
+    Buffer frame, pixels;
+    std::unique_ptr<FrameGraph> graph;
+    std::array<std::unique_ptr<Image>, 2> history;
+    Settings previousSettings{};
+    glm::mat4 previousVP{1};
+    uint32_t frameNumber{};
+    bool copying = false;
+};
+} // namespace tatara

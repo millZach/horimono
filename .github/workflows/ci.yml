@@ -1,0 +1,38 @@
+name: Desktop
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (MSVC)
+            os: windows-2025
+            archive: horimono-windows.zip
+          - name: Linux (GCC)
+            os: ubuntu-24.04
+            archive: horimono-linux.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: runner.os == 'Linux'
+        name: Install desktop development headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libwayland-dev libxkbcommon-dev libegl-dev libx11-dev libxft-dev libxext-dev libxi-dev
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .vcpkg/archives
+          key: ports-${{ matrix.os }}-${{ hashFiles('vcpkg.json', 'cmake/triplets/*.cmake') }}
+      - name: Build, test and package
+        run: python tools/build.py --package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/${{ matrix.archive }}
+          if-no-files-found: error
+          archive: false

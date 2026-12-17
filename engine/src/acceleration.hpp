@@ -1,0 +1,35 @@
+#pragma once
+#include "world.hpp"
+#include <memory>
+
+namespace tatara {
+class Acceleration {
+public:
+    explicit Acceleration(Gpu& gpu) : gpu_(gpu) {}
+    ~Acceleration();
+    Acceleration(const Acceleration&) = delete;
+    Acceleration& operator=(const Acceleration&) = delete;
+    void create(const World& world);
+    void update(VkCommandBuffer cmd, const World& world);
+    VkAccelerationStructureKHR handle() const { return top.handle; }
+
+private:
+    struct Structure {
+        VkAccelerationStructureKHR handle{};
+        Buffer storage;
+        VkAccelerationStructureGeometryKHR geometry{};
+        VkAccelerationStructureBuildGeometryInfoKHR build{};
+        VkAccelerationStructureBuildRangeInfoKHR range{};
+        VkDeviceSize allocate(Gpu& gpu, VkAccelerationStructureTypeKHR type, uint32_t count);
+        void record(VkCommandBuffer cmd, VkDeviceAddress scratch, bool refit);
+    };
+    VkDeviceAddress aligned(const Buffer& buffer) const;
+    Gpu& gpu_;
+    Structure top;
+    std::vector<std::unique_ptr<Structure>> bottoms;
+    std::vector<VkAccelerationStructureInstanceKHR> instances;
+    Buffer instanceData, scratch;
+    VkDeviceSize alignment{};
+    bool built = false;
+};
+} // namespace tatara

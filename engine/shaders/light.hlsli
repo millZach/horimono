@@ -1,0 +1,75 @@
+#include "ray.hlsli"
+
+float3 fresnel(float3 f0, float cosine) {
+    float k = 1 - saturate(cosine);
+    return f0 + (1 - f0) * k * k * k * k * k;
+}
+
+// Cook-Torrance with GGX distribution and height-correlated Smith visibility.
+float3 brdf(Surface s, float3 v, float3 l) {
+    float3 n = s.normal, h = normalize(v + l);
+    // Thin, double-sided surfaces transmit a diffuse fraction into the
+    // opposite hemisphere. Opaque surfaces have zero transmission.
+    if (s.transmission > 0 && dot(n,v) < 0) n = -n;
+    if (dot(n,l) < 0)
+        return s.albedo * s.transmission * saturate(-dot(n,l)) / PI;
+    float nv = max(.001, dot(n, v)), nl = saturate(dot(n, l));
+    float nh = saturate(dot(n, h));
+    float alpha = max(.003, s.roughness * s.roughness);
+    float a2 = alpha * alpha;
+    float q = nh * nh * (a2 - 1) + 1;
+    float distribution = a2 / (PI * q * q);
+    float visibility = .5 / max(1e-5, nl * sqrt(nv * nv * (1 - a2) + a2)
+                                    + nv * sqrt(nl * nl * (1 - a2) + a2));
+    float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(v, h));
+    float3 diffuse = (1-F) * s.albedo * (1-s.metallic) * (1-s.transmission) / PI;
+    return (diffuse + F * distribution * visibility) * nl;
+}
+
+// The application's sky model supplies SkyData, sky() and haze().
+#include <sky_data.h>
+[[vk::binding(30)]] ConstantBuffer<SkyData> skyData;
+#include <sky.hlsli>
+
+float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
+    float3 sum = 0;
+    [loop] for (uint i = 0; i < 12; ++i) {
+        if (frame.lights[i].w <= 0) break;
+        float3 delta = frame.lights[i].xyz - p;
+        float r2 = dot(delta, delta);
+        float cutoff = saturate(1 - r2 * frame.lights[i].w);
+        if (cutoff > 0) {
+            float distance = sqrt(max(r2, 1e-6));
+            float3 l = delta / distance;
+            if (dot(s.normal,l) < 0 && s.transmission == 0) continue;
+            // Bound the visible contribution before either shadow query.
+            // Testing after the BRDF protects small, bright specular glints.
+            float3 unshadowed = frame.intensity[i].rgb * (cutoff * cutoff / (.16 + r2)) * brdf(s, v, l);
+            if (all(unshadowed < .0004)) continue;
+            // Stop at the emitter's surface. Its housing and any geometry
+            // between the emitter and this point remain shadow casters.
+            float reach = distance - frame.intensity[i].w;
+            float visible = 1;
+            if ((frame.controls.y & 1) && reach > .002) {
+                float3 n = dot(s.normal,l) < 0 ? -s.normal : s.normal;
+                float3 origin = p + (n + .15*l)*offsetFor(p);
+                float3 span = .4 * frame.intensity[i].w * disk(l, sample2D(pixel, 4+i));
+                if (occluded(origin, normalize(delta + span), reach)) visible -= .5;
+                if (occluded(origin, normalize(delta - span), reach)) visible -= .5;
+            }
+            sum += visible * unshadowed;
+        }
+    }
+    return sum;
+}
+
+float3 hemisphere(float3 direction) {
+    return lerp(frame.groundLight.rgb, frame.skyLight.rgb, saturate(.5 + .5 * direction.y));
+}
+
+float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient, uint2 pixel) {
+    float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
+    float3 indirect = hemisphere(s.normal) * s.albedo * (1 - s.metallic) * ambient;
+    if ((frame.controls.y & 2) == 0) indirect = 0;
+    return direct + indirect + s.albedo * s.emission + localLights(p, s, v, pixel);
+}

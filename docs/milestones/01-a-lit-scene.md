@@ -2,7 +2,7 @@
 
 From the bible (`docs/bible/07-slice.md`): the engine opens a window on Windows and on Linux and shows a ray-traced test scene at 60 frames a second on the RTX 4060. The build, the shader build and the checks all run from one command.
 
-This file is the acceptance list for the milestone and the rubric its judges use. It builds on decision records `docs/adr/0001` to `0006`.
+This file is the acceptance list for the milestone and the rubric its judges use. It builds on decision records `docs/adr/0001` to `0007`.
 
 ## What must be true
 
@@ -48,7 +48,12 @@ Every item is checked on the running build. An item is done when its check has b
 15. **Debug overlay.** F1 shows an overlay with frames a second, CPU and GPU time for the frame and for each pass, triangle and object counts and graphics memory in use. It has switches for shadows, ambient light, reflections and the noise filter, a time-of-day slider, and views of the intermediate images (base colour, normals, roughness, shadow, ambient, reflection, motion).
 16. **Capture mode.** `horimono --capture <png> --frames <n> --size <w>x<h> --camera <name> --time <hours> --timings <json>` renders with no window and no desktop session, with a fixed time step, and writes the last frame and the timings. Two runs of the same command match within the frame check's tolerance. The timings file holds per-frame CPU and GPU time, GPU time per pass, the average, median and 99th percentile, the graphics card and driver, and peak graphics memory.
 17. **Frame check.** `python tools/build.py --frame-check` also captures six views at 960 x 540 and compares each to a golden image in `tests/golden/`: the wide view at midday, dusk and night, and close views of the spheres, the basin and the gate. A view passes when its mean absolute difference is at most 2/255 and at most 0.5 percent of its pixels differ by more than 16/255. The command fails with no ray-tracing card, on any validation message, and when the night view is under its brightness floor.
-18. **Performance.** `python tools/perf.py` captures 600 frames along a set camera path at 1920 x 1080 with every effect on and no frame cap, after 60 warm-up frames, and prints a summary. On the RTX 4060: average frame time at most 13.3 ms, 99th percentile at most 16.6 ms, and no frame over 25 ms.
+18. **Performance.** `python tools/perf.py` captures 600 frames along a set camera path with every effect on and no frame cap, after 60 warm-up frames, and prints a summary for each run. It makes four runs: 1920 x 1080 and 2560 x 1600, each at midday (hour 12) and at night (hour 22), with `--render-scale auto`. On the RTX 4060 every run must have an average frame time of at most 13.3 ms, a 99th percentile of at most 16.6 ms, and no frame over 25 ms.
+19. **Render resolution.** The scene is rendered at a render resolution separate from the window's (`docs/adr/0007`), and the finished picture is scaled to the window with a filter that keeps edges clean. The overlay is drawn at the window's resolution.
+    - By default the engine chooses: at most 2,073,600 pixels (what 1920 x 1080 holds) at the window's shape, lowered when the measured GPU frame time runs over the budget and raised again when there is room, never below 60 percent of that size on each axis. On a still view it settles: it does not keep changing.
+    - `--render-scale auto` names that default mode, and a window uses it unless told otherwise. `--render-scale <0.5 to 1>` fixes the render size as a fraction of the window's on each axis. `--frame-budget <ms>` sets the budget the default mode holds (14 unless given). Capture mode uses `--render-scale 1` unless told otherwise, so the six golden images are unchanged.
+    - The overlay shows the render resolution and has a control for the mode and the fixed scale. The timings file records the render size of every frame.
+    - Checks: the frame check gains a seventh view, the wide view at 1920 x 1080 with `--render-scale 0.75`, with its own golden image. With `--frame-budget 8 --camera wide` at 1920 x 1080 and hour 22 on the RTX 4060, the average frame time over the last 300 of 600 frames is at most 8.8 ms, and the render size does not change during those frames.
 
 ## Out of scope
 
@@ -56,7 +61,7 @@ These belong to later milestones. Work on them now is work taken from the list a
 
 - Loading models or textures from files, texture compression and streaming.
 - Animation, skinning, physics and audio.
-- An upscaler, and bounced light beyond what item 11 names.
+- A temporal or vendor upscaler (item 19's scaling is a plain filter), and bounced light beyond what item 11 names.
 - World streaming, gameplay, saving, menus and any interface beyond the debug overlay.
 - Graphics cards without ray tracing, and platforms other than Windows and Linux desktops.
 

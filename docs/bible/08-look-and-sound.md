@@ -9,6 +9,7 @@
 - The in-game display lives on the hero's body. Each tattoo glows on the skin, dims as its reserve drains, and flickers when it is ready to overdraw. Only health and a small lock-on marker sit on the screen.
 - Key scenes are voiced with ElevenLabs. Everything else is text.
 - Image generation may be used for look references, character sheets and texture sources. ElevenLabs may be used for voice, sound effects and music. Both run under spending caps Zach sets per milestone.
+- The round 1 look references are the target for the game's look. Zach approved them on 2026-12-16, with his choice of Arata's face and of the dragon and crane tattoo designs. They are in the private art repo under `refs/round-1/`, and its `README.md` lists the choices.
 
 **Overseer's calls, open to veto:**
 

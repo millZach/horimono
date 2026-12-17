@@ -107,6 +107,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Shadow", VK_FORMAT_R32_SFLOAT);
     graph->transient("Ambient", VK_FORMAT_R32_SFLOAT, 2);
     graph->transient("Reflection", half4);
+    graph->transient("Reflection motion", VK_FORMAT_R32_UINT);
     graph->transient("HDR", half4);
     graph->transient("Bloom", half4, 4);
     if (windowed) {
@@ -145,7 +146,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->add("Bloom", {{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}},
         [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
     graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
-        {"Normal", Access::sample}, {"Depth", Access::sample}, {"Reflection", Access::sample},
+        {"Reflection", Access::sample}, {"Reflection motion", Access::sample},
         {"History", Access::sample}, {"Resolved", Access::storage}},
         [this](auto cmd) { dispatch(cmd, temporalPass); });
     graph->add("Lighting", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Base", Access::sample},
@@ -160,7 +161,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         {"Scene", Access::query}, {"Ambient", Access::storage}}, [this](auto cmd) { dispatch(cmd, ambientPass, 2); });
     graph->add("Reflections", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
         {"Geometry", Access::buffer}, {"Objects", Access::buffer}, {"Materials", Access::buffer},
-        {"Textures", Access::sample}, {"Scene", Access::query}, {"Reflection", Access::storage}},
+        {"Textures", Access::sample}, {"Scene", Access::query}, {"Reflection", Access::storage},
+        {"Reflection motion", Access::storage}},
         [this](auto cmd) { dispatch(cmd, reflectionPass); });
     graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
         [this](auto cmd) { acceleration.update(cmd, world); });
@@ -181,6 +183,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::ambient, graph->image("Ambient"));
     programs.image(Binding::reflectionWrite, graph->image("Reflection"));
     programs.image(Binding::reflection, graph->image("Reflection"));
+    programs.image(Binding::reflectionMotionWrite, graph->image("Reflection motion"));
+    programs.image(Binding::reflectionMotion, graph->image("Reflection motion"));
     programs.image(Binding::hdrWrite, graph->image("HDR"));
     programs.image(Binding::hdr, graph->image("HDR"));
     programs.image(Binding::bloomWrite, graph->image("Bloom"));

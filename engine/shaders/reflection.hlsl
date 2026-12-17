@@ -1,13 +1,16 @@
 #include "light.hlsli"
 [[vk::binding(18)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> reflectionOut;
+[[vk::binding(28)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> reflectionMotionOut;
 
-Surface hitSurface(uint instance, uint primitive, float2 bary, float lod) {
+Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, out float3 previousDelta) {
     Object obj = objects[instance];
     uint start = obj.range.x + 3 * primitive;
     Vertex a = vertices[indices[start]];
     Vertex b = vertices[indices[start+1]];
     Vertex c = vertices[indices[start+2]];
     float3 w = float3(1 - bary.x - bary.y, bary.x, bary.y);
+    float4 local = float4(a.position*w.x + b.position*w.y + c.position*w.z, 1);
+    previousDelta = mul(obj.previous - obj.transform, local).xyz;
     float2 uv = a.uv*w.x + b.uv*w.y + c.uv*w.z;
     float3 tint = unpackTint(a.tint)*w.x + unpackTint(b.tint)*w.y + unpackTint(c.tint)*w.z;
     float3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
@@ -21,7 +24,8 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod) {
         maps.SampleLevel(repeatSampler, float3(uv, mat.surfaceMap), lod).rg);
 }
 
-float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pixel, out float distance) {
+float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pixel,
+                       out float distance, out float3 previousDelta) {
     RayDesc ray;
     ray.Origin = p + n * offsetFor(p);
     ray.Direction = dir;
@@ -31,6 +35,7 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
     q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
     while (q.Proceed()) {}
     distance = 1000;
+    previousDelta = 0;
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return sky(dir);
 
     float t = q.CommittedRayT();
@@ -40,7 +45,7 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
     maps.GetDimensions(w,h,layers);
     float lod = log2(max(1, w * t * (.002 + roughness*roughness*.18)));
     Surface s = hitSurface(q.CommittedInstanceID(), q.CommittedPrimitiveIndex(),
-                           q.CommittedTriangleBarycentrics(), lod);
+                           q.CommittedTriangleBarycentrics(), lod, previousDelta);
     float3 toward = s.normal;
     if (s.transmission > 0 && dot(toward,frame.sun.xyz) < 0) toward = -toward;
     float sun = visibility(hit, toward, frame.sun.xyz);
@@ -73,6 +78,20 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     float spread = max(0,n.w*n.w - .0025) * .54;
     float3 direction = normalize(dir + spread * disk(dir, sample2D(pixel, 3)));
     float distance;
-    float3 color = traceReflection(p, normal, direction, n.w, pixel, distance);
-    reflectionOut[pixel] = float4(min(color, 8), distance);
+    float3 previousDelta;
+    float3 color = traceReflection(p, normal, direction, n.w, pixel, distance, previousDelta);
+    bool polished = n.w < .105;
+    if (polished) {
+        // Mirror the hit's displacement across the plane. This follows its
+        // virtual image when either the camera or the reflected mesh moves.
+        float3 virtualPoint = p + distance * normalize(p - frame.eyeHours.xyz);
+        float3 previousPoint = virtualPoint + reflect(previousDelta, normal);
+        float4 prev = mul(frame.previousVP, float4(previousPoint,1));
+        float2 uv = (pixel + .5) * frame.size.zw - frame.jitter.xy;
+        float2 velocity = .5 * prev.xy / max(.001, prev.w) + .5 - uv;
+        // Two halves in core R32_UINT need no extended storage image formats.
+        uint2 bits = f32tof16(velocity);
+        reflectionMotionOut[pixel] = bits.x | (bits.y << 16);
+    }
+    reflectionOut[pixel] = float4(min(color, 8), polished ? 1 : 0);
 }

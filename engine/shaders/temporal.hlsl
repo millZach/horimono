@@ -2,6 +2,7 @@
 [[vk::binding(12)]] Texture2D<float4> hdr;
 [[vk::binding(20)]] Texture2D<float4> lastFrame;
 [[vk::binding(21)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> resolvedOut;
+[[vk::binding(29)]] Texture2D<uint> reflectionMotion;
 
 float2 withinImage(float2 uv) {
     return clamp(uv, .5*frame.size.zw, 1-.5*frame.size.zw);
@@ -49,16 +50,10 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         float4 prev = mul(frame.previousVP, float4(direction, 0));
         motion.xy = .5 * prev.xy / max(.001, prev.w) + .5 - (uv - frame.jitter.xy);
     }
-    // On a polished plane, the reflected point lies the hit distance
-    // farther along the eye ray. Follow that virtual image through a pan.
-    float roughness = normalMap[pixel].w;
-    float hit = reflectionMap[pixel].a;
-    bool polished = hit > 0 && roughness < .105;
+    bool polished = reflectionMap[pixel].a > 0;
     if (polished) {
-        float3 p = worldPoint(uv,depthMap[pixel]);
-        float3 virtualPoint = p + hit * normalize(p - frame.eyeHours.xyz);
-        float4 prev = mul(frame.previousVP, float4(virtualPoint,1));
-        motion.xy = .5 * prev.xy / max(.001, prev.w) + .5 - (uv - frame.jitter.xy);
+        uint packed = reflectionMotion[pixel];
+        motion.xy = f16tof32(uint2(packed, packed >> 16));
     }
     float2 prevUV = uv + motion.xy;
     if ((frame.controls.y & 8) == 0 || frame.controls.w == 0 || any(prevUV <= 0) || any(prevUV >= 1)) {

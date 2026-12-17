@@ -64,7 +64,7 @@ float3 band(float3 ray, float3 skyColor) {
          + exp(-u*.7) * float3(.037,.08,.14)*(1-day);
 }
 
-float3 sky(float3 ray) {
+float3 sky(float3 ray, bool includeSun = true) {
     float day = frame.sunTint.w;
     float align = saturate(dot(ray,frame.sun.xyz));
     float3 color = atmosphere(ray);
@@ -75,9 +75,11 @@ float3 sky(float3 ray) {
     color += smoothstep(.72,1,seed) * glint * (1-day) * (1-twilight());
     color = band(ray,color);
 
-    float disc = smoothstep(.999962,.999994,align);
-    color += frame.sunTint.rgb * frame.sun.w *
-             (.14 * pow(align,16) + .71*pow(align,640) + 17*disc);
+    if (includeSun) {
+        float disc = smoothstep(.999962,.999994,align);
+        color += frame.sunTint.rgb * frame.sun.w *
+                 (.14 * pow(align,16) + .71*pow(align,640) + 17*disc);
+    }
 
     // Project onto a cloud layer. The density slope along the light gives
     // each bank a bright edge and a shaded underside.

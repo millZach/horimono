@@ -60,13 +60,17 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
     return sum;
 }
 
+float3 hemisphere(float3 direction) {
+    float day = frame.sunTint.w;
+    float3 irradiance = lerp(float3(.115, .179, .328), float3(.38, .55, .83), day);
+    float3 bounce = lerp(float3(.071, .078, .106), float3(.31, .24, .15), day);
+    return lerp(bounce, irradiance, saturate(.5 + .5 * direction.y));
+}
+
 float3 illuminate(Surface s, float3 p, float3 v, float shadow, float ambient, uint2 pixel) {
     float day = frame.sunTint.w;
     float3 direct = frame.sunTint.rgb * frame.sun.w * shadow * brdf(s, v, frame.sun.xyz);
-    float up = saturate(.5 + .5 * s.normal.y);
-    float3 irradiance = lerp(float3(.115, .179, .328), float3(.38, .55, .83), day);
-    float3 bounce = lerp(float3(.071, .078, .106), float3(.31, .24, .15), day);
-    float3 indirect = lerp(bounce, irradiance, up) * s.albedo * (1 - s.metallic) * ambient;
+    float3 indirect = hemisphere(s.normal) * s.albedo * (1 - s.metallic) * ambient;
     if ((frame.controls.y & 2) == 0) indirect = 0;
     float3 emission = s.albedo * s.emission * (1 - day);
     float3 local = day < .99 ? localLights(p, s, v, pixel) : 0;

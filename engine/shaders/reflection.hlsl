@@ -44,7 +44,17 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
     float3 toward = s.normal;
     if (s.transmission > 0 && dot(toward,frame.sun.xyz) < 0) toward = -toward;
     float sun = visibility(hit, toward, frame.sun.xyz);
-    return haze(illuminate(s, hit, -dir, sun, .85, pixel), dir, t);
+    float3 color = illuminate(s, hit, -dir, sun, .85, pixel);
+    if (s.metallic > 0) {
+        // A conductor has no diffuse lobe. At the end of the traced path,
+        // sample the environment in its mirror direction, broadening towards
+        // hemispherical light with roughness. Direct sun was evaluated above.
+        float3 r = reflect(dir, s.normal);
+        float detail = smoothstep(0, .16, r.y) * (1 - s.roughness * s.roughness);
+        float3 environment = lerp(hemisphere(r), sky(r, false), detail);
+        color += environment * fresnel(s.albedo, dot(s.normal, -dir)) * s.metallic;
+    }
+    return haze(color, dir, t);
 }
 
 [numthreads(8,8,1)]

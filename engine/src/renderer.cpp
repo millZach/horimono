@@ -65,12 +65,10 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     programs.buffer(Binding::frame, frame);
     programs.buffer(Binding::vertices, world.vertices);
     programs.buffer(Binding::indices, world.indices);
-    programs.buffer(Binding::objects, world.instances);
     programs.buffer(Binding::materials, world.materials);
     programs.buffer(Binding::sky, world.sky);
     programs.image(Binding::textures, world.textures);
     programs.sampler(Binding::sampler, world.sampler);
-    programs.acceleration(acceleration.handle());
     shadowPass = programs.compute("shadowCS");
     ambientPass = programs.compute("ambientCS");
     reflectionPass = programs.compute("reflectionCS");
@@ -316,10 +314,17 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     programs.image(Binding::history, last);
     programs.image(Binding::resolved, current);
     programs.image(Binding::resolvedWrite, current);
+    // The previous submission has finished, so growing or rewriting the
+    // mapped tables here cannot race a draw or a ray query.
+    scene_.advance(dt, seconds);
+    if (auto capacity = world.update(scene_)) {
+        acceleration.reserve(capacity);
+        programs.buffer(Binding::objects, world.instances);
+        programs.acceleration(acceleration.handle());
+    }
     if (inspector) inspector->update(output, size, dt, timing, world, settings, scale);
     copying = readPixels;
     parameters(camera);
-    world.update(scene_, seconds);
     graph->record(gpu_.begin());
     if (target) gpu_.submit(target->acquired, target->rendered());
     else gpu_.submit();

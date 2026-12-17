@@ -8,7 +8,7 @@ namespace tatara {
 class Renderer {
 public:
     Renderer(Gpu& gpu, Scene& scene, const Options& options);
-    void draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels, float dt = 0);
+    void draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels, float dt = 1.f / 60);
     Overlay& overlay() { return *inspector; }
     void save(const std::string& path);
 
@@ -22,7 +22,7 @@ private:
     void readback(VkCommandBuffer cmd);
     void dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor = 1);
     Gpu& gpu_;
-    const Scene& scene_;
+    Scene& scene_;
     const Options& options_;
     RenderScale scale;
     Resolution resolution;

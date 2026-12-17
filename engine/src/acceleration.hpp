@@ -10,12 +10,14 @@ public:
     Acceleration(const Acceleration&) = delete;
     Acceleration& operator=(const Acceleration&) = delete;
     void create(const World& world);
+    void reserve(uint32_t capacity);
     void update(VkCommandBuffer cmd, const World& world);
     VkAccelerationStructureKHR handle() const { return top.handle; }
 
 private:
     struct Structure {
         VkAccelerationStructureKHR handle{};
+        VkDeviceAddress address{};
         Buffer storage;
         VkAccelerationStructureGeometryKHR geometry{};
         VkAccelerationStructureBuildGeometryInfoKHR build{};

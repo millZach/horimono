@@ -2,8 +2,13 @@
 #include <cstring>
 
 namespace tatara {
-Buffer::~Buffer() {
+Buffer::~Buffer() { reset(); }
+
+void Buffer::reset() {
     if (handle) vmaDestroyBuffer(gpu_->allocator, handle, allocation);
+    handle = {};
+    mapped = nullptr;
+    bytes = 0;
 }
 
 void Buffer::create(Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, Memory kind) {

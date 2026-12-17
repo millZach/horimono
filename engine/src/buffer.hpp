@@ -9,6 +9,7 @@ class Buffer {
 public:
     Buffer() = default;
     ~Buffer();
+    void reset();
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
     void create(Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, Memory kind = Memory::device);

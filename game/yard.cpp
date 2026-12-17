@@ -256,10 +256,12 @@ tatara::Scene create(const std::string& name) {
     ornaments(g, scene);
     Geometry distant(scene.meshes[1]);
     horizon(distant);
-    auto& rotating = scene.meshes[2];
-    rotating.transform = glm::rotate(glm::translate(mat4(1), drumCenter), -.72f, Y);
-    rotating.spinRadiansPerSecond = .37f;
-    Geometry moving(rotating);
+    const mat4 pose = glm::rotate(glm::translate(mat4(1), drumCenter), -.72f, Y);
+    scene.objects = {{0}, {1}, {2, pose}};
+    scene.update = [pose](tatara::Frame frame) {
+        frame.objects[2].transform = glm::rotate(pose, frame.seconds * .37f, Y);
+    };
+    Geometry moving(scene.meshes[2]);
     drum(moving);
     return scene;
 }

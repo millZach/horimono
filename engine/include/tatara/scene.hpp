@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <vector>
 
 namespace tatara {
@@ -38,8 +39,20 @@ struct Mesh {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     uint32_t objectCount{};
+};
+
+// A placement references immutable mesh data. Keeping its history here lets
+// objects move in the list without inheriting another object's motion.
+struct Object {
+    uint32_t mesh{};
     glm::mat4 transform{1};
-    float spinRadiansPerSecond{};
+    glm::mat4 previous = transform;
+};
+
+struct Frame {
+    float dt, seconds;
+    std::vector<Object>& objects;
+    std::span<Material> materials;
 };
 
 struct Light {
@@ -69,6 +82,7 @@ struct Environment {
 
 struct Scene {
     std::vector<Mesh> meshes;
+    std::vector<Object> objects;
     std::vector<Material> materials;
     uint32_t textureSize{};
     std::vector<uint32_t> texturePixels;
@@ -77,5 +91,12 @@ struct Scene {
     // Empty uses the default sky. Supply a custom constant buffer and sky shaders together.
     std::vector<std::byte> sky;
     std::function<Camera(float)> camera;
+    std::function<void(Frame)> update;
+
+    void advance(float dt, float seconds) {
+        if (!update) return;
+        for (auto& object : objects) object.previous = object.transform;
+        update({dt, seconds, objects, materials});
+    }
 };
 } // namespace tatara

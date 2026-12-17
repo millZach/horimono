@@ -55,7 +55,7 @@ void Acceleration::create(const World& world) {
     // One immutable BLAS per rigid batch. Raster and trace share the same
     // vertex/index buffers, so a hit's primitive ID identifies its material.
     VkDeviceSize largest{};
-    for (auto& draw : world.draws) {
+    for (auto& draw : world.ranges) {
         auto& s = *bottoms.emplace_back(std::make_unique<Structure>());
         s.geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
         s.geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
@@ -86,36 +86,54 @@ void Acceleration::create(const World& world) {
     }
     gpu_.finish();
 
-    instances.resize(bottoms.size());
-    for (uint32_t i = 0; i < instances.size(); ++i) {
-        auto& instance = instances[i];
-        instance.instanceCustomIndex = i & 0xffffffu;
-        instance.mask = 0xff;
-        instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    for (auto& s : bottoms) {
         auto info = vkInfo<VkAccelerationStructureDeviceAddressInfoKHR>(
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR);
-        info.accelerationStructure = bottoms[i]->handle;
-        instance.accelerationStructureReference = vkGetAccelerationStructureDeviceAddressKHR(gpu_.device, &info);
+        info.accelerationStructure = s->handle;
+        s->address = vkGetAccelerationStructureDeviceAddressKHR(gpu_.device, &info);
     }
-    instanceData.create(gpu_, instances.size()*sizeof(instances.front()), VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, Memory::upload);
+}
+
+void Acceleration::reserve(uint32_t capacity) {
+    vkDestroyAccelerationStructureKHR(gpu_.device, top.handle, nullptr);
+    top.handle = {};
+    top.storage.reset();
+    instanceData.reset();
+    scratch.reset();
+    built = false;
+    instanceData.create(gpu_, capacity * sizeof(VkAccelerationStructureInstanceKHR),
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+        Memory::upload);
     top.geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     top.geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
     auto& data = top.geometry.geometry.instances;
     data.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
     data.data.deviceAddress = instanceData.address();
-    auto bytes = top.allocate(gpu_, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, static_cast<uint32_t>(instances.size()));
+    auto bytes = top.allocate(gpu_, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, capacity);
+    constexpr VkBufferUsageFlags work = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     scratch.create(gpu_, bytes + alignment, work);
 }
 
 void Acceleration::update(VkCommandBuffer cmd, const World& world) {
-    for (size_t i = 0; i < instances.size(); ++i) {
+    // The refit path requires an unchanged primitive count. A different
+    // number of placements needs a fresh build, but reuses reserved storage.
+    const auto count = static_cast<uint32_t>(world.draws.size());
+    const bool refit = built && count == top.range.primitiveCount;
+    top.range.primitiveCount = count;
+    instances.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& draw = world.draws[i];
+        auto& instance = instances[i];
+        instance.instanceCustomIndex = i & 0xffffffu;
+        instance.mask = 0xff;
+        instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        instance.accelerationStructureReference = bottoms[draw.mesh]->address;
         for (int row = 0; row < 3; ++row)
             for (int col = 0; col < 4; ++col)
-                instances[i].transform.matrix[row][col] = world.draws[i].transform[col][row];
+                instance.transform.matrix[row][col] = draw.transform[col][row];
     }
-    instanceData.write(instances.data(), instances.size() * sizeof(instances.front()));
-    top.record(cmd, aligned(scratch), built);
+    if (count) instanceData.write(instances.data(), instances.size() * sizeof(instances.front()));
+    top.record(cmd, aligned(scratch), refit);
     built = true;
 }
 } // namespace tatara

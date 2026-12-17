@@ -1,5 +1,4 @@
 #include "world.hpp"
-#include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
 #include <bit>
 #include <iostream>
@@ -18,27 +17,23 @@ void World::load(Scene& scene) {
     scene.texturePixels = std::vector<uint32_t>{};
     uint32_t pointCount = 0, indexCount = 0;
     for (const auto& mesh : scene.meshes) {
-        ObjectData part;
-        part.transform = mesh.transform;
+        MeshRange part;
         part.firstIndex = indexCount;
         part.firstVertex = pointCount;
         part.indexCount = static_cast<uint32_t>(mesh.indices.size());
         part.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
-        draws.push_back(part);
+        ranges.push_back(part);
         pointCount += part.vertexCount;
         indexCount += part.indexCount;
-        objects += mesh.objectCount;
-        triangles += part.indexCount / 3;
     }
 
-    // Pack straight into mapped staging memory. Only the transforms and
-    // animation parameters of the original meshes are needed after upload.
+    // Upload each mesh once, however many placements refer to it.
     Buffer points, elements;
     points.create(gpu_, pointCount * sizeof(Vertex), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
     elements.create(gpu_, indexCount * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
-    for (size_t i = 0; i < draws.size(); ++i) {
+    for (size_t i = 0; i < ranges.size(); ++i) {
         auto& mesh = scene.meshes[i];
-        auto& part = draws[i];
+        auto& part = ranges[i];
         for (auto& index : mesh.indices) index += part.firstVertex;
         points.write(mesh.vertices.data(), part.vertexCount * sizeof(Vertex), part.firstVertex * sizeof(Vertex));
         elements.write(mesh.indices.data(), part.indexCount * sizeof(uint32_t), part.firstIndex * sizeof(uint32_t));
@@ -49,7 +44,7 @@ void World::load(Scene& scene) {
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
     vertices.upload(gpu_, points, geometry);
     indices.upload(gpu_, elements, geometry | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    materials.upload(gpu_, std::as_bytes(std::span(scene.materials)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    materials.create(gpu_, sizeof(Material) * scene.materials.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
     if (scene.sky.empty()) {
         const glm::vec4 tint{1};
         auto bytes = std::as_bytes(std::span(&tint, 1));
@@ -58,18 +53,30 @@ void World::load(Scene& scene) {
     if (scene.sky.size() > gpu_.properties.limits.maxUniformBufferRange)
         throw std::logic_error("Invalid sky parameter size");
     sky.upload(gpu_, scene.sky, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-    instances.create(gpu_, sizeof(ObjectData) * draws.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
-    std::cout << "Scene: " << objects << " objects, " << triangles << " triangles, "
-              << scene.materials.size() << " materials, " << draws.size() << " batches" << std::endl;
 }
 
-void World::update(const Scene& scene, float seconds) {
-    for (size_t i = 0; i < draws.size(); ++i) {
-        const auto& mesh = scene.meshes[i];
-        draws[i].previous = draws[i].transform;
-        draws[i].transform = glm::rotate(mesh.transform, seconds * mesh.spinRadiansPerSecond, glm::vec3(0, 1, 0));
+uint32_t World::update(const Scene& scene) {
+    if (scene.objects.size() > 0xffffffu) throw std::runtime_error("Too many acceleration structure instances");
+    draws.clear();
+    objects = triangles = 0;
+    for (const auto& object : scene.objects) {
+        const auto& part = ranges.at(object.mesh);
+        draws.push_back({object.transform, object.previous, part.firstIndex, part.indexCount, object.mesh});
+        objects += scene.meshes[object.mesh].objectCount;
+        triangles += part.indexCount / 3;
     }
-    instances.write(draws.data(), sizeof(ObjectData) * draws.size());
+    uint32_t capacity = 0;
+    if (!instances.handle || instances.bytes < sizeof(ObjectData) * draws.size()) {
+        capacity = std::bit_ceil(std::max(1u, static_cast<uint32_t>(draws.size())));
+        instances.reset();
+        instances.create(gpu_, sizeof(ObjectData) * capacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
+        std::cout << "Scene: " << objects << " objects, " << triangles << " triangles, "
+                  << scene.materials.size() << " materials, " << ranges.size() << " meshes, "
+                  << draws.size() << " placements" << std::endl;
+    }
+    if (!draws.empty()) instances.write(draws.data(), sizeof(ObjectData) * draws.size());
+    materials.write(scene.materials.data(), sizeof(Material) * scene.materials.size());
+    return capacity;
 }
 
 void World::uploadTextures(const Scene& scene) {

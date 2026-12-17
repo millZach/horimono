@@ -53,6 +53,25 @@ def bootstrap(env):
         run(VCPKG / script, "-disableMetrics", env=env, cwd=VCPKG)
 
 
+def check_scale_change(exe, compare, out, env):
+    # Force Auto to its floor after the first 16 GPU samples. Warm-up renders
+    # 60 extra frames before scene time zero, so the drum and reflection have
+    # the same pose in both captures, with 1 vs 61 frames at the new size.
+    first, settled = out / "scale-change.png", out / "scale-settled.png"
+    full, floor = (1920, 1080), (1152, 648)
+    for image, warmup in ((first, 0), (settled, 60)):
+        log = image.with_suffix(".json")
+        run(exe, "--validate", "--capture", image, "--timings", log, "--size", "1920x1080",
+            "--camera", "wide", "--time", "22", "--render-scale", "auto", "--frame-budget", "0.5",
+            "--warmup", str(warmup), "--frames", "17", env=env)
+        data = json.loads(log.read_text())
+        sizes = [(s["render_width"], s["render_height"]) for s in data["frames"]]
+        expected = [full] * 16 + [floor] if warmup == 0 else [floor] * 17
+        if data["warmup"] != warmup or sizes != expected:
+            sys.exit(f"Expected Auto to drop from 1920x1080 to 1152x648 on frame 17. See {log}")
+    run(compare, settled, first, "--scale-change", env=env)
+
+
 def check_frames(build, env):
     exe = build / "bin" / ("horimono" + SUFFIX)
     compare = build / "bin" / ("compare_frames" + SUFFIX)
@@ -74,13 +93,14 @@ def check_frames(build, env):
             next_frame = out / "wide61.png"
             run(*args, "--capture", next_frame, "--frames", "61", env=env)
             run(compare, image, next_frame, "--stability", env=env)
+    check_scale_change(exe, compare, out, env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", "-j", type=int, default=4)
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--frame-check", action="store_true", help="compare seven validated renders against goldens")
+    parser.add_argument("--frame-check", action="store_true", help="check seven goldens, stability and a scale change")
     parser.add_argument("--package", action="store_true", help="stage and archive the release")
     args = parser.parse_args()
     if args.jobs < 1:

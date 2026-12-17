@@ -1,4 +1,4 @@
-// Usage: compare_frames reference.png actual.png [--night | --stability | --scaled]
+// Usage: compare_frames reference.png actual.png [--night | --stability | --scaled | --scale-change]
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -26,10 +26,11 @@ auto readRgb(const char* path, int width, int height) {
 
 int main(int argc, char** argv) try {
     std::string_view mode = argc == 4 ? argv[3] : "";
-    if (argc < 3 || argc > 4 || (!mode.empty() && mode != "--night" && mode != "--stability" && mode != "--scaled"))
-        throw std::runtime_error("Expected reference.png actual.png [--night | --stability | --scaled]");
-    const int width = mode == "--scaled" ? 1920 : 960;
-    const int height = mode == "--scaled" ? 1080 : 540;
+    const bool hd = mode == "--scaled" || mode == "--scale-change";
+    if (argc < 3 || argc > 4 || (!mode.empty() && mode != "--night" && mode != "--stability" && !hd))
+        throw std::runtime_error("Expected reference.png actual.png [--night | --stability | --scaled | --scale-change]");
+    const int width = hd ? 1920 : 960;
+    const int height = hd ? 1080 : 540;
     const int count = width * height;
     auto reference = readRgb(argv[1], width, height);
     auto actual = readRgb(argv[2], width, height);
@@ -50,7 +51,9 @@ int main(int argc, char** argv) try {
     double mean = static_cast<double>(error) / samples;
     double fraction = outliers * 100. / count;
     double level = static_cast<double>(brightness) / samples;
-    bool pass = mode == "--stability" ? mean < 1 : mean <= 2 && fraction <= .5;
+    bool pass = mean <= 2 && fraction <= .5;
+    if (mode == "--stability") pass = mean < 1;
+    if (mode == "--scale-change") pass = mean <= 1;
     if (mode == "--night" && level < 40) pass = false;
     std::cout << (pass ? "PASS " : "FAIL ") << argv[2] << "  mean difference " << mean
               << "/255, pixels over 16/255 " << fraction << "%, mean brightness " << level << "/255\n";

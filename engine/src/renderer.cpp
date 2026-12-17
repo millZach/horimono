@@ -192,7 +192,6 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::hdr, graph->image("HDR"));
     programs.image(Binding::bloomWrite, graph->image("Bloom"));
     programs.image(Binding::bloom, graph->image("Bloom"));
-    frameNumber = 0;
 }
 
 void Renderer::parameters(const Camera& camera) {
@@ -296,8 +295,14 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     VkExtent2D output = target ? target->extent : VkExtent2D{options_.width, options_.height};
     auto size = resolution.select(output, scale);
     VkFormat format = target ? target->format : rgba;
-    if (!graph || outputSize.width != output.width || outputSize.height != output.height ||
-        graph->size().width != size.width || graph->size().height != size.height || format != displayFormat) {
+    std::unique_ptr<Image> previousHistory;
+    const bool displayChanged = outputSize.width != output.width || outputSize.height != output.height ||
+                                format != displayFormat;
+    if (!graph || displayChanged || graph->size().width != size.width || graph->size().height != size.height) {
+        // A render scale change keeps the projection and jitter sequence.
+        // Keep the last result alive until the new frame has sampled it.
+        if (displayChanged) frameNumber = 0;
+        else if (frameNumber) previousHistory = std::move(history[1 - (frameNumber & 1)]);
         outputSize = output;
         resize(size, format, target != nullptr);
     }
@@ -305,7 +310,7 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     // A completed frame leaves its result sampled by the display pass.
     // Swap the physical images without copying or reading uninitialised data.
     auto& current = *history[frameNumber & 1];
-    auto& last = *history[1 - (frameNumber & 1)];
+    auto& last = previousHistory ? *previousHistory : *history[1 - (frameNumber & 1)];
     graph->bind("History", last, frameNumber ? Access::sample : Access::undefined);
     graph->bind("Resolved", current);
     programs.image(Binding::history, last);

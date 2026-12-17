@@ -63,7 +63,8 @@ python tools/build.py --frame-check
 python tools/perf.py
 ```
 
-- **Frame check** renders six views at 960 × 540 and a seventh at 1440 × 810 scaled to 1920 × 1080 without a desktop. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average. Inspect captures in `build/release/frames/`.
+- **Frame check** renders six views at 960 × 540 and a seventh at 1440 × 810 scaled to 1920 × 1080 without a desktop. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average.
+- **Render size change** runs within the frame check. A 0.5 ms budget forces Auto from 1920 × 1080 to 1152 × 648 on frame 17 at night. The first frame at that size must be within 1/255 mean absolute RGB error of a capture with 60 more frames of history. The extra frames run as warm-up so the drum and its reflection reach the same pose. Inspect the captures and render sizes in `build/release/frames/`.
 - **Performance** uses the release build in Auto at 1920 × 1080 and 2560 × 1600, at noon and 22:00. Each run warms up for 60 frames and measures 600 uncapped frames along the same camera path with every effect enabled. Each must meet 13.3 ms mean, 16.6 ms at the 99th percentile and 25 ms maximum. Raw results and the last image are in `build/perf/<width>x<height>-<hour>/`.
 
 Run these examples from the package or build output directory. The first needs a desktop. The second works headless.

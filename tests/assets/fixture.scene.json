@@ -1,0 +1,200 @@
+{
+  "name": "fixture",
+  "assets": {
+    "floor": "floor.glb",
+    "card": "card.glb",
+    "mirror": "mirror.glb",
+    "beacon": "beacon.glb"
+  },
+  "placements": [
+    {
+      "asset": "floor",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0.0,
+        0,
+        1.0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "card",
+      "position": [
+        -1.25,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0.0,
+        0,
+        1.0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "mirror",
+      "position": [
+        -1.25,
+        0,
+        1.76
+      ],
+      "rotation": [
+        0,
+        0.0,
+        0,
+        1.0
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "beacon",
+      "position": [
+        -4.8,
+        0,
+        -2
+      ],
+      "rotation": [
+        0,
+        0.07492970727274234,
+        0,
+        0.9971888181122075
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "beacon",
+      "position": [
+        -3.25,
+        0,
+        -3
+      ],
+      "rotation": [
+        0,
+        0.34289780745545134,
+        0,
+        0.9393727128473789
+      ],
+      "scale": [
+        1,
+        1.25,
+        1
+      ]
+    },
+    {
+      "asset": "beacon",
+      "position": [
+        3.8,
+        0,
+        -2.5
+      ],
+      "rotation": [
+        0,
+        -0.19866933079506122,
+        0,
+        0.9800665778412416
+      ],
+      "scale": [
+        1,
+        1.5,
+        1
+      ]
+    },
+    {
+      "asset": "beacon",
+      "position": [
+        4.3,
+        0,
+        1.6
+      ],
+      "rotation": [
+        0,
+        0.14943813247359922,
+        0,
+        0.9887710779360422
+      ],
+      "scale": [
+        1,
+        0.8,
+        1
+      ]
+    }
+  ],
+  "cameras": [
+    {
+      "name": "wide",
+      "position": [
+        4.7,
+        4.9,
+        9
+      ],
+      "rotation": [
+        -0.19323301315307617,
+        0.23355308175086975,
+        0.047417107969522476,
+        0.9517697095870972
+      ],
+      "vertical_fov_degrees": 40
+    },
+    {
+      "name": "cutout",
+      "position": [
+        0,
+        3.55,
+        5.8
+      ],
+      "rotation": [
+        -0.2494216114282608,
+        0.0,
+        0.0,
+        0.9683949947357178
+      ],
+      "vertical_fov_degrees": 41
+    }
+  ],
+  "markers": [
+    {
+      "name": "player-start",
+      "position": [
+        1,
+        0,
+        3
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "sun": {
+    "hour": 12,
+    "direction_to_sun": [
+      -0.72,
+      0.52,
+      0.63
+    ]
+  }
+}

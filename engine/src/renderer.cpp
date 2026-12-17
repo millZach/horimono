@@ -265,6 +265,7 @@ void Renderer::parameters(const Camera& camera) {
     bool valid = frameNumber && previousSettings == settings && std::min(delta,24 - delta) < .125f;
     data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
     data.jitter.z = delta > 0 ? .32f : 0.f;
+    data.jitter.w = std::exp2(scene_.exposureStops);
     previousSettings = settings;
     size_t i = 0;
     for (const auto& light : scene_.lights) {

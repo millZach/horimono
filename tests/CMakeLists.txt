@@ -6,7 +6,7 @@ add_custom_target(cook_fixtures ALL
 install(DIRECTORY "${fixtures}" DESTINATION .)
 
 add_executable(tatara_tests tests.cpp device.cpp graph.cpp flight.cpp resolution.cpp scene.cpp assets.cpp
-    animation.cpp physics.cpp)
+    animation.cpp physics.cpp lighting.cpp)
 target_include_directories(tatara_tests PRIVATE ../engine/src)
 target_link_libraries(tatara_tests PRIVATE tatara doctest::doctest Vulkan::Headers SDL3::SDL3)
 if(TARGET player)

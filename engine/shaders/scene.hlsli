@@ -11,7 +11,7 @@ struct Frame {
     float4 sunTint;   // RGB, daylight
     float4 size;      // Dimensions and reciprocals
     float4 outputSize; // Window or PNG dimensions and reciprocals
-    float4 jitter;    // XY subpixel offset in UV space, Z minimum current weight
+    float4 jitter;    // XY subpixel offset in UV space, Z minimum current weight, W exposure multiplier
     float4 skyLight;  // Upper hemisphere irradiance, angular light radius
     float4 groundLight;
     uint4 controls;   // Frame number, enabled effects, debug view, valid history

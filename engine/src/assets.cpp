@@ -113,6 +113,7 @@ Scene loadScene(const std::filesystem::path& path) {
         Scene scene;
         Loader loader{path.parent_path(), scene, {}};
         scene.sun = data.sun;
+        scene.exposureStops = data.exposureStops;
         scene.cameras = std::move(data.cameras);
         scene.markers = std::move(data.markers);
         std::map<cooked::Key, Parts> loaded;

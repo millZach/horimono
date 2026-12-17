@@ -46,8 +46,8 @@ std::vector<uint8_t> read(const fs::path& path) {
 }
 } // namespace
 
-Key Cache::hash(Bytes input, uint32_t kind) const {
-    const auto digest = XXH3_128bits_withSeed(input.data(), input.size(), (uint64_t{version} << 32) | kind);
+Key Cache::hash(Bytes input, uint32_t kind, uint32_t revision) const {
+    const auto digest = XXH3_128bits_withSeed(input.data(), input.size(), (uint64_t{revision} << 32) | kind);
     return {digest.high64, digest.low64};
 }
 

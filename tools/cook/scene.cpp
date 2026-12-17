@@ -94,6 +94,9 @@ void Cache::scene(const fs::path& path) {
     data.sun = {sun.at("hour").get<float>(), vector3(sun.at("direction_to_sun"))};
     require(data.sun.hour >= 0 && data.sun.hour <= 24 && glm::length(data.sun.direction) > 0,
             "Invalid sun hour or direction");
+    data.exposureStops = source.value("exposure_stops", data.exposureStops);
+    require(std::isfinite(std::exp2(data.exposureStops)) && std::exp2(data.exposureStops) > 0,
+            "Invalid exposure_stops");
 
     std::vector<Asset> assets;
     const auto root = fs::weakly_canonical(path.parent_path());

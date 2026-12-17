@@ -39,6 +39,7 @@ TEST_CASE("binary scene loads shared geometry, material maps and collision witho
     CHECK(scene.markers[0].position.z == 3);
     CHECK(scene.sun.hour == 12);
     CHECK(scene.sun.direction.y == doctest::Approx(.36f));
+    CHECK(scene.exposureStops == doctest::Approx(.9f));
 
     REQUIRE(scene.materials.size() == 5);
     REQUIRE(scene.textures.size() == 10);

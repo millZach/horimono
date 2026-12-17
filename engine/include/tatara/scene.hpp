@@ -138,6 +138,7 @@ struct Scene {
     std::vector<NamedCamera> cameras;
     std::vector<Pose> markers;
     Sun sun;
+    float exposureStops = .9f;
     // Generated textures can still be supplied as an uncompressed layer array.
     uint32_t textureSize{};
     std::vector<uint32_t> texturePixels;

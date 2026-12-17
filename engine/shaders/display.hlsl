@@ -1,10 +1,15 @@
 #include "scene.hlsli"
 #include "filter.hlsli"
+#include "neutral.h"
 [[vk::binding(22)]] Texture2D<float4> resolved;
 [[vk::binding(26)]] Texture2D<float4> bloom;
 
 float3 tonemap(float3 x) {
-    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+    return pbrNeutral(max(0, x) * frame.jitter.w);
+}
+
+float3 encodeSRGB(float3 x) {
+    return select(x <= .0031308, 12.92 * x, 1.055 * pow(x, 1.0 / 2.4) - .055);
 }
 
 // During travel, a thin silhouette may be visible for only one sample.
@@ -54,5 +59,5 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
         float2 delta = motionMap[p].xy * frame.size.xy;
         c = float3(.18 + .8 * delta / (1 + length(delta)), .18);
     }
-    return float4(pow(saturate(c), 1.0 / 2.2), 1);
+    return float4(encodeSRGB(saturate(c)), 1);
 }

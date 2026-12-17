@@ -24,7 +24,7 @@ struct Cache {
     // request textures while locked, so the two sets must be disjoint.
     std::array<std::mutex, 256> modelLocks, textureLocks;
 
-    Key hash(Bytes input, uint32_t kind) const;
+    Key hash(Bytes input, uint32_t kind, uint32_t revision = version) const;
     void save(const fs::path& path, Bytes bytes) const;
     TextureRef texture(Bytes png, TextureFormat format);
     Model importModel(Bytes glb);

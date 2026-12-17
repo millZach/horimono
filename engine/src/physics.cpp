@@ -12,6 +12,7 @@
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <algorithm>
 #include <stdexcept>
@@ -59,6 +60,13 @@ struct PhysicsWorld::Impl {
         }
         system.OptimizeBroadPhase();
     }
+
+    float sweep(const JPH::Shape& shape, JPH::Vec3 from, JPH::Vec3 travel) const {
+        JPH::RShapeCast cast(&shape, JPH::Vec3::sOne(), JPH::RMat44::sTranslation(from), travel);
+        JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> hit;
+        system.GetNarrowPhaseQuery().CastShape(cast, {}, from, hit);
+        return hit.HadHit() ? hit.mHit.mFraction : 1.f;
+    }
 };
 
 PhysicsWorld::PhysicsWorld(const Scene& scene) {
@@ -70,21 +78,20 @@ PhysicsWorld::~PhysicsWorld() = default;
 float PhysicsWorld::sweep(glm::vec3 from, glm::vec3 to, float radius) const {
     JPH::SphereShape sphere(radius);
     sphere.SetEmbedded();
-    JPH::RShapeCast cast(&sphere, JPH::Vec3::sOne(), JPH::RMat44::sTranslation(vector(from)), vector(to - from));
-    JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> hit;
-    impl->system.GetNarrowPhaseQuery().CastShape(cast, {}, vector(from), hit);
-    return hit.HadHit() ? hit.mHit.mFraction : 1.f;
+    return impl->sweep(sphere, vector(from), vector(to - from));
 }
 
 struct Character::Impl final : JPH::CharacterContactListener {
     PhysicsWorld::Impl& world;
     JPH::Ref<JPH::CharacterVirtual> body;
+    JPH::Ref<JPH::CylinderShape> stepProbe;
     bool stationary{};
 
     Impl(PhysicsWorld::Impl& physics, glm::vec3 position, float height, float radius) : world(physics) {
         if (radius <= 0 || height <= 2 * radius) throw std::invalid_argument("Invalid capsule size");
         JPH::CharacterVirtualSettings settings;
         settings.mShape = new JPH::CapsuleShape(height * .5f - radius, radius);
+        stepProbe = new JPH::CylinderShape(.01f, radius + settings.mCharacterPadding, 0);
         settings.mShapeOffset = {0, height * .5f, 0};
         settings.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -radius);
         // Allow for float rounding in the normal of an exactly 45 degree ramp.
@@ -122,7 +129,12 @@ void Character::step(glm::vec3 travel, float jumpSpeed) {
     JPH::Vec3 velocity(travel.x / physicsStep, vy, travel.z / physicsStep);
     body.SetLinearVelocity(velocity + gravity * physicsStep);
     JPH::CharacterVirtual::ExtendedUpdateSettings settings;
-    settings.mWalkStairsStepUp = {0, .3f, 0};
+    // Lifting a round capsule by 30 cm can leave it balanced on the
+    // corner of a taller ledge. Check the full footprint above the riser
+    // before allowing the controller's stair assist.
+    bool clear = !impl->stationary && impl->world.sweep(*impl->stepProbe,
+        body.GetPosition() + JPH::Vec3(0, .312f, 0), {travel.x, 0, travel.z}) == 1.f;
+    settings.mWalkStairsStepUp = {0, clear ? .3f : 0.f, 0};
     settings.mStickToFloorStepDown = {0, -.3f, 0};
     body.ExtendedUpdate(physicsStep, gravity, settings, {}, {}, {}, {}, impl->world.scratch);
 }

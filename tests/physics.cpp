@@ -37,7 +37,8 @@ TEST_CASE("a capsule slides along a wall and a swept sphere keeps its radius cle
 }
 
 TEST_CASE("a capsule steps up 30 cm but cannot climb a high ledge") {
-    for (float rise : {.3f, .4f}) {
+    for (float rise : {.3f, .31f, .35f, .4f}) {
+        CAPTURE(rise);
         auto scene = floorScene();
         scene.colliders.push_back({0, glm::scale(glm::translate(glm::mat4(1), {3, rise - 1, 0}), {2, 1, 3})});
         PhysicsWorld world(scene);

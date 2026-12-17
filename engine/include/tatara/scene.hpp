@@ -46,12 +46,20 @@ struct Vertex {
     glm::vec2 wind{};
 };
 
-// Objects that share one rigid transform can share a mesh and draw call.
+struct Influences {
+    uint32_t joints{}; // Four palette indices, low byte first.
+    glm::vec4 weights{};
+};
+
+// Placements of a mesh also share its pose. An empty influence array
+// leaves rigid geometry on the static path.
 struct Mesh {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     uint32_t objectCount{};
     bool masked{};
+    std::vector<Influences> influences;
+    uint32_t firstJoint{};
 };
 
 // A placement references immutable mesh data. Keeping its history here lets
@@ -66,6 +74,7 @@ struct Frame {
     float dt, seconds;
     std::vector<Object>& objects;
     std::span<Material> materials;
+    std::span<glm::mat4> joints;
 };
 
 struct Light {
@@ -119,6 +128,7 @@ struct Scene {
     std::vector<Mesh> meshes;
     std::vector<Object> objects;
     std::vector<Material> materials;
+    std::vector<glm::mat4> joints;
     std::vector<std::string> materialNames;
     std::vector<Texture> textures;
     std::vector<CollisionMesh> collisionMeshes;
@@ -139,7 +149,7 @@ struct Scene {
     void advance(float dt, float seconds) {
         if (!update) return;
         for (auto& object : objects) object.previous = object.transform;
-        update({dt, seconds, objects, materials});
+        update({dt, seconds, objects, materials, joints});
     }
 };
 } // namespace tatara

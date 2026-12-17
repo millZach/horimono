@@ -1,8 +1,9 @@
-#include "cook.hpp"
+#include "rig.hpp"
 #include <xxhash.h>
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <set>
 
 namespace cook {
 namespace {
@@ -85,12 +86,87 @@ Key Cache::asset(const fs::path& path, Model& data) {
     return key;
 }
 
-void saveScene(const Cache& cache, const std::string& name, Manifest& data) {
-    Writer output;
-    manifest(output, data);
-    const auto path = cache.folder / (name + ".scene");
+static void saveChanged(const Cache& cache, const fs::path& path, const Writer& output) {
     if (fs::exists(path) && fs::file_size(path) == output.bytes.size() && read(path) == output.bytes) return;
     cache.save(path, output.bytes);
     std::cout << "Wrote " << path.string() << '\n';
+}
+
+void saveScene(const Cache& cache, const std::string& name, Manifest& data) {
+    Writer output;
+    manifest(output, data);
+    saveChanged(cache, cache.folder / (name + ".scene"), output);
+}
+
+void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) {
+    const auto name = path.parent_path().filename().string();
+    RigFiles files;
+    Skeleton skeleton;
+    largest = 4096;
+    std::vector<fs::path> parts;
+    for (const auto& entry : fs::directory_iterator(path)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
+        if (entry.path().filename() == "skeleton.glb") {
+            try {
+                auto source = read(entry.path());
+                skeleton = bindPose(*parseGlb(source)).skeleton;
+            } catch (const std::exception& error) {
+                throw std::runtime_error(entry.path().string() + ": " + error.what());
+            }
+        } else parts.push_back(entry.path());
+    }
+    if (parts.empty()) return;
+    std::ranges::sort(parts);
+    for (const auto& part : parts) {
+        try {
+            Model data;
+            files.models.push_back(asset(part, data));
+            require(!data.skeleton.empty(), "Expected a skinned character with a root joint");
+            if (skeleton.empty()) skeleton = std::move(data.skeleton);
+            else match(skeleton, data.skeleton);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(part.string() + ": " + error.what());
+        }
+    }
+
+    std::set<std::string> names;
+    fs::create_directories(folder / name);
+    for (const auto& pathToClip : clips) {
+        try {
+            auto id = pathToClip.stem().string();
+            require(names.insert(id).second, "Duplicate clip name " + id);
+            files.clips.push_back(id);
+            auto source = read(pathToClip);
+            auto key = hash(source, 11);
+            // A changed bind pose must also invalidate unkeyed joints.
+            key.high ^= files.models.front().high;
+            key.low ^= files.models.front().low;
+            auto file = folder / name / (id + ".clip");
+            if (fs::exists(file)) {
+                try {
+                    Reader input(file);
+                    Key previous;
+                    Clip cached;
+                    clip(input, previous, cached);
+                    input.finish();
+                    if (previous == key) continue;
+                } catch (const std::runtime_error&) {
+                    // A truncated clip is recoverable from source.
+                }
+            }
+            auto data = importClip(source, skeleton);
+            Writer output;
+            clip(output, key, data);
+            save(file, output.bytes);
+            ++newClips;
+        } catch (const std::exception& error) {
+            throw std::runtime_error(pathToClip.string() + ": " + error.what());
+        }
+    }
+    Writer output;
+    rig(output, files);
+    saveChanged(*this, folder / (name + ".rig"), output);
+    std::cout << name << ": " << skeleton.size() << " joints, " << parts.size() << " meshes, "
+              << clips.size() << " clips\n";
 }
 } // namespace cook

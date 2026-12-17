@@ -11,9 +11,10 @@
 // to the layout or the cooking rules to invalidate old content keys.
 namespace tatara::cooked {
 namespace fs = std::filesystem;
-inline constexpr uint32_t version = 1;
+inline constexpr uint32_t version = 2;
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(Vertex) == 64 && sizeof(Material) == 80 && sizeof(glm::mat4) == 64);
+static_assert(sizeof(Influences) == 20 && sizeof(Transform) == 40 && sizeof(Motion) == 28);
 
 struct Key {
     uint64_t high{}, low{};
@@ -37,10 +38,16 @@ struct Model {
     std::vector<Material> materials;
     std::vector<std::string> names;
     Mesh solid, masked;
+    Skeleton skeleton;
     std::vector<CollisionMesh> hulls;
     uint32_t triangles() const {
         return static_cast<uint32_t>((solid.indices.size() + masked.indices.size()) / 3);
     }
+};
+
+struct RigFiles {
+    std::vector<Key> models;
+    std::vector<std::string> clips;
 };
 
 struct Placement {
@@ -117,12 +124,32 @@ template<class IO> void model(IO& io, Model& data) {
     for (auto mesh : {&data.solid, &data.masked}) {
         io.array(mesh->vertices);
         io.array(mesh->indices);
+        io.array(mesh->influences);
     }
+    io.list(data.skeleton, [&](Joint& joint) {
+        io.array(joint.name);
+        io.scalar(joint.parent);
+        io.scalar(joint.rest);
+        io.scalar(joint.inverseBind);
+    });
     io.list(data.hulls, [&](CollisionMesh& hull) {
         io.array(hull.name);
         io.array(hull.vertices);
         io.array(hull.indices);
     });
+}
+
+template<class IO> void rig(IO& io, RigFiles& files) {
+    header(io, 0x47495254); // TRIG
+    io.array(files.models);
+    io.list(files.clips, [&](std::string& name) { io.array(name); });
+}
+
+template<class IO> void clip(IO& io, Key& key, Clip& data) {
+    header(io, 0x504c4354); // TCLP
+    io.scalar(key);
+    io.array(data.trajectory);
+    io.array(data.poses);
 }
 
 template<class IO> void manifest(IO& io, Manifest& data) {

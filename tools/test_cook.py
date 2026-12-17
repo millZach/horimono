@@ -50,7 +50,7 @@ class Cooker(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.source = Path(work.name) / "source exports"
         self.out = Path(work.name) / "cooked"
-        shutil.copytree(FIXTURES, self.source)
+        shutil.copytree(FIXTURES, self.source, ignore=shutil.ignore_patterns("characters", "anim", "world"))
         self.card = self.source / "card.glb"
 
     def cook(self, *errors):
@@ -114,6 +114,54 @@ class Cooker(unittest.TestCase):
     def test_blending_rejected(self):
         change_glb(self.card, lambda doc, _: doc["materials"][0].update(alphaMode="BLEND"))
         self.cook("card.glb", "Alpha blending")
+
+    def character(self):
+        for folder in ("characters", "anim"):
+            shutil.copytree(FIXTURES / folder, self.source / folder)
+        return self.source / "characters/figure/export/figure.glb"
+
+    def test_art_tree_and_animation_cache(self):
+        self.character()
+        shutil.copytree(FIXTURES / "world", self.source / "world")
+        self.assertIn("11 clips", self.cook())
+        self.assertTrue((self.out / "playground.scene").exists())
+        self.assertTrue((self.out / "figure.rig").exists())
+        self.assertEqual(len(list((self.out / "figure").glob("*.clip"))), 11)
+        self.assertIn("Built 0 meshes, 0 textures, 0 clips", self.cook())
+        path = self.out / "figure/walk.clip"
+        path.write_bytes(path.read_bytes()[:15])
+        self.assertIn("Built 0 meshes, 0 textures, 1 clips", self.cook())
+
+    def test_missing_root(self):
+        def rename(doc, _):
+            next(n for n in doc["nodes"] if n["name"] == "root")["name"] = "origin"
+        change_glb(self.character(), rename)
+        self.cook("figure.glb", "root joint")
+
+    def test_joint_limit(self):
+        def expand(doc, add):
+            skin = doc["skins"][0]
+            while len(skin["joints"]) < 129:
+                skin["joints"].append(len(doc["nodes"]))
+                doc["nodes"].append(dict(name="extra" + str(len(doc["nodes"]))))
+            matrices = doc["accessors"][skin["inverseBindMatrices"]]
+            matrices.update(bufferView=add(bytes(64*129)), count=129)
+        change_glb(self.character(), expand)
+        self.cook("figure.glb", "128 joints")
+
+    def test_clip_joint_mismatch(self):
+        self.character()
+        self.cook()
+        change_glb(self.source / "anim/figure/walk.glb",
+                   lambda doc, _: next(n for n in doc["nodes"] if n["name"] == "hips").update(name="wrong"))
+        self.cook("walk.glb", "does not match skeleton")
+
+    def test_wind_type(self):
+        def change(doc, _):
+            attrs = doc["meshes"][0]["primitives"][0]["attributes"]
+            attrs["_WIND"] = attrs["NORMAL"]
+        change_glb(self.card, change)
+        self.cook("card.glb", "_WIND must have two components")
 
     def test_incremental(self):
         self.assertIn("Built 4 meshes, 10 textures", self.cook())

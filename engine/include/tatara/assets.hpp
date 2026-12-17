@@ -1,6 +1,8 @@
 #pragma once
+#include <tatara/animation.hpp>
 #include <tatara/scene.hpp>
 #include <filesystem>
+#include <map>
 
 namespace tatara {
 // Both BC5 and BC7 use 16 bytes for each 4x4 block, even at 2x2 and 1x1.
@@ -18,4 +20,13 @@ constexpr size_t textureBytes(uint32_t side) {
 // Loads only the versioned binary cache. The application chooses a camera
 // and supplies its lighting model before calling run().
 Scene loadScene(const std::filesystem::path& path);
+
+// A rig can consist of several skinned meshes sharing one palette.
+struct Rig {
+    Skeleton skeleton;
+    std::map<std::string, Clip> clips;
+    size_t firstObject{}, objectCount{}, firstJoint{};
+    void pose(Frame frame, glm::mat4 transform, std::span<const Transform> local) const;
+};
+Rig loadRig(Scene& scene, const std::filesystem::path& path);
 } // namespace tatara

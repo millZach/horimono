@@ -6,7 +6,7 @@
 #include <memory>
 #include <string_view>
 #define CGLTF_IMPLEMENTATION
-#include <cgltf.h>
+#include "rig.hpp"
 
 namespace cook {
 namespace {
@@ -63,32 +63,47 @@ struct Importer {
         return it->second;
     }
 
-    static glm::vec4 read(const cgltf_accessor& data, size_t i) {
-        glm::vec4 value{};
-        if (!cgltf_accessor_read_float(&data, i, glm::value_ptr(value), 4) ||
-            !std::isfinite(glm::dot(value, value))) throw std::runtime_error("Invalid vertex attribute");
-        return value;
-    }
+    std::vector<uint32_t> palette;
 
-    static void checkWeights(const cgltf_primitive& primitive, size_t count) {
-        std::vector<const cgltf_accessor*> sets;
-        for (auto& attr : std::span(primitive.attributes, primitive.attributes_count))
-            if (attr.type == cgltf_attribute_type_weights) sets.push_back(attr.data);
-        if (sets.empty()) return;
+    void influences(const cgltf_primitive& prim, size_t count, Mesh& mesh) const {
+        struct Set { const cgltf_accessor* weights; const cgltf_accessor* joints; };
+        std::vector<Set> sets;
+        for (auto& attr : std::span(prim.attributes, prim.attributes_count))
+            if (attr.type == cgltf_attribute_type_weights) {
+                auto joints = cgltf_find_accessor(&prim, cgltf_attribute_type_joints, attr.index);
+                require(attr.data->type == cgltf_type_vec4 && (!joints || joints->type == cgltf_type_vec4),
+                        "Expected four joint indices and weights per set");
+                sets.push_back({attr.data, joints});
+            }
+        if (sets.empty()) {
+            require(palette.empty(), "Missing skin weights");
+            return;
+        }
         for (size_t i = 0; i < count; ++i) {
-            int influences = 0;
+            Influences skin;
+            int slots = 0;
             float sum = 0;
-            for (auto set : sets) {
-                auto weights = read(*set, i);
-                for (int j = 0; j < 4; ++j) {
-                    if (weights[j] != 0) ++influences;
-                    sum += weights[j];
+            for (auto [weights, joints] : sets) {
+                auto w = read(*weights, i);
+                auto ids = joints ? read(*joints, i) : glm::vec4(0);
+                for (int k = 0; k < 4; ++k) {
+                    if (w[k] == 0) continue;
+                    if (slots >= 4) throw std::runtime_error("More than four weights on vertex " + std::to_string(i));
+                    require(w[k] > 0, "Negative joint weight");
+                    if (joints) {
+                        require(ids[k] >= 0 && ids[k] < static_cast<float>(palette.size()) &&
+                                std::floor(ids[k]) == ids[k], "Joint index outside skeleton");
+                        skin.joints |= palette[static_cast<size_t>(ids[k])] << (8 * slots);
+                    }
+                    skin.weights[slots++] = w[k];
+                    sum += w[k];
                 }
             }
-            if (influences > 4)
-                throw std::runtime_error("More than four weights on vertex " + std::to_string(i));
-            if (std::abs(sum - 1) > .001f) throw std::runtime_error("Vertex weights must be normalized");
+            require(std::abs(sum - 1) <= .001f, "Vertex weights must be normalized");
+            skin.weights /= sum;
+            mesh.influences.push_back(skin);
         }
+        for (auto set : sets) require(set.joints, "Missing joint indices");
     }
 
     static void indices(const cgltf_primitive& prim, size_t count, size_t first, std::vector<uint32_t>& dst) {
@@ -106,7 +121,6 @@ struct Importer {
         require(prim.type == cgltf_primitive_type_triangles, "Only triangles are supported");
         auto pos = cgltf_find_accessor(&prim, cgltf_attribute_type_position, 0);
         require(pos && pos->type == cgltf_type_vec3, "Missing vertex positions");
-        checkWeights(prim, pos->count);
         auto position = [&](size_t i) { return glm::vec3(transform * glm::vec4(glm::vec3(read(*pos, i)), 1)); };
         if (hull) {
             indices(prim, pos->count, hull->vertices.size(), hull->indices);
@@ -117,7 +131,12 @@ struct Importer {
         auto normal = cgltf_find_accessor(&prim, cgltf_attribute_type_normal, 0);
         auto tangent = cgltf_find_accessor(&prim, cgltf_attribute_type_tangent, 0);
         auto uv = cgltf_find_accessor(&prim, cgltf_attribute_type_texcoord, 0);
-        auto wind = cgltf_find_accessor(&prim, cgltf_attribute_type_color, 0);
+        auto tint = cgltf_find_accessor(&prim, cgltf_attribute_type_color, 0);
+        require(!tint || tint->type == cgltf_type_vec3 || tint->type == cgltf_type_vec4, "COLOR_0 must be RGB or RGBA");
+        const cgltf_accessor* wind = nullptr;
+        for (const auto& attr : std::span(prim.attributes, prim.attributes_count))
+            if (attr.name && attr.name == "_WIND"sv) wind = attr.data;
+        require(!wind || wind->type == cgltf_type_vec2, "_WIND must have two components");
         require(normal && normal->type == cgltf_type_vec3 && tangent && tangent->type == cgltf_type_vec4,
                 "Missing normals or tangents");
         require(uv && uv->type == cgltf_type_vec2 && !cgltf_find_accessor(&prim, cgltf_attribute_type_texcoord, 1),
@@ -125,6 +144,7 @@ struct Importer {
         require(prim.material != nullptr, "Missing material and textures");
         auto row = material(*prim.material);
         auto& mesh = prim.material->alpha_mode == cgltf_alpha_mode_mask ? model.masked : model.solid;
+        influences(prim, pos->count, mesh);
         indices(prim, pos->count, mesh.vertices.size(), mesh.indices);
         const glm::mat3 basis(transform);
         float determinant = glm::determinant(basis);
@@ -138,6 +158,7 @@ struct Importer {
             auto t = read(*tangent, i);
             v.tangent = {glm::normalize(basis * glm::vec3(t)), determinant < 0 ? -t.w : t.w};
             v.uv = glm::vec2(read(*uv, i));
+            if (tint) v.tint = glm::packUnorm4x8(glm::vec4(glm::vec3(read(*tint, i)), 1));
             if (wind) v.wind = glm::vec2(read(*wind, i));
         }
     }
@@ -153,6 +174,12 @@ struct Importer {
                 hull = &model.hulls.emplace_back();
                 hull->name = name;
             }
+            if (!hull && !palette.empty()) {
+                require(source.skin, "Drawable mesh is missing its skin");
+                // glTF skinned vertex positions are in bind space. The node
+                // transform must not be applied a second time.
+                transform = glm::mat4(1);
+            }
             for (const auto& prim : std::span(source.mesh->primitives, source.mesh->primitives_count))
                 primitive(prim, transform, hull);
         }
@@ -161,20 +188,37 @@ struct Importer {
 };
 } // namespace
 
-Model Cache::importModel(Bytes glb) {
+glm::vec4 read(const cgltf_accessor& data, size_t i) {
+    glm::vec4 value{};
+    if (!cgltf_accessor_read_float(&data, i, glm::value_ptr(value), 4) ||
+        !std::isfinite(glm::dot(value, value))) throw std::runtime_error("Invalid attribute or key");
+    return value;
+}
+
+Document parseGlb(Bytes glb) {
     cgltf_options options{};
     options.type = cgltf_file_type_glb;
     cgltf_data* raw{};
     require(cgltf_parse(&options, glb.data(), glb.size(), &raw) == cgltf_result_success,
             "Invalid glTF 2.0 binary");
-    std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data(raw, cgltf_free);
+    Document data(raw, cgltf_free);
     require(data->buffers_count == 1 && !data->buffers[0].uri && data->bin,
             "Geometry and textures must be embedded in the GLB");
     require(cgltf_load_buffers(&options, data.get(), nullptr) == cgltf_result_success &&
             cgltf_validate(data.get()) == cgltf_result_success, "Invalid glTF buffers or geometry");
+    return data;
+}
+
+Model Cache::importModel(Bytes glb) {
+    auto data = parseGlb(glb);
     auto scene = data->scene ? data->scene : data->scenes;
     require(scene != nullptr, "Missing glTF scene");
-    Importer importer{*this, {}, {}};
+    Importer importer{*this, {}, {}, {}};
+    if (data->skins_count) {
+        auto bind = bindPose(*data);
+        importer.model.skeleton = std::move(bind.skeleton);
+        importer.palette = std::move(bind.indices);
+    }
     for (auto root : std::span(scene->nodes, scene->nodes_count)) importer.node(*root);
     require(importer.model.triangles() > 0, "Asset has no drawable triangles");
     return std::move(importer.model);

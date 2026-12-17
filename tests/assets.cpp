@@ -75,3 +75,32 @@ TEST_CASE("the loader rejects missing, stale or truncated caches") {
     CHECK_THROWS_WITH_AS(loadScene(path), doctest::Contains("truncated cooked file"), std::runtime_error);
     fs::remove(path);
 }
+
+TEST_CASE("a cooked rig shares its bind pose, has four-weight vertices and moves by the separate root") {
+    auto scene = loadScene("fixtures/playground.scene");
+    REQUIRE(scene.colliders.size() >= 15);
+    auto objects = scene.objects.size();
+    auto rig = loadRig(scene, "fixtures/figure.rig");
+    CHECK(rig.firstObject == objects);
+    REQUIRE(rig.skeleton.size() >= 20);
+    REQUIRE(rig.skeleton.front().name == "root");
+    REQUIRE(rig.clips.size() == 11);
+    const auto& mesh = scene.meshes.at(scene.objects.at(objects).mesh);
+    REQUIRE(mesh.influences.size() == mesh.vertices.size());
+    CHECK(std::ranges::any_of(mesh.influences, [](auto skin) { return skin.weights.w > 0; }));
+    CHECK(std::ranges::any_of(mesh.vertices, [](const auto& v) { return v.tint != 0xffffffffu; }));
+    CHECK(std::ranges::all_of(mesh.vertices, [](const auto& v) { return v.wind == glm::vec2(0); }));
+    LocalPose pose;
+    for (const auto& joint : rig.skeleton) pose.push_back(joint.rest);
+    scene.update = [&](Frame frame) { rig.pose(frame, glm::mat4(1), pose); };
+    scene.advance(0, 0);
+    for (const auto& matrix : scene.joints)
+        for (int c = 0; c < 4; ++c) CHECK(glm::distance(matrix[c], glm::mat4(1)[c]) < .0001f);
+    const auto& clip = rig.clips.at("walk");
+    CHECK(clip.duration() == 1.f);
+    sample(clip, .5f, true, pose);
+    CHECK(glm::length(pose[0].translation) == 0);
+    CHECK(movement(clip, 0, .5f, true).translation.z == doctest::Approx(.67));
+    scene.advance(.5f, .5f);
+    CHECK(std::ranges::any_of(scene.joints, [](const auto& m) { return glm::length(glm::vec3(m[3])) > .1f; }));
+}

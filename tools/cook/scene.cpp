@@ -104,30 +104,67 @@ void Cache::scene(const fs::path& path) {
     std::cout << name << ": " << data.placements.size() << " placements, " << total << " triangles, "
               << textures.size() << " textures (" << textureTotal << " bytes including mips)\n";
 }
+namespace {
+std::vector<fs::path> directories(const fs::path& folder) {
+    std::vector<fs::path> result;
+    if (fs::is_directory(folder)) {
+        for (const auto& entry : fs::directory_iterator(folder))
+            if (entry.is_directory()) result.push_back(entry.path());
+        std::ranges::sort(result);
+    }
+    return result;
+}
+} // namespace
+
+void Cache::folderTree(const fs::path& path) {
+    std::vector<fs::path> scenes;
+    auto findScenes = [&](const fs::path& dir) {
+        for (const auto& entry : fs::directory_iterator(dir))
+            if (entry.is_regular_file() && entry.path().filename().string().ends_with(".scene.json"))
+                scenes.push_back(entry.path());
+    };
+    findScenes(path);
+    for (const auto& region : directories(path / "world"))
+        for (const auto& place : directories(region))
+            if (fs::is_directory(place / "export")) findScenes(place / "export");
+    std::ranges::sort(scenes);
+    std::set<std::string> seen;
+    for (const auto& file : scenes) {
+        try {
+            require(seen.insert(file.filename().string()).second, "Duplicate scene name");
+            scene(file);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(file.string() + ": " + error.what());
+        }
+    }
+
+    auto characters = directories(path / "characters");
+    std::erase_if(characters, [](const auto& dir) { return !fs::is_directory(dir / "export"); });
+    for (const auto& dir : characters) {
+        std::vector<fs::path> clips;
+        for (const auto& source : directories(path / "anim")) {
+            if (characters.size() > 1 && source.filename() != dir.filename()) continue;
+            for (const auto& entry : fs::directory_iterator(source))
+                if (entry.is_regular_file() && entry.path().extension() == ".glb") clips.push_back(entry.path());
+        }
+        std::ranges::sort(clips);
+        character(dir / "export", clips);
+    }
+    require(!scenes.empty() || !characters.empty(), "No .scene.json or character exports in " + path.string());
+}
 } // namespace cook
 
 int main(int argc, char** argv) try {
     namespace fs = std::filesystem;
     if (argc != 3) {
-        std::cerr << "Usage: tatara-cook <export-folder> <cooked-folder>\n";
+        std::cerr << "Usage: tatara-cook <art-root-or-export-folder> <cooked-folder>\n";
         return 2;
     }
     cook::Cache cache{fs::path(argv[2])};
-    std::vector<fs::path> scenes;
-    for (const auto& entry : fs::directory_iterator(argv[1]))
-        if (entry.is_regular_file() && entry.path().filename().string().ends_with(".scene.json"))
-            scenes.push_back(entry.path());
-    cook::require(!scenes.empty(), "No .scene.json in " + std::string(argv[1]));
     fs::create_directories(cache.folder);
-    std::ranges::sort(scenes);
-    for (auto& path : scenes) {
-        try {
-            cache.scene(path);
-        } catch (const std::exception& error) {
-            throw std::runtime_error(path.filename().string() + ": " + error.what());
-        }
-    }
-    std::cout << "Built " << cache.newModels << " meshes, " << cache.newTextures << " textures\n";
+    cache.folderTree(argv[1]);
+    std::cout << "Built " << cache.newModels << " meshes, " << cache.newTextures << " textures, "
+              << cache.newClips << " clips\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "tatara-cook: " << error.what() << '\n';

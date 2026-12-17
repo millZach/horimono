@@ -6,7 +6,7 @@ target_compile_definitions(tatara_physics PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE GL
 target_link_libraries(tatara_physics PRIVATE Jolt::Jolt glm::glm-header-only)
 
 add_library(tatara STATIC
-    src/assets.cpp src/allocator.cpp src/application.cpp src/camera.cpp src/device.cpp src/gpu.cpp src/swapchain.cpp
+    src/assets.cpp src/animation.cpp src/allocator.cpp src/application.cpp src/camera.cpp src/device.cpp src/gpu.cpp src/swapchain.cpp
     src/frame_graph.cpp src/render_graph.cpp src/image.cpp src/buffer.cpp src/programs.cpp src/world.cpp
     src/acceleration.cpp src/renderer.cpp src/resolution.cpp src/png.cpp src/flight.cpp src/timings.cpp src/overlay.cpp)
 target_compile_definitions(tatara PRIVATE VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)

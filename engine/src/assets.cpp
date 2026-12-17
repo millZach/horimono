@@ -16,13 +16,13 @@ struct Parts {
 
 struct Loader {
     fs::path folder;
-    Scene scene;
+    Scene& scene;
     std::map<Key, uint32_t> textures;
 
     uint32_t loadTexture(const TextureRef& ref) {
         require(ref.size <= 4096 && std::has_single_bit(ref.size) && ref.format <= TextureFormat::bc7,
                 "Invalid cooked texture dimensions or format");
-        auto [it, added] = textures.emplace(ref.key, static_cast<uint32_t>(textures.size()));
+        auto [it, added] = textures.emplace(ref.key, static_cast<uint32_t>(scene.textures.size()));
         if (added) {
             Reader input(folder / (ref.key.hex() + ".bc"));
             auto& texture = scene.textures.emplace_back();
@@ -35,13 +35,28 @@ struct Loader {
         return it->second;
     }
 
-    Parts loadModel(Key key) {
+    Parts loadModel(Key key, Rig* rig = nullptr) {
         Reader input(folder / (key.hex() + ".mesh"));
         Model data;
         model(input, data);
         input.finish();
         require(!data.materials.empty() && data.materials.size() == data.names.size(),
                 "Invalid cooked material table");
+        const auto count = data.skeleton.size();
+        size_t palette = scene.joints.size();
+        if (count) {
+            require(count <= maxJoints && data.skeleton.front().name == "root" &&
+                    data.skeleton.front().parent == UINT32_MAX, "Invalid cooked skeleton");
+            for (size_t i = 1; i < count; ++i)
+                require(data.skeleton[i].parent < i, "Invalid joint parent");
+            if (rig && !rig->skeleton.empty()) {
+                require(count == rig->skeleton.size(), "Incompatible rig parts");
+                palette = rig->firstJoint;
+            } else {
+                scene.joints.resize(palette + count, glm::mat4(1));
+                if (rig) rig->skeleton = std::move(data.skeleton);
+            }
+        } else require(!rig, "Rig contains an unskinned model");
         const auto firstMaterial = static_cast<uint32_t>(scene.materials.size());
         auto map = [&](uint32_t index, TextureFormat format) {
             require(index < data.textures.size() && data.textures[index].format == format,
@@ -65,6 +80,12 @@ struct Loader {
         for (auto mesh : {&data.solid, &data.masked}) {
             if (mesh->indices.empty()) continue;
             checkTriangles(*mesh);
+            require(mesh->influences.size() == (count ? mesh->vertices.size() : 0), "Missing skin weights");
+            mesh->firstJoint = static_cast<uint32_t>(palette);
+            for (auto skin : mesh->influences) {
+                for (int i = 0; i < 4; ++i)
+                    require(((skin.joints >> (i * 8)) & 255) < count, "Invalid joint palette index");
+            }
             for (auto& vertex : mesh->vertices) {
                 require(vertex.material < data.materials.size(), "Invalid cooked material index");
                 vertex.material += firstMaterial;
@@ -89,9 +110,8 @@ Scene loadScene(const std::filesystem::path& path) {
         cooked::Manifest data;
         cooked::manifest(input, data);
         input.finish();
-        Loader loader;
-        loader.folder = path.parent_path();
-        auto& scene = loader.scene;
+        Scene scene;
+        Loader loader{path.parent_path(), scene, {}};
         scene.sun = data.sun;
         scene.cameras = std::move(data.cameras);
         scene.markers = std::move(data.markers);
@@ -107,9 +127,50 @@ Scene loadScene(const std::filesystem::path& path) {
                 scene.colliders.push_back({static_cast<uint32_t>(i), p.transform});
         }
         require(!scene.objects.empty(), "Cooked scene has no placements");
-        return std::move(loader.scene);
+        return scene;
     } catch (const std::exception& error) {
         throw std::runtime_error(path.string() + ": " + error.what());
     }
+}
+
+Rig loadRig(Scene& scene, const std::filesystem::path& path) {
+    try {
+        cooked::Reader input(path);
+        cooked::RigFiles files;
+        cooked::rig(input, files);
+        input.finish();
+        require(!files.models.empty(), "Empty rig");
+        Loader loader{path.parent_path(), scene, {}};
+        Rig rig;
+        rig.firstObject = scene.objects.size();
+        rig.firstJoint = scene.joints.size();
+        for (auto key : files.models) {
+            const auto parts = loader.loadModel(key, &rig);
+            for (size_t i = parts.firstMesh; i < parts.endMesh; ++i)
+                scene.objects.push_back({static_cast<uint32_t>(i)});
+        }
+        rig.objectCount = scene.objects.size() - rig.firstObject;
+        for (const auto& name : files.clips) {
+            require(!name.empty() && fs::path(name).filename() == name, "Invalid clip name");
+            auto file = path.parent_path() / path.stem() / (name + ".clip");
+            cooked::Reader reader(file);
+            auto& data = rig.clips[name];
+            cooked::Key key;
+            cooked::clip(reader, key, data);
+            reader.finish();
+            require(data.trajectory.size() >= 2 && data.poses.size() == rig.skeleton.size() * data.trajectory.size(),
+                    "Invalid cooked animation tracks");
+        }
+        return rig;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(path.string() + ": " + error.what());
+    }
+}
+
+void Rig::pose(Frame frame, glm::mat4 transform, std::span<const Transform> local) const {
+    auto palette = frame.joints.subspan(firstJoint, skeleton.size());
+    modelMatrices(skeleton, local, palette);
+    for (size_t i = 0; i < skeleton.size(); ++i) palette[i] *= skeleton[i].inverseBind;
+    for (size_t i = 0; i < objectCount; ++i) frame.objects.at(firstObject + i).transform = transform;
 }
 } // namespace tatara

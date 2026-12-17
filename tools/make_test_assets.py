@@ -97,10 +97,12 @@ def box(name, pos, size, mat=None):
     return obj
 
 
-def export(name):
-    path = OUT / (name + ".glb")
+def export(name, folder=OUT):
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (name + ".glb")
     bpy.ops.export_scene.gltf(filepath=str(path), export_format="GLB", export_yup=True,
-                              export_tangents=True, export_vertex_color="ACTIVE", export_cameras=False)
+                              export_tangents=True, export_vertex_color="ACTIVE", export_cameras=False,
+                              export_attributes=True)
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete()
     raw = path.read_bytes()
@@ -111,6 +113,7 @@ def export(name):
         assert mat["occlusionTexture"]["index"] == pbr["metallicRoughnessTexture"]["index"]
     if name == "card":
         assert doc["materials"][0]["alphaMode"] == "MASK" and doc["materials"][0]["doubleSided"]
+        assert "_WIND" in doc["meshes"][0]["primitives"][0]["attributes"]
     if name == "beacon":
         assert any("emissiveTexture" in m for m in doc["materials"])
 
@@ -138,9 +141,9 @@ def geometry(folder):
     card = bpy.context.object
     card.name = "Card"
     card.data.materials.append(material("stencil", png(folder, "stencil", 256, mask), flat, matte, cutout=True))
-    wind = card.data.color_attributes.new(name="Wind", type="FLOAT_COLOR", domain="POINT")
+    wind = card.data.attributes.new(name="_WIND", type="FLOAT2", domain="POINT")
     for vertex, entry in zip(card.data.vertices, wind.data):
-        entry.color = (float(vertex.co.z > 0), .25, 0, 1)
+        entry.vector = (float(vertex.co.z > 0), .25)
     export("card")
 
     bump = png(folder, "ribbed", 64, ridges, True)

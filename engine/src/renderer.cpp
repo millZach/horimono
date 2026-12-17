@@ -75,6 +75,7 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
         programs.image(Binding::textures, *world.textures[i], i);
     programs.sampler(Binding::sampler, world.sampler);
     shadowPass = programs.compute("shadowCS");
+    if (options_.referenceShadowSamples) shadowRefPass = programs.compute("shadowRefCS");
     indirectPass = programs.compute("indirectCS");
     reconstructPass = programs.compute("reconstructCS");
     reflectionPass = programs.compute("reflectionCS");
@@ -196,7 +197,30 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     }
     graph->add("Lighting", std::move(lightUses), [this](auto cmd) { dispatch(cmd, lightPass); });
     graph->add("Sun shadows", rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}}),
-        [this](auto cmd) { dispatch(cmd, shadowPass); });
+        [this](auto cmd) {
+            if (!options_.referenceShadowSamples) {
+                dispatch(cmd, shadowPass);
+                return;
+            }
+            const uint32_t total = options_.referenceShadowSamples;
+            constexpr uint32_t chunk = 256;
+            for (uint32_t first = 0; first < total; first += chunk) {
+                if (first > 0) {
+                    auto barrier = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+                    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+                    dep.memoryBarrierCount = 1;
+                    dep.pMemoryBarriers = &barrier;
+                    vkCmdPipelineBarrier2(cmd, &dep);
+                }
+                const uint32_t push[4]{total, options_.referenceShadowSeed, first, std::min(chunk, total - first)};
+                vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(push), push);
+                dispatch(cmd, shadowRefPass);
+            }
+        });
     graph->add("Indirect", rayInputs({{"Sky", Access::buffer}, {"Motion", Access::sample},
         {"Previous indirect", Access::sample}, {"Bounce", Access::storage}}),
         [this](auto cmd) { dispatch(cmd, indirectPass, 2); });

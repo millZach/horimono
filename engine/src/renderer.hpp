@@ -33,7 +33,7 @@ private:
     Acceleration acceleration;
     Programs programs;
     std::unique_ptr<Overlay> inspector;
-    VkPipeline skinPass{}, surfacePass{}, maskedPass{}, shadowPass{};
+    VkPipeline skinPass{}, surfacePass{}, maskedPass{}, shadowPass{}, shadowRefPass{};
     VkPipeline indirectPass{}, reconstructPass{}, reflectionPass{};
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};

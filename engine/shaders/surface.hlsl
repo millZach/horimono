@@ -19,6 +19,9 @@ Varyings surfaceVS(uint id : SV_VertexID) {
     float4 p = float4(v.position, 1);
     Varyings o;
     o.position = mul(frame.vp, mul(obj.transform, p));
+#ifdef TATARA_COOKED
+    if (obj.range.w != 0xffffffffu) p = previousPositions[id - obj.range.w];
+#endif
     o.previous = mul(frame.previousVP, mul(obj.previous, p));
     o.normal = v.normal;
     o.tangent = v.tangent;

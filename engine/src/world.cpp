@@ -8,6 +8,13 @@ static_assert(sizeof(Vertex) == 64 && offsetof(Vertex, tangent) == 32);
 static_assert(sizeof(Material) == 80 && offsetof(Material, albedoMap) == 32 && offsetof(Material, emission) == 48);
 static_assert(sizeof(ObjectData) == 144);
 
+struct SkinVertex {
+    Vertex rest;
+    glm::vec4 weights;
+    uint32_t joints, firstJoint, outputVertex, padding{};
+};
+static_assert(sizeof(SkinVertex) == 96);
+
 World::~World() {
     vkDestroySampler(gpu_.device, sampler, nullptr);
 }
@@ -16,6 +23,7 @@ void World::load(Scene& scene) {
     uploadTextures(scene);
     scene.texturePixels = std::vector<uint32_t>{};
     uint32_t pointCount = 0, indexCount = 0;
+    std::vector<SkinVertex> skin;
     for (const auto& mesh : scene.meshes) {
         MeshRange part;
         part.firstIndex = indexCount;
@@ -23,9 +31,26 @@ void World::load(Scene& scene) {
         part.firstVertex = pointCount;
         part.indexCount = static_cast<uint32_t>(mesh.indices.size());
         part.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
+        if (!mesh.influences.empty()) {
+            if (mesh.influences.size() != mesh.vertices.size() || scene.joints.empty())
+                throw std::logic_error("Incomplete vertex skin");
+            part.staticBefore = part.firstVertex - static_cast<uint32_t>(skin.size());
+            for (uint32_t i = 0; i < part.vertexCount; ++i) {
+                const auto& influence = mesh.influences[i];
+                skin.push_back({mesh.vertices[i], influence.weights, influence.joints, mesh.firstJoint,
+                                part.firstVertex + i});
+            }
+        }
         ranges.push_back(part);
         pointCount += part.vertexCount;
         indexCount += part.indexCount;
+    }
+
+    if (!skin.empty()) {
+        skinCount = static_cast<uint32_t>(skin.size());
+        bindPose.upload(gpu_, std::as_bytes(std::span(skin)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        previousPositions.create(gpu_, skin.size() * sizeof(glm::vec4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        palette.create(gpu_, scene.joints.size() * sizeof(glm::mat4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
     }
 
     // Upload each mesh once, however many placements refer to it.
@@ -40,6 +65,7 @@ void World::load(Scene& scene) {
         elements.write(mesh.indices.data(), part.indexCount * sizeof(uint32_t), part.firstIndex * sizeof(uint32_t));
         mesh.vertices = std::vector<Vertex>{};
         mesh.indices = std::vector<uint32_t>{};
+        mesh.influences = std::vector<Influences>{};
     }
     const VkBufferUsageFlags geometry = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
@@ -62,7 +88,7 @@ uint32_t World::update(const Scene& scene) {
     objects = triangles = 0;
     for (const auto& object : scene.objects) {
         const auto& part = ranges.at(object.mesh);
-        draws.push_back({object.transform, object.previous, part.firstIndex, part.indexCount, object.mesh});
+        draws.push_back({object.transform, object.previous, part.firstIndex, part.indexCount, object.mesh, part.staticBefore});
         objects += scene.meshes[object.mesh].objectCount;
         triangles += part.indexCount / 3;
     }
@@ -82,6 +108,7 @@ uint32_t World::update(const Scene& scene) {
             throw std::logic_error("Material texture index out of bounds");
     }
     materials.write(scene.materials.data(), sizeof(Material) * scene.materials.size());
+    if (skinCount) palette.write(scene.joints.data(), scene.joints.size() * sizeof(glm::mat4));
     return capacity;
 }
 

@@ -10,7 +10,7 @@ enum class Binding : uint32_t {
     depth, albedo, normal, motion, hdrWrite, hdr,
     scene, shadowWrite, shadow, ambientWrite, ambient, reflectionWrite, reflection,
     history, resolvedWrite, resolved, font, optics, bloomWrite, bloom, picture,
-    reflectionMotionWrite, reflectionMotion, sky, emission, count
+    reflectionMotionWrite, reflectionMotion, sky, emission, bindPose, palette, previousPositions, count
 };
 
 class Programs {

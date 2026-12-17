@@ -132,6 +132,21 @@ class Cooker(unittest.TestCase):
         path.write_bytes(path.read_bytes()[:15])
         self.assertIn("Built 0 meshes, 0 textures, 1 clips", self.cook())
 
+    def test_assembled_scene_uses_nested_models_and_ignores_placement_fragments(self):
+        shutil.copytree(FIXTURES / "world", self.source / "world")
+        export = self.source / "world/test/playground/export"
+        (export / "group").mkdir()
+        (export / "course.glb").rename(export / "group/course.glb")
+        (export / "group.scene.json").write_text('{"placements":[]}')
+        path = export / "playground.scene.json"
+        doc = json.loads(path.read_text())
+        doc["assets"]["course"] = "group/course.glb"
+        path.write_text(json.dumps(doc))
+        self.assertIn("playground: 1 placements", self.cook())
+        doc["assets"]["course"] = "../course.glb"
+        path.write_text(json.dumps(doc))
+        self.cook("course", "local GLB")
+
     def test_missing_root(self):
         def rename(doc, _):
             next(n for n in doc["nodes"] if n["name"] == "root")["name"] = "origin"

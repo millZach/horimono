@@ -9,7 +9,7 @@ namespace tatara {
 // its unique writer, regardless of the order passes were registered in.
 enum class Access {
     undefined, sample, storage, color, depth, copyFrom, copyTo, present,
-    buffer, build, query, readback, hostRead
+    buffer, bufferWrite, build, query, readback, hostRead
 };
 bool writes(Access access);
 

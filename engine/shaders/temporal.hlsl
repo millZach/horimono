@@ -64,10 +64,15 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         float4 prev = mul(frame.previousVP, float4(direction, 0));
         motion.xy = .5 * prev.xy / max(.001, prev.w) + .5 - (uv - frame.jitter.xy);
     }
-    bool polished = reflectionMap[pixel].a > 0;
+    float reflected = reflectionMap[pixel].a;
+    bool polished = reflected > 0;
     if (polished) {
         uint packed = reflectionMotion[pixel];
         motion.xy = f16tof32(uint2(packed, packed >> 16));
+        // Include the reflected path in the history depth. A stationary
+        // mirror can reveal a different surface at a stationary pixel.
+        current.a += reflected;
+        motion.z += reflected;
     }
     float2 prevUV = uv + motion.xy;
     if ((frame.controls.y & Effect::filter) == 0 || frame.controls.w == 0 || any(prevUV <= 0) || any(prevUV >= 1)) {
@@ -110,7 +115,11 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     prior = clamp(prior, low, high);
     float weight = max(1.0 / (frame.controls.x + 1), lerp(.042, .19, moving));
     float tolerance = .025 * max(1, motion.z);
-    if (travel > .035 && abs(history.w - motion.z) > tolerance) {
+    // A stationary pixel can have been covered by a moving foreground
+    // object. In that case its own velocity says nothing about visibility.
+    if (travel <= .035 && abs(history.w - motion.z) > tolerance) {
+        weight = 1;
+    } else if (travel > .035 && abs(history.w - motion.z) > tolerance) {
         // Bilinear depth straddles silhouettes. Only treat the surface as
         // newly revealed if none of the four underlying samples match.
         float4 depths = lastFrame.GatherAlpha(repeatSampler, historyUV);

@@ -133,13 +133,22 @@ Scene loadScene(const std::filesystem::path& path) {
     }
 }
 
+static cooked::RigFiles rigFiles(const std::filesystem::path& path) {
+    cooked::Reader input(path);
+    cooked::RigFiles files;
+    cooked::rig(input, files);
+    input.finish();
+    require(!files.models.empty(), "Empty rig");
+    return files;
+}
+
+std::vector<std::string> clipNames(const std::filesystem::path& path) {
+    return rigFiles(path).clips;
+}
+
 Rig loadRig(Scene& scene, const std::filesystem::path& path) {
     try {
-        cooked::Reader input(path);
-        cooked::RigFiles files;
-        cooked::rig(input, files);
-        input.finish();
-        require(!files.models.empty(), "Empty rig");
+        auto files = rigFiles(path);
         Loader loader{path.parent_path(), scene, {}};
         Rig rig;
         rig.firstObject = scene.objects.size();

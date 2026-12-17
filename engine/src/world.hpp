@@ -7,13 +7,15 @@
 namespace tatara {
 struct MeshRange {
     uint32_t firstIndex{}, indexCount{}, firstVertex{}, vertexCount{};
+    // Rigid vertices omitted from the compact previous-position buffer.
+    uint32_t staticBefore = UINT32_MAX;
     bool masked{};
 };
 
 struct ObjectData {
     glm::mat4 transform{1};
     glm::mat4 previous{1};
-    uint32_t firstIndex{}, indexCount{}, mesh{}, padding{};
+    uint32_t firstIndex{}, indexCount{}, mesh{}, staticBefore{};
 };
 
 class World {
@@ -27,6 +29,8 @@ public:
     uint32_t update(const Scene& scene);
 
     Buffer vertices, indices, materials, instances, sky;
+    Buffer bindPose, palette, previousPositions;
+    uint32_t skinCount{};
     std::vector<MeshRange> ranges;
     std::vector<ObjectData> draws;
     std::vector<std::unique_ptr<Image>> textures;

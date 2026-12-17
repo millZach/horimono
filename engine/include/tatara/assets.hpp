@@ -28,5 +28,7 @@ struct Rig {
     size_t firstObject{}, objectCount{}, firstJoint{};
     void pose(Frame frame, glm::mat4 transform, std::span<const Transform> local) const;
 };
+// Inspect available motions without appending the rig to the scene.
+std::vector<std::string> clipNames(const std::filesystem::path& path);
 Rig loadRig(Scene& scene, const std::filesystem::path& path);
 } // namespace tatara

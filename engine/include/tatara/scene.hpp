@@ -1,5 +1,6 @@
 #pragma once
 #include <tatara/camera.hpp>
+#include <tatara/input.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +76,7 @@ struct Frame {
     std::vector<Object>& objects;
     std::span<Material> materials;
     std::span<glm::mat4> joints;
+    Input input;
 };
 
 struct Light {
@@ -144,12 +146,13 @@ struct Scene {
     // Empty uses the default sky. Supply a custom constant buffer and sky shaders together.
     std::vector<std::byte> sky;
     std::function<Camera(float)> camera;
+    bool followCamera{};
     std::function<void(Frame)> update;
 
-    void advance(float dt, float seconds) {
+    void advance(float dt, float seconds, Input input = {}) {
         if (!update) return;
         for (auto& object : objects) object.previous = object.transform;
-        update({dt, seconds, objects, materials, joints});
+        update({dt, seconds, objects, materials, joints, input});
     }
 };
 } // namespace tatara

@@ -7,7 +7,8 @@
 namespace tatara {
 bool writes(Access access) {
     return access == Access::storage || access == Access::color || access == Access::depth ||
-           access == Access::copyTo || access == Access::build || access == Access::readback;
+           access == Access::copyTo || access == Access::build || access == Access::readback ||
+           access == Access::bufferWrite;
 }
 
 void RenderGraph::input(std::string name, Access state) {

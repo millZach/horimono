@@ -101,13 +101,16 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
     Gpu gpu;
     gpu.open(nullptr, options.validate, validation);
     Renderer renderer(gpu, scene, options);
+    Navigation navigation{scene.camera(0)};
     std::vector<FrameTime> samples;
     if (!options.timings.empty()) samples.reserve(options.frames);
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     for (uint32_t i = 0; i < options.warmup + options.frames; ++i) {
         const float seconds = (static_cast<float>(i) - static_cast<float>(options.warmup)) / 60.f;
-        renderer.draw(scene.camera(seconds), seconds, nullptr, i + 1 == options.warmup + options.frames);
+        auto input = options.script && i >= options.warmup ? options.script(i - options.warmup) : Input{};
+        auto camera = navigation.advance(scene, input, 1.f / 60, seconds, false);
+        renderer.draw(camera, nullptr, i + 1 == options.warmup + options.frames);
         validation.check();
         if (!options.timings.empty() && i >= options.warmup) {
             samples.push_back(renderer.timing);
@@ -135,7 +138,7 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
     Swapchain target(gpu);
     Renderer renderer(gpu, scene, options);
     Flight flight;
-    Camera camera = scene.camera(0);
+    Navigation navigation{scene.camera(0)};
     require(SDL_SetWindowRelativeMouseMode(window, true));
     auto start = SDL_GetTicksNS();
     auto last = start;
@@ -167,8 +170,8 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
         auto seconds = static_cast<float>(now - start) * 1e-9f;
         float dt = static_cast<float>(now - last) * 1e-9f;
         last = now;
-        flight.update(camera, renderer.settings.hours, dt);
-        renderer.draw(camera, seconds, &target, false, dt);
+        auto camera = navigation.advance(scene, flight.read(renderer.settings.hours, dt), dt, seconds, true);
+        renderer.draw(camera, &target, false, dt);
         target.present();
         validation.check();
         if (options.testWindow) test.presented(window, target);

@@ -51,7 +51,13 @@ struct Surface {
 #endif
 };
 [[vk::binding(0)]] ConstantBuffer<Frame> frame;
+#ifdef TATARA_SKIN_WRITE
+[[vk::binding(1)]] RWStructuredBuffer<Vertex> vertices;
+[[vk::binding(34)]] RWStructuredBuffer<float4> previousPositions;
+#else
 [[vk::binding(1)]] StructuredBuffer<Vertex> vertices;
+[[vk::binding(34)]] StructuredBuffer<float4> previousPositions;
+#endif
 [[vk::binding(2)]] StructuredBuffer<uint> indices;
 [[vk::binding(3)]] StructuredBuffer<Object> objects;
 [[vk::binding(4)]] StructuredBuffer<Material> materials;

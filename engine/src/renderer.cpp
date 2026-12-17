@@ -64,6 +64,14 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     programs.create(world);
     programs.buffer(Binding::frame, frame);
     programs.buffer(Binding::vertices, world.vertices);
+    if (world.skinCount) {
+        programs.buffer(Binding::bindPose, world.bindPose);
+        programs.buffer(Binding::palette, world.palette);
+        skinPass = programs.compute("skinCS");
+    }
+    // The cooked shader also runs on fully rigid scenes. It skips this
+    // binding for static meshes, but the descriptor must still be valid.
+    programs.buffer(Binding::previousPositions, world.skinCount ? world.previousPositions : world.vertices);
     programs.buffer(Binding::indices, world.indices);
     programs.buffer(Binding::materials, world.materials);
     programs.buffer(Binding::sky, world.sky);
@@ -98,7 +106,17 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     }
     graph->input("History", Access::undefined);
     graph->input("Camera", Access::buffer);
-    graph->input("Geometry", Access::buffer);
+    if (world.skinCount) {
+        graph->input("Bind pose", Access::buffer);
+        graph->input("Joints", Access::buffer);
+        graph->add("Skinning", {{"Camera", Access::buffer}, {"Bind pose", Access::buffer},
+                                {"Joints", Access::buffer}, {"Geometry", Access::bufferWrite}},
+            [this](auto cmd) {
+                programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skinPass);
+                vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(world.skinCount), &world.skinCount);
+                vkCmdDispatch(cmd, (world.skinCount + 63) / 64, 1, 1);
+            });
+    } else graph->input("Geometry", Access::buffer);
     graph->input("Objects", Access::buffer);
     graph->input("Materials", Access::buffer);
     graph->input("Sky", Access::buffer);
@@ -306,7 +324,7 @@ void Renderer::readback(VkCommandBuffer cmd) {
                            pixels.handle, 1, &copy);
 }
 
-void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels, float dt) {
+void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, float dt) {
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     VkExtent2D output = target ? target->extent : VkExtent2D{options_.width, options_.height};
@@ -335,7 +353,6 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     programs.image(Binding::resolvedWrite, current);
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
-    scene_.advance(dt, seconds);
     if (auto capacity = world.update(scene_)) {
         acceleration.reserve(capacity);
         programs.buffer(Binding::objects, world.instances);

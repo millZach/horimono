@@ -22,7 +22,7 @@ private:
         VkAccelerationStructureGeometryKHR geometry{};
         VkAccelerationStructureBuildGeometryInfoKHR build{};
         VkAccelerationStructureBuildRangeInfoKHR range{};
-        VkDeviceSize allocate(Gpu& gpu, VkAccelerationStructureTypeKHR type, uint32_t count);
+        VkDeviceSize allocate(Gpu& gpu, VkAccelerationStructureTypeKHR type, uint32_t count, bool update);
         void record(VkCommandBuffer cmd, VkDeviceAddress scratch, bool refit);
     };
     VkDeviceAddress aligned(const Buffer& buffer) const;
@@ -31,7 +31,7 @@ private:
     std::vector<std::unique_ptr<Structure>> bottoms;
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     Buffer instanceData, scratch;
-    VkDeviceSize alignment{};
+    VkDeviceSize alignment{}, refitBytes{};
     bool built = false;
 };
 } // namespace tatara

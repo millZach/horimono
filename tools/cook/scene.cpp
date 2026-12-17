@@ -68,8 +68,12 @@ void Cache::scene(const fs::path& path) {
     size_t textureTotal = 0;
     for (const auto& [id, filename] : source.at("assets").items()) {
         auto input = fs::path(filename.get<std::string>());
-        require(input == input.filename() && input.extension() == ".glb", id + " must name a local GLB");
+        require(!input.has_root_path() && input.extension() == ".glb" &&
+                std::ranges::find(input, "..") == input.end(), id + " must name a local GLB");
         try {
+            auto relative = fs::weakly_canonical(path.parent_path() / input).lexically_relative(
+                fs::weakly_canonical(path.parent_path()));
+            require(!relative.empty() && *relative.begin() != "..", "Model leaves the export folder");
             Model model;
             auto key = asset(path.parent_path() / input, model);
             require(model.triangles() <= triangleLimit, "Asset exceeds triangle budget");
@@ -119,6 +123,13 @@ std::vector<fs::path> directories(const fs::path& folder) {
 void Cache::folderTree(const fs::path& path) {
     std::vector<fs::path> scenes;
     auto findScenes = [&](const fs::path& dir) {
+        // A place can also contain partial scene files for the artists'
+        // individual groups. Only the assembled place is a playable scene.
+        const auto assembled = dir / (dir.parent_path().filename().string() + ".scene.json");
+        if (dir.filename() == "export" && fs::is_regular_file(assembled)) {
+            scenes.push_back(assembled);
+            return;
+        }
         for (const auto& entry : fs::directory_iterator(dir))
             if (entry.is_regular_file() && entry.path().filename().string().ends_with(".scene.json"))
                 scenes.push_back(entry.path());

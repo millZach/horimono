@@ -37,41 +37,78 @@ void Flight::event(const SDL_Event& e, bool mouseLook) {
     }
     if (e.type == SDL_EVENT_MOUSE_MOTION && mouseLook)
         mouse += glm::vec2(e.motion.xrel, e.motion.yrel);
-    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) mouse = {};
+    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && mouseLook && e.button.button == SDL_BUTTON_RIGHT)
+        alternate = true;
+    if ((e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_RIGHT) || !mouseLook)
+        alternate = false;
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        mouse = {};
+        keys.fill(false);
+        pressed = alternate = toggle = false;
+    }
+    if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP)
+        keys[e.key.scancode] = e.type == SDL_EVENT_KEY_DOWN;
+    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.which == controller() &&
+        e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) pressed = true;
     if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+        if (e.key.scancode == SDL_SCANCODE_F2) toggle = true;
+        if (e.key.scancode == SDL_SCANCODE_SPACE) pressed = true;
         if (e.key.scancode == SDL_SCANCODE_LEFTBRACKET) timeStep -= .25f;
         if (e.key.scancode == SDL_SCANCODE_RIGHTBRACKET) timeStep += .25f;
     }
 }
 
-void Flight::update(Camera& camera, float& hours, float dt) {
+Input Flight::read(float& hours, float dt) {
     dt = std::clamp(dt, 0.f, .05f);
-    auto keys = SDL_GetKeyboardState(nullptr);
     auto axis = [&](SDL_Scancode positive, SDL_Scancode negative) {
         return static_cast<float>(keys[positive]) - static_cast<float>(keys[negative]);
     };
-    glm::vec3 move{axis(SDL_SCANCODE_D, SDL_SCANCODE_A), axis(SDL_SCANCODE_E, SDL_SCANCODE_Q),
-                   axis(SDL_SCANCODE_W, SDL_SCANCODE_S)};
-    glm::vec2 look = mouse * .0021f;
+    Input input;
+    input.move = {axis(SDL_SCANCODE_D, SDL_SCANCODE_A), axis(SDL_SCANCODE_W, SDL_SCANCODE_S)};
+    input.digital = input.move != glm::vec2(0);
+    input.vertical = axis(SDL_SCANCODE_E, SDL_SCANCODE_Q);
+    input.look = mouse * .0021f;
+    input.flyFast = input.fast = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+    input.primary = pressed || keys[SDL_SCANCODE_SPACE];
+    input.secondary = alternate;
+    input.toggleCamera = toggle;
     mouse = {};
-    bool fast = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+    toggle = pressed = false;
     if (pad && SDL_GamepadConnected(pad)) {
         auto value = [&](SDL_GamepadAxis a) { return SDL_GetGamepadAxis(pad, a) / 32767.f; };
-        auto left = stick(value(SDL_GAMEPAD_AXIS_LEFTX), -value(SDL_GAMEPAD_AXIS_LEFTY));
-        auto right = stick(value(SDL_GAMEPAD_AXIS_RIGHTX), value(SDL_GAMEPAD_AXIS_RIGHTY));
-        move += glm::vec3(left.x, value(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) - value(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), left.y);
-        look += right * (2.32f * dt);
-        fast |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+        input.move += stick(value(SDL_GAMEPAD_AXIS_LEFTX), -value(SDL_GAMEPAD_AXIS_LEFTY));
+        input.look += stick(value(SDL_GAMEPAD_AXIS_RIGHTX), value(SDL_GAMEPAD_AXIS_RIGHTY)) * (2.32f * dt);
+        float right = value(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), left = value(SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+        input.vertical += right - left;
+        input.flyFast |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+        input.fast |= right > .5f;
+        input.primary |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_SOUTH);
+        input.secondary |= left > .5f;
     }
-    camera.yaw += look.x;
-    camera.pitch = std::clamp(camera.pitch - look.y, -1.548f, 1.548f);
+    input.move /= std::max(1.f, glm::length(input.move));
+    float change = timeStep != 0 ? timeStep : 2.35f * dt * axis(SDL_SCANCODE_RIGHTBRACKET, SDL_SCANCODE_LEFTBRACKET);
+    if (change != 0) hours = std::fmod(hours + change + 24, 24.f);
+    timeStep = 0;
+    return input;
+}
+
+void Flight::fly(Camera& camera, const Input& input, float dt) {
+    camera.yaw += input.look.x;
+    camera.pitch = std::clamp(camera.pitch - input.look.y, -1.548f, 1.548f);
     auto forward = camera.forward();
     const glm::vec3 up{0,1,0};
     auto right = glm::normalize(glm::cross(forward, up));
-    auto direction = right * move.x + up * move.y + forward * move.z;
-    camera.eye += direction * ((fast ? 13.f : 4.1f) * dt / std::max(1.f, glm::length(direction)));
-    float change = timeStep + 2.35f * dt * axis(SDL_SCANCODE_RIGHTBRACKET, SDL_SCANCODE_LEFTBRACKET);
-    if (change != 0) hours = std::fmod(hours + change + 24, 24.f);
-    timeStep = 0;
+    auto direction = right * input.move.x + up * input.vertical + forward * input.move.y;
+    float distance = (input.flyFast ? 13.f : 4.1f) * std::clamp(dt, 0.f, .05f);
+    camera.eye += direction * (distance / std::max(1.f, glm::length(direction)));
+}
+
+Camera Navigation::advance(Scene& scene, Input input, float dt, float seconds, bool windowed) {
+    if (scene.followCamera && input.toggleCamera) detached = !detached;
+    const bool flying = detached || (!scene.followCamera && windowed);
+    scene.advance(dt, seconds, flying ? Input{} : input);
+    if (flying) Flight::fly(camera, input, dt);
+    else camera = scene.camera(seconds);
+    return camera;
 }
 } // namespace tatara

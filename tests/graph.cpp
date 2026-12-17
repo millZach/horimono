@@ -4,6 +4,20 @@
 
 using namespace tatara;
 
+TEST_CASE("posed geometry feeds the surface pass and acceleration build before any ray query") {
+    RenderGraph g;
+    g.add("Rays", {{"scene", Access::query}, {"depth", Access::sample}, {"color", Access::storage}});
+    g.add("Surfaces", {{"vertices", Access::buffer}, {"depth", Access::depth}});
+    g.add("Refit", {{"vertices", Access::buffer}, {"scene", Access::build}});
+    g.add("Skin", {{"vertices", Access::bufferWrite}});
+    auto plan = g.compile("Rays");
+    REQUIRE(plan.steps.size() == 4);
+    CHECK(g.pass(plan.steps.front().pass).name == "Skin");
+    CHECK(g.pass(plan.steps.back().pass).name == "Rays");
+    CHECK(plan.steps[1].transitions.front().before == Access::bufferWrite);
+    CHECK(plan.steps[1].transitions.front().after == Access::buffer);
+}
+
 TEST_CASE("plan the live subgraph with a shared input before either reader") {
     RenderGraph g;
     g.input("camera", Access::buffer);

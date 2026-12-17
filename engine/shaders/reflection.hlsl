@@ -20,6 +20,14 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     float3 w = float3(1 - bary.x - bary.y, bary.x, bary.y);
     float4 local = float4(a.position*w.x + b.position*w.y + c.position*w.z, 1);
     previousDelta = mul(obj.previous - obj.transform, local).xyz;
+#ifdef TATARA_COOKED
+    if (obj.range.w != 0xffffffffu) {
+        float4 old = previousPositions[indices[start] - obj.range.w] * w.x
+                   + previousPositions[indices[start+1] - obj.range.w] * w.y
+                   + previousPositions[indices[start+2] - obj.range.w] * w.z;
+        previousDelta = mul(obj.previous, old).xyz - mul(obj.transform, local).xyz;
+    }
+#endif
     float2 uv = a.uv*w.x + b.uv*w.y + c.uv*w.z;
     float3 tint = unpackTint(a.tint)*w.x + unpackTint(b.tint)*w.y + unpackTint(c.tint)*w.z;
     float3 n = a.normal*w.x + b.normal*w.y + c.normal*w.z;
@@ -111,5 +119,7 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
         uint2 bits = f32tof16(velocity);
         reflectionMotionOut[pixel] = bits.x | (bits.y << 16);
     }
-    reflectionOut[pixel] = float4(min(color, 8), polished ? 1 : 0);
+    // Positive alpha identifies a mirror and carries the distance behind
+    // the plane. The mirror itself stays put when a reflected limb moves.
+    reflectionOut[pixel] = float4(min(color, 8), polished ? distance : 0);
 }

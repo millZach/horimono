@@ -2,18 +2,32 @@
 #include <algorithm>
 
 namespace tatara {
+namespace {
+// Consecutive builds share scratch storage and the top level reads the
+// updated bottom levels. Both dependencies must be visible before reuse.
+void afterBuild(VkCommandBuffer cmd) {
+    auto barrier = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+    barrier.srcStageMask = barrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    barrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+} // namespace
 Acceleration::~Acceleration() {
     vkDestroyAccelerationStructureKHR(gpu_.device, top.handle, nullptr);
     for (auto& s : bottoms) vkDestroyAccelerationStructureKHR(gpu_.device, s->handle, nullptr);
 }
 
-VkDeviceSize Acceleration::Structure::allocate(Gpu& gpu, VkAccelerationStructureTypeKHR type, uint32_t count) {
+VkDeviceSize Acceleration::Structure::allocate(Gpu& gpu, VkAccelerationStructureTypeKHR type, uint32_t count,
+                                                bool update) {
     range.primitiveCount = count;
     build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     build.type = type;
     build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-    if (type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
-        build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    if (update) build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
     build.geometryCount = 1;
     build.pGeometries = &geometry;
     auto sizes = vkInfo<VkAccelerationStructureBuildSizesInfoKHR>(
@@ -52,7 +66,7 @@ void Acceleration::create(const World& world) {
     alignment = limits.minAccelerationStructureScratchOffsetAlignment;
     constexpr VkBufferUsageFlags work = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
-    // One immutable BLAS per rigid batch. Raster and trace share the same
+    // One BLAS per batch, updatable only on skinned geometry. Raster and trace share the same
     // vertex/index buffers, so a hit's primitive ID identifies its material.
     VkDeviceSize largest{};
     for (auto& draw : world.ranges) {
@@ -68,21 +82,17 @@ void Acceleration::create(const World& world) {
         triangles.maxVertex = draw.firstVertex + draw.vertexCount - 1;
         triangles.indexType = VK_INDEX_TYPE_UINT32;
         triangles.indexData.deviceAddress = world.indices.address() + draw.firstIndex * sizeof(uint32_t);
-        largest = std::max(largest, s.allocate(gpu_, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, draw.indexCount/3));
+        const bool skinned = draw.staticBefore != UINT32_MAX;
+        auto size = s.allocate(gpu_, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, draw.indexCount/3, skinned);
+        largest = std::max(largest, size);
+        if (skinned) refitBytes = std::max(refitBytes, size);
     }
     Buffer temporary;
     temporary.create(gpu_, largest + alignment, work);
     auto cmd = gpu_.begin();
     for (auto& s : bottoms) {
         s->record(cmd, aligned(temporary), false);
-        auto barrier = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
-        barrier.srcStageMask = barrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-        barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-        barrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-        auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-        dep.memoryBarrierCount = 1;
-        dep.pMemoryBarriers = &barrier;
-        vkCmdPipelineBarrier2(cmd, &dep);
+        afterBuild(cmd);
     }
     gpu_.finish();
 
@@ -109,12 +119,19 @@ void Acceleration::reserve(uint32_t capacity) {
     auto& data = top.geometry.geometry.instances;
     data.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
     data.data.deviceAddress = instanceData.address();
-    auto bytes = top.allocate(gpu_, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, capacity);
+    auto bytes = top.allocate(gpu_, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, capacity, true);
     constexpr VkBufferUsageFlags work = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    scratch.create(gpu_, bytes + alignment, work);
+    scratch.create(gpu_, std::max(bytes, refitBytes) + alignment, work);
 }
 
 void Acceleration::update(VkCommandBuffer cmd, const World& world) {
+    if (refitBytes) {
+        for (size_t i = 0; i < bottoms.size(); ++i) {
+            if (world.ranges[i].staticBefore == UINT32_MAX) continue;
+            bottoms[i]->record(cmd, aligned(scratch), true);
+            afterBuild(cmd);
+        }
+    }
     // The refit path requires an unchanged primitive count. A different
     // number of placements needs a fresh build, but reuses reserved storage.
     const auto count = static_cast<uint32_t>(world.draws.size());

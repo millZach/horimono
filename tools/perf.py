@@ -1,5 +1,5 @@
 # Usage: python tools/perf.py
-"""Measure the uncapped release path at both output sizes by day and night."""
+"""Measure four uncapped camera paths and check Auto against a tighter night budget."""
 import json
 import math
 import os
@@ -20,23 +20,33 @@ def distribution(values):
             ordered[math.ceil(.99 * count) - 1], ordered[-1])
 
 
-def measure(width, height, hour):
+def measure(width, height, hour, *, budget_check=False):
     size = f"{width}x{height}"
-    folder = OUT / f"{size}-{hour}"
+    camera = "wide" if budget_check else "path"
+    warmup = 0 if budget_check else 60
+    budget = 8 if budget_check else 14
+    folder = OUT / (f"{size}-{hour}" + ("-budget" if budget_check else ""))
     folder.mkdir(parents=True, exist_ok=True)
     log = folder / "timings.json"
-    print(f"\n{size} at {hour}:00, auto, all effects on, 60 warm-up + 600 measured, no frame cap", flush=True)
-    subprocess.run([EXE, "--capture", folder / "path.png", "--camera", "path",
-                    "--size", size, "--time", str(hour), "--render-scale", "auto", "--warmup", "60",
-                    "--frames", "600", "--timings", log], check=True)
+    print(f"\n{size} at {hour}:00, {camera}, auto ({budget} ms), all effects on, "
+          f"{warmup} warm-up + 600 measured, no frame cap", flush=True)
+    args = [EXE, "--capture", folder / f"{camera}.png", "--camera", camera,
+            "--size", size, "--time", str(hour), "--render-scale", "auto", "--warmup", str(warmup),
+            "--frames", "600", "--timings", log]
+    if budget_check:
+        args += ["--frame-budget", str(budget)]
+    subprocess.run(args, check=True)
     data = json.loads(log.read_text())
     frames = data["frames"]
-    if (len(frames) != 600 or data["warmup"] != 60 or data["camera"] != "path"
+    if (len(frames) != 600 or data["warmup"] != warmup or data["camera"] != camera
             or (data["width"], data["height"], data["hours"]) != (width, height, hour)
-            or data["render_scale"] != "auto" or data["frame_budget_ms"] != 14
+            or data["render_scale"] != "auto" or data["frame_budget_ms"] != budget
             or not all(data["effects"][k] for k in ("shadows", "ambient", "reflections", "filter"))
             or not all(0 < s[k] < math.inf for k in ("gpu_ms", "frame_ms", "cpu_ms") for s in frames)):
         sys.exit("Incomplete measurement")
+    if budget_check:
+        print("Checking frames 301-600 after Auto settles")
+        frames = frames[-300:]
     sizes = sorted({(s["render_width"], s["render_height"]) for s in frames})
     print(f'{data["gpu"]} / {data["driver"]} / peak {data["peak_graphics_bytes"] / 2**20:.1f} MiB')
     print("Render sizes " + ", ".join(f"{w}x{h}" for w, h in sizes))
@@ -50,8 +60,13 @@ def measure(width, height, hour):
         print(f'  {name:<14}{average:9.3f}')
     average, _, p99, slowest = distribution(s["frame_ms"] for s in frames)
     print(f"{1000 / average:.1f} fps, samples in {log}")
-    passed = average <= 13.3 and p99 <= 16.6 and slowest <= 25
-    print(("PASS" if passed else "FAIL") + " (frame mean <= 13.3, p99 <= 16.6, max <= 25 ms)")
+    if budget_check:
+        passed = average <= 8.8 and len(sizes) == 1
+        rule = "last 300 frame mean <= 8.8 ms, one render size"
+    else:
+        passed = average <= 13.3 and p99 <= 16.6 and slowest <= 25
+        rule = "frame mean <= 13.3, p99 <= 16.6, max <= 25 ms"
+    print(("PASS" if passed else "FAIL") + f" ({rule})")
     return passed
 
 
@@ -61,6 +76,8 @@ def main():
         for hour in (12, 22):
             if not measure(width, height, hour):
                 failed.append(f"{width}x{height} at {hour}:00")
+    if not measure(1920, 1080, 22, budget_check=True):
+        failed.append("1920x1080 wide at 22:00 with 8 ms budget")
     if failed:
         sys.exit("Over limit for " + ", ".join(failed))
 

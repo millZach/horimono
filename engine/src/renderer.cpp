@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <glm/gtc/constants.hpp>
+#include "daylight.hpp"
 
 namespace tatara {
 namespace {
@@ -241,20 +241,12 @@ void Renderer::parameters(const Camera& camera) {
     data.inverseVP = glm::inverse(data.vp);
     data.eyeHours = {camera.eye, settings.hours};
     const auto& env = scene_.environment;
-    float angle = (settings.hours - 12) * glm::pi<float>() / 12;
-    float altitude = std::cos(angle);
-    float day = glm::smoothstep(env.daylight.x, env.daylight.y, altitude);
-    glm::vec3 direction = glm::normalize(env.evening * std::sin(angle) + env.noon * altitude);
-    // Cosine can round just below zero at the horizon. Use the hour to
-    // select the active light at sunrise and sunset.
-    bool night = std::abs(settings.hours - 12) > 6;
-    float sun = glm::smoothstep(0.f, env.sun.fullHeight, altitude);
-    float moon = glm::smoothstep(0.f, env.moon.fullHeight, -altitude);
-    data.sun = {night ? -direction : direction, env.sun.irradiance * sun + env.moon.irradiance * moon};
-    auto tint = glm::mix(env.horizonTint, env.sun.color, glm::smoothstep(0.f, env.tintHeight, altitude));
-    data.sunTint = {glm::mix(tint, env.moon.color, moon), day};
-    data.skyLight = {glm::mix(env.skyNight, env.skyDay, day), night ? env.moon.radius : env.sun.radius};
-    data.groundLight = {glm::mix(env.groundNight, env.groundDay, day), 0};
+    const auto light = lightingAt(env, scene_.sun, settings.hours);
+    const float day = light.day;
+    data.sun = {light.direction, light.irradiance};
+    data.sunTint = {light.color, day};
+    data.skyLight = {glm::mix(env.skyNight, env.skyDay, day), light.radius};
+    data.groundLight = {glm::mix(env.groundNight, env.groundDay, day), light.reference};
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
     uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.ambient ? Effect::ambient : 0u) |

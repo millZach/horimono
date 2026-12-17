@@ -1,7 +1,6 @@
 #include "yard.hpp"
 #include "player.hpp"
 #include <tatara/assets.hpp>
-#include <glm/gtc/constants.hpp>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -80,13 +79,6 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
     if (!scene.camera) scene.camera = [view = camera(scene, options.camera)](float) { return view; };
     lightYard(scene);
     if (!timeSet) options.settings.hours = scene.sun.hour;
-    // Orient the whole time-of-day path to pass through the authored direction.
-    auto& env = scene.environment;
-    float angle = (scene.sun.hour - 12) * glm::pi<float>() / 12;
-    auto atHour = glm::normalize(env.evening * std::sin(angle) + env.noon * std::cos(angle));
-    glm::quat align(atHour, glm::normalize(scene.sun.direction));
-    env.noon = align * env.noon;
-    env.evening = align * env.evening;
     return scene;
 }
 } // namespace yard

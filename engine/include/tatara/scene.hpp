@@ -124,6 +124,14 @@ struct NamedCamera {
 struct Sun {
     float hour{};
     glm::vec3 direction{};
+    // Negative fields are absent. An authored zero is significant.
+    glm::vec3 color{-1};
+    float strength = -1, angleDegrees = -1;
+};
+
+struct Air {
+    glm::vec3 color{};
+    std::vector<glm::vec2> stops; // Metres, fraction of air colour
 };
 
 struct Scene {
@@ -139,6 +147,7 @@ struct Scene {
     std::vector<Pose> markers;
     Sun sun;
     float exposureStops = .9f;
+    Air air;
     // Generated textures can still be supplied as an uncompressed layer array.
     uint32_t textureSize{};
     std::vector<uint32_t> texturePixels;

@@ -13,7 +13,7 @@ struct Frame {
     float4 outputSize; // Window or PNG dimensions and reciprocals
     float4 jitter;    // XY subpixel offset in UV space, Z minimum current weight, W exposure multiplier
     float4 skyLight;  // Upper hemisphere irradiance, angular light radius
-    float4 groundLight;
+    float4 groundLight; // Lower hemisphere irradiance, reference-hour blend
     uint4 controls;   // Frame number, enabled effects, debug view, valid history
     float4 lights[12];    // position, inverse squared range
     float4 intensity[12]; // radiant intensity, emitter radius

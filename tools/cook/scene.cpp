@@ -24,6 +24,13 @@ glm::vec3 vector3(const Json& v) {
     return {v.at(0).get<float>(), v.at(1).get<float>(), v.at(2).get<float>()};
 }
 
+glm::vec3 color(const Json& value) {
+    auto c = vector3(value);
+    require(glm::all(glm::greaterThanEqual(c, glm::vec3(0))) && std::isfinite(glm::dot(c, c)),
+            "Expected a non-negative light color");
+    return c;
+}
+
 glm::quat rotation(const Json& q) {
     require(q.is_array() && q.size() == 4, "Expected an xyzw quaternion");
     glm::quat value{q.at(3).get<float>(), q.at(0).get<float>(), q.at(1).get<float>(), q.at(2).get<float>()};
@@ -92,11 +99,35 @@ void Cache::scene(const fs::path& path) {
     }
     auto& sun = source.at("sun");
     data.sun = {sun.at("hour").get<float>(), vector3(sun.at("direction_to_sun"))};
-    require(data.sun.hour >= 0 && data.sun.hour <= 24 && glm::length(data.sun.direction) > 0,
+    const float length = glm::length(data.sun.direction);
+    require(data.sun.hour >= 0 && data.sun.hour <= 24 && length > 0 && std::isfinite(length),
             "Invalid sun hour or direction");
+    if (sun.contains("color")) data.sun.color = color(sun.at("color"));
+    if (sun.contains("strength")) {
+        data.sun.strength = sun.at("strength").get<float>();
+        require(std::isfinite(data.sun.strength) && data.sun.strength >= 0, "Invalid sun strength");
+    }
+    if (sun.contains("angle_degrees")) {
+        data.sun.angleDegrees = sun.at("angle_degrees").get<float>();
+        require(data.sun.angleDegrees >= 0 && data.sun.angleDegrees < 180, "Invalid sun angle_degrees");
+    }
     data.exposureStops = source.value("exposure_stops", data.exposureStops);
     require(std::isfinite(std::exp2(data.exposureStops)) && std::exp2(data.exposureStops) > 0,
             "Invalid exposure_stops");
+    if (source.contains("air")) {
+        const auto& air = source.at("air");
+        data.air.color = color(air.at("color"));
+        const auto& stops = air.at("stops");
+        require(stops.is_array() && !stops.empty(), "Missing air stops");
+        for (const auto& stop : stops) {
+            require(stop.is_array() && stop.size() == 2, "Expected air stop [distance, fraction]");
+            float distance = stop.at(0).get<float>(), amount = stop.at(1).get<float>();
+            require(std::isfinite(distance) && distance >= 0 && amount >= 0 && amount <= 1 &&
+                    (data.air.stops.empty() || distance > data.air.stops.back().x),
+                    "Invalid air stop, expected increasing metres and fraction in [0, 1]");
+            data.air.stops.emplace_back(distance, amount);
+        }
+    }
 
     std::vector<Asset> assets;
     const auto root = fs::weakly_canonical(path.parent_path());

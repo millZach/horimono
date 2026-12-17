@@ -11,7 +11,7 @@
 // to the layout or the cooking rules to invalidate old content keys.
 namespace tatara::cooked {
 namespace fs = std::filesystem;
-inline constexpr uint32_t version = 3;
+inline constexpr uint32_t version = 4;
 // A new manifest or mesh layout need not invalidate compressed mip chains.
 inline constexpr uint32_t textureVersion = 2;
 static_assert(std::endian::native == std::endian::little);
@@ -64,6 +64,7 @@ struct Manifest {
     std::vector<Pose> markers;
     Sun sun;
     float exposureStops = .9f;
+    Air air;
 };
 
 // The writer implements the same scalar, array and list operations. Strings
@@ -171,5 +172,7 @@ template<class IO> void manifest(IO& io, Manifest& data) {
     io.list(data.markers, pose);
     io.scalar(data.sun);
     io.scalar(data.exposureStops);
+    io.scalar(data.air.color);
+    io.array(data.air.stops);
 }
 } // namespace tatara::cooked

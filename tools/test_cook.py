@@ -84,6 +84,23 @@ class Cooker(unittest.TestCase):
         self.update("scene", markers=[])
         self.cook("fixture.scene.json", "player-start")
 
+    def test_lighting_edits_and_invalid_stops(self):
+        self.cook()
+        scene = self.out / "fixture.scene"
+        old = scene.read_bytes()
+        sun = dict(hour=7.5, direction_to_sun=[.6, .45, .66], color=[1, .65, .4],
+                   strength=13.2, angle_degrees=.48)
+        air = dict(color=[.02, .103, .267], stops=[[0, 0], [850, .062], [9500, .65]])
+        self.update("scene", exposure_stops=-.25, sun=sun, air=air)
+        self.assertIn("Built 0 meshes, 0 textures", self.cook())
+        self.assertNotEqual(old, scene.read_bytes())
+        for field, value in (("color", [1, -1, 1]), ("strength", -1), ("angle_degrees", 180)):
+            self.update("scene", sun={**sun, field: value})
+            self.cook(field)
+        for stops in ([], [[1, 0], [1, .5]], [[1, 0], [0, .5]], [[2, 1.1]], [[-1, 0]]):
+            self.update("scene", sun=sun, air=dict(air, stops=stops))
+            self.cook("air stop")
+
     def test_largest_texture(self):
         self.cook()
         self.update("budget", largest_texture=128)

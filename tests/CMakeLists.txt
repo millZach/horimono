@@ -7,6 +7,7 @@ install(DIRECTORY "${fixtures}" DESTINATION .)
 
 add_executable(tatara_tests tests.cpp device.cpp graph.cpp flight.cpp resolution.cpp scene.cpp assets.cpp
     animation.cpp physics.cpp lighting.cpp sim.cpp)
+target_sources(tatara_tests PRIVATE hair_sim.cpp)
 target_include_directories(tatara_tests PRIVATE ../engine/src)
 target_link_libraries(tatara_tests PRIVATE tatara doctest::doctest Vulkan::Headers SDL3::SDL3)
 if(TARGET player)

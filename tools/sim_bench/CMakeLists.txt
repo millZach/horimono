@@ -50,6 +50,7 @@ add_executable(sim_bench
     bench_draw.cpp
     bench_rt.cpp
     bench_cloth.cpp)
+target_sources(sim_bench PRIVATE strip_hair.cpp)
 target_include_directories(sim_bench PRIVATE "${PROJECT_SOURCE_DIR}/engine/src")
 target_include_directories(sim_bench SYSTEM PRIVATE ${Stb_INCLUDE_DIR})
 target_compile_definitions(sim_bench PRIVATE VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)

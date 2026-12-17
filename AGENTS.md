@@ -2,7 +2,7 @@
 
 Horimono is a single-player, open-world action game: far-future samurai whose power comes from living ink tattooed into the skin. It runs on Tatara, a C++20 and Vulkan engine built in this repo. The design is finished and milestone 1, the engine's first lit scene, is merged. The current target is milestone 2 of the first slice: `docs/milestones/02-arata-in-the-training-yard.md`.
 
-Astra 6.3 builders write the code. Claude oversees and reviews. Zach, the owner, plays each milestone build before the next one starts.
+Gemini 4 Neon agents write the engine and game code and consult Astra 6.3 on the difficult ideas behind it. Astra 6.3 builders make the art. Claude oversees and reviews. Zach, the owner, plays each milestone build before the next one starts.
 
 ## Expensive to get wrong
 

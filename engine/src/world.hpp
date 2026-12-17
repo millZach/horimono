@@ -5,12 +5,19 @@
 #include <memory>
 
 namespace tatara {
+struct JointBound {
+    uint32_t joint{}; // Index into scene.joints; UINT32_MAX for rigid mesh.
+    glm::vec3 center{};
+    float radius{};
+};
+
 struct MeshRange {
     uint32_t firstIndex{}, indexCount{}, firstVertex{}, vertexCount{};
     // Rigid vertices omitted from the compact previous-position buffer.
     uint32_t staticBefore = UINT32_MAX;
     bool masked{};
     bool clear{};
+    std::vector<JointBound> clearBounds;
 };
 
 struct ObjectData {

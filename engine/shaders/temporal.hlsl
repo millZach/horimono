@@ -2,6 +2,20 @@
 [[vk::binding(12)]] Texture2D<float4> hdr;
 [[vk::binding(20)]] Texture2D<float4> lastFrame;
 [[vk::binding(21)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> resolvedOut;
+#ifdef TATARA_COOKED
+[[vk::binding(46)]] Texture2D<float4> opticsTrans;
+#endif
+
+float3 sceneHdrAt(int2 q) {
+    float3 c = hdr[q].rgb;
+#ifdef TATARA_COOKED
+    if (inClearBounds(q)) {
+        float4 o = opticsTrans[q];
+        c = o.rgb + (1.0 - o.a) * c;
+    }
+#endif
+    return c;
+}
 
 float2 withinImage(float2 uv, float2 texel) {
     return clamp(uv, .5*texel, 1-.5*texel);
@@ -56,6 +70,7 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         resolvedOut[pixel] = current;
         return;
     }
+    current.rgb = sceneHdrAt(pixel);
     float3 motion = motionMap[pixel].xyz;
     float2 uv = (pixel + .5) * frame.size.zw;
     if (current.a == 0) {
@@ -112,18 +127,43 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     float3 mean = 0, squares = 0, centeredColor = 0;
     float totalWeight = 0;
     float2 shift = frame.jitter.xy * frame.size.xy;
-    [unroll] for (int y = -1; y <= 1; ++y) {
-        [unroll] for (int x = -1; x <= 1; ++x) {
-            int2 q = clamp(pixel + int2(x,y), 0, int2(frame.size.xy) - 1);
-            float3 sampleColor = hdr[q].rgb;
-            low = min(low, sampleColor);
-            high = max(high, sampleColor);
-            float2 offset = float2(x,y) - shift;
-            float w = saturate(1 - dot(offset,offset));
-            centeredColor += sampleColor * (w*w);
-            totalWeight += w*w;
-            mean += sampleColor;
-            squares += sampleColor * sampleColor;
+#ifdef TATARA_COOKED
+    bool nearClear = frame.clearBounds.x < frame.clearBounds.z &&
+                     pixel.x + 1 >= int(frame.clearBounds.x) &&
+                     pixel.y + 1 >= int(frame.clearBounds.y) &&
+                     pixel.x - 1 < int(frame.clearBounds.z) &&
+                     pixel.y - 1 < int(frame.clearBounds.w);
+    [branch] if (nearClear) {
+        [unroll] for (int y = -1; y <= 1; ++y) {
+            [unroll] for (int x = -1; x <= 1; ++x) {
+                int2 q = clamp(pixel + int2(x,y), 0, int2(frame.size.xy) - 1);
+                float3 sampleColor = sceneHdrAt(q);
+                low = min(low, sampleColor);
+                high = max(high, sampleColor);
+                float2 offset = float2(x,y) - shift;
+                float w = saturate(1 - dot(offset,offset));
+                centeredColor += sampleColor * (w*w);
+                totalWeight += w*w;
+                mean += sampleColor;
+                squares += sampleColor * sampleColor;
+            }
+        }
+    } else
+#endif
+    {
+        [unroll] for (int y = -1; y <= 1; ++y) {
+            [unroll] for (int x = -1; x <= 1; ++x) {
+                int2 q = clamp(pixel + int2(x,y), 0, int2(frame.size.xy) - 1);
+                float3 sampleColor = hdr[q].rgb;
+                low = min(low, sampleColor);
+                high = max(high, sampleColor);
+                float2 offset = float2(x,y) - shift;
+                float w = saturate(1 - dot(offset,offset));
+                centeredColor += sampleColor * (w*w);
+                totalWeight += w*w;
+                mean += sampleColor;
+                squares += sampleColor * sampleColor;
+            }
         }
     }
     mean /= 9;
@@ -162,7 +202,15 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         // Newly exposed pixels have no temporal coverage. Reconstruct
         // their unjittered location from this frame instead.
         float2 centered = withinImage(uv + frame.jitter.xy, frame.size.zw);
-        current.rgb = lerp(current.rgb,hdr.SampleLevel(repeatSampler,centered,0).rgb,.8);
+        float3 centeredHdr = hdr.SampleLevel(repeatSampler,centered,0).rgb;
+#ifdef TATARA_COOKED
+        int2 cpx = clamp(int2(centered * frame.size.xy), 0, int2(frame.size.xy) - 1);
+        if (inClearBounds(cpx)) {
+            float4 o = opticsTrans[cpx];
+            centeredHdr = o.rgb + (1.0 - o.a) * centeredHdr;
+        }
+#endif
+        current.rgb = lerp(current.rgb,centeredHdr,.8);
     }
     weight = max(weight, frame.jitter.z);
     // Reflected objects can move independently of the reflecting surface.

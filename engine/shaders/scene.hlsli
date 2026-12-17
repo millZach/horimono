@@ -55,7 +55,8 @@ struct Surface {
 #ifdef TATARA_COOKED
     float4 glow; // RGB emissive radiance, material occlusion
     int profile;
-    float3 geoNormal;
+    float3 geoNormal, smoothNormal;
+    float scleraMask, irisFocusMask;
 #endif
 };
 [[vk::binding(0)]] ConstantBuffer<Frame> frame;
@@ -135,6 +136,32 @@ bool isSkinProfile(int profile) {
     return profile == Profile::skinFine || profile == Profile::skin;
 }
 
+bool isEyeGlobeProfile(int profile) {
+    return profile == Profile::eyeGlobe;
+}
+
+bool isScatterProfile(int profile) {
+    return isSkinProfile(profile) || isEyeGlobeProfile(profile);
+}
+
+bool inClearBounds(int2 p) {
+    return p.x >= int(frame.clearBounds.x) && p.y >= int(frame.clearBounds.y) &&
+           p.x < int(frame.clearBounds.z) && p.y < int(frame.clearBounds.w);
+}
+
+float smootherstep01(float edge0, float edge1, float x) {
+    float t = saturate((x - edge0) / (edge1 - edge0));
+    return t * t * t * (t * (t * 6 - 15) + 10);
+}
+
+void eyeGlobeMasks(float2 uv, float3 geoN, out float scleraMask, out float irisFocusMask) {
+    float r = length(uv - 0.5);
+    scleraMask = smoothstep(0.26, 0.30, r);
+    float irisAnnulus = smoothstep(0.089, 0.137, r) * (1.0 - smoothstep(0.235, 0.281, r));
+    float slope = smootherstep01(-0.285, -0.052, geoN.y);
+    irisFocusMask = irisAnnulus * slope;
+}
+
 int materialProfile(uint flags) {
     uint kind = flags & MaterialFlag::kindMask;
     if (kind == SurfaceKind::skinFine) return Profile::skinFine;
@@ -161,11 +188,26 @@ Surface loadSurface(int2 pixel) {
     s.glow = emissionMap[pixel];
     s.profile = surfaceProfile(s.emission);
     s.geoNormal = s.normal;
+    s.smoothNormal = s.normal;
+    s.scleraMask = 0;
+    s.irisFocusMask = 0;
     if (s.profile < 0) s.emission = 0;
     if (isSkinProfile(s.profile)) {
         s.geoNormal = decodeOctUnorm(float2(base.a, s.reflectance));
+        if (s.glow.b > 0.5) {
+            s.smoothNormal = decodeOct(s.glow.rg);
+            s.glow.rgb = 0;
+        } else {
+            s.smoothNormal = s.geoNormal;
+        }
         s.metallic = 0;
         s.reflectance = s.profile == Profile::skinFine ? 0.03612116 : 0.03096099;
+        s.transmission = 0;
+    } else if (isEyeGlobeProfile(s.profile)) {
+        s.scleraMask = base.a;
+        s.irisFocusMask = s.reflectance;
+        s.metallic = 0;
+        s.reflectance = 0.0192;
         s.transmission = 0;
     }
 #endif
@@ -202,6 +244,9 @@ Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, flo
     s.glow = float4(mat.emissiveColor * emissive, lerp(1, orm.r, mat.occlusionStrength));
     s.profile = materialProfile(mat.flags);
     s.geoNormal = normal;
+    s.smoothNormal = normal;
+    s.scleraMask = 0;
+    s.irisFocusMask = 0;
 #else
     s.albedo = saturate(mat.color.rgb * tint * (2 * base));
     s.roughness = clamp(mat.roughness * (2 * orm.x), 0.036, 1.0);

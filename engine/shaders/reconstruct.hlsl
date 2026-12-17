@@ -5,7 +5,7 @@
 
 // History is incident radiance at half resolution. A separate depth test
 // on each bilinear tap keeps the far side of a moving edge out of the sum.
-float3 accumulate(int2 cell, int2 pixel, float3 value, out uint age) {
+float3 accumulate(int2 cell, int2 pixel, float3 value, bool eyeGlobe, out uint age) {
     age = 0;
     if (frame.controls.w == 0 || (frame.controls.y & Effect::filter) == 0) return value;
     float3 motion = motionMap[pixel].xyz;
@@ -21,15 +21,24 @@ float3 accumulate(int2 cell, int2 pixel, float3 value, out uint age) {
     float3 total = 0;
     float weight = 0;
     float ages = 0;
-    float tolerance = max(.025, .025 * abs(motion.z));
+    float tolerance = eyeGlobe ? max(.008, .016 * abs(motion.z)) : max(.025, .025 * abs(motion.z));
     [unroll] for (int y = 0; y <= 1; ++y) {
         [unroll] for (int x = 0; x <= 1; ++x) {
             int2 q = corner + int2(x,y);
             float4 old = previousIndirect[clamp(q, 0, int2(dimensions)-1)];
             float w = (x ? f.x : 1-f.x) * (y ? f.y : 1-f.y);
             uint bits = f32tof16(old.w);
+#ifdef TATARA_COOKED
+            // Negative (skinned) half-depths store eye-globe membership in bit 3 so
+            // recessed iris history never mixes with eyelid/cheek history.
+            bool oldSkinned = (bits & 0x8000u) != 0;
+            bool oldGlobe = oldSkinned && ((bits & 8u) != 0);
+            float z = oldSkinned ? f16tof32((bits & ~15u) | 8u) : f16tof32((bits & ~7u) | 4u);
+            if (oldGlobe != eyeGlobe || abs(z - motion.z) > tolerance || old.w == 0 || any(q < 0) || any(q >= int2(dimensions))) w = 0;
+#else
             float z = f16tof32((bits & ~7u) | 4u);
             if (abs(z - motion.z) > tolerance || old.w == 0 || any(q < 0) || any(q >= int2(dimensions))) w = 0;
+#endif
             total += old.rgb * w;
             ages += (bits & 7u) * w;
             weight += w;
@@ -51,6 +60,9 @@ float3 accumulate(int2 cell, int2 pixel, float3 value, out uint age) {
 struct Tap {
     float4 light;
     float3 normal, position;
+#ifdef TATARA_COOKED
+    bool eyeGlobe;
+#endif
 };
 groupshared Tap tile[16][16];
 
@@ -58,6 +70,9 @@ float3 reconstruct(uint2 coord, Tap center) {
     float3 sum = 0;
     float weight = 0;
     float tolerance = .008 + abs(center.light.w) * .004;
+#ifdef TATARA_COOKED
+    if (center.eyeGlobe) tolerance = .0006 + abs(center.light.w) * .002;
+#endif
     [unroll] for (int y = -4; y <= 4; y += 2) {
         [unroll] for (int x = -4; x <= 4; x += 2) {
             Tap sample = tile[coord.y + y][coord.x + x];
@@ -66,6 +81,9 @@ float3 reconstruct(uint2 coord, Tap center) {
             float w = align * align;
             w = w * w * w * w * exp2(-.04 * (x*x + y*y) - plane * plane);
             if (center.light.w * sample.light.w <= 0) w = 0;
+#ifdef TATARA_COOKED
+            if (center.eyeGlobe != sample.eyeGlobe) w = 0;
+#endif
             sum += sample.light.rgb * w;
             weight += w;
         }
@@ -76,6 +94,13 @@ float3 reconstruct(uint2 coord, Tap center) {
 [numthreads(8,8,1)]
 void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThreadID) {
     int2 limit = (int2(frame.size.xy) - 1) / 2;
+#ifdef TATARA_COOKED
+    int2 grpMin = (int2(id.xy - thread.xy) - 4) * 2 - 12;
+    int2 grpMax = grpMin + 58;
+    bool grpNearEye = frame.clearBounds.x < frame.clearBounds.z &&
+                      grpMax.x >= int(frame.clearBounds.x) && grpMax.y >= int(frame.clearBounds.y) &&
+                      grpMin.x < int(frame.clearBounds.z) && grpMin.y < int(frame.clearBounds.w);
+#endif
     [unroll] for (int i = 0; i < 4; ++i) {
         int2 offset = int2(i & 1, i >> 1) * 8;
         int2 cell = clamp(int2(id.xy) + offset - 4, 0, limit);
@@ -84,6 +109,9 @@ void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThread
         tap.light = bounceMap[cell];
         tap.normal = normalMap[pixel].xyz;
         tap.position = tap.light.w == 0 ? 0 : worldPoint((pixel + .5) * frame.size.zw, depthMap[pixel]);
+#ifdef TATARA_COOKED
+        tap.eyeGlobe = grpNearEye && isEyeGlobeProfile(surfaceProfile(motionMap[pixel].w));
+#endif
         tile[thread.y + offset.y][thread.x + offset.x] = tap;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -94,10 +122,23 @@ void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThread
     if (result.w != 0 && (frame.controls.y & Effect::filter)) {
         float3 light = reconstruct(coord, center);
         uint age;
-        result.rgb = accumulate(id.xy, indirectPixel(id.xy), light, age);
-        // Three low bits in the half-depth hold age. The remaining seven
-        // fraction bits give <0.4% midpoint error for a 2.5% depth test.
-        result.w = f16tof32((f32tof16(result.w) & ~7u) | age);
+#ifdef TATARA_COOKED
+        bool globe = center.eyeGlobe;
+#else
+        bool globe = false;
+#endif
+        result.rgb = accumulate(id.xy, indirectPixel(id.xy), light, globe, age);
+        // Three low bits in the half-depth hold age. On negative (skinned) depths,
+        // bit 3 stores eye-globe membership while static world keeps all 7 fraction bits.
+        uint packed = f32tof16(result.w);
+#ifdef TATARA_COOKED
+        if (packed & 0x8000u)
+            result.w = f16tof32((packed & ~15u) | (globe ? 8u : 0u) | age);
+        else
+            result.w = f16tof32((packed & ~7u) | age);
+#else
+        result.w = f16tof32((packed & ~7u) | age);
+#endif
     }
     indirectOut[id.xy] = result;
 }

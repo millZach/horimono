@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <iostream>
+#include <map>
 
 namespace tatara {
 static_assert(sizeof(Vertex) == 64 && offsetof(Vertex, tangent) == 32);
@@ -38,7 +39,28 @@ void World::load(Scene& scene) {
         part.firstIndex = indexCount;
         part.masked = mesh.masked;
         part.clear = mesh.clear;
-        if (mesh.clear) hasClear = true;
+        if (mesh.clear) {
+            hasClear = true;
+            // Group clear-layer vertices by their primary joint (or rigid UINT32_MAX)
+            // so the renderer computes a tight conservative screen scissor each frame.
+            std::map<uint32_t, std::pair<glm::vec3, glm::vec3>> boxes;
+            for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+                const uint32_t j = mesh.influences.empty()
+                                 ? UINT32_MAX
+                                 : (mesh.firstJoint + (mesh.influences[i].joints & 255u));
+                const auto p = mesh.vertices[i].position;
+                auto [it, added] = boxes.emplace(j, std::pair{p, p});
+                if (!added) {
+                    it->second.first = glm::min(it->second.first, p);
+                    it->second.second = glm::max(it->second.second, p);
+                }
+            }
+            for (const auto& [joint, box] : boxes) {
+                const glm::vec3 center = 0.5f * (box.first + box.second);
+                const float radius = 0.5f * glm::length(box.second - box.first) + 0.015f;
+                part.clearBounds.push_back({joint, center, radius});
+            }
+        }
         part.firstVertex = pointCount;
         part.indexCount = static_cast<uint32_t>(mesh.indices.size());
         part.vertexCount = static_cast<uint32_t>(mesh.vertices.size());

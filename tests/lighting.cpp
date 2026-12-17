@@ -72,7 +72,7 @@ TEST_CASE("authored sunlight at the reference hour leaves neighbouring time keys
 
 TEST_CASE("tabulated Burley diffusion and dual-lobe GGX skin LUTs match numerical controls") {
     auto lut = tatara::buildSkinLut();
-    REQUIRE(lut.size() == 514 + 64 * 64 + 64);
+    REQUIRE(lut.size() == 514 + 64 * 64 + 64 + 514);
     // Zero scale gives exact identity impulse.
     CHECK(lut[0] == glm::vec4(1, 0, 0, 0));
     CHECK(lut[1] == glm::vec4(0, 0, 0, 0));
@@ -110,4 +110,13 @@ TEST_CASE("tabulated Burley diffusion and dual-lobe GGX skin LUTs match numerica
     const size_t r0 = static_cast<size_t>(fr);
     const auto ab = glm::mix(lut[514 + 4096 + r0], lut[514 + 4096 + r0 + 1], fr - static_cast<float>(r0));
     CHECK((f0 * ab.x + ab.y) == doctest::Approx(0.04287f).epsilon(0.01f));
+    // Close-up wide Burley kernel at dpx = 4.35 px sums to 1 and has positive tail weight.
+    const float wx = 4.35f * (256.f / 12.f);
+    const size_t wi = static_cast<size_t>(wx);
+    const float wf = wx - static_cast<float>(wi);
+    const size_t wideBase = 514 + 4096 + 64;
+    const auto wa = glm::mix(lut[wideBase + wi * 2], lut[wideBase + (wi + 1) * 2], wf);
+    const auto wb = glm::mix(lut[wideBase + wi * 2 + 1], lut[wideBase + (wi + 1) * 2 + 1], wf);
+    CHECK((wa.x + 2.f * (wa.y + wa.z + wa.w + wb.x + wb.y + wb.z)) == doctest::Approx(1.f).epsilon(1e-4f));
+    CHECK(wb.z > 0.002f);
 }

@@ -17,7 +17,8 @@ constexpr std::array types{uniform, bufferType, bufferType, bufferType, bufferTy
                            VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, storage, sample, storage, sample,
                            storage, sample, sample, storage, sample, sample, sample, storage, sample, sample,
                            storage, sample, uniform, sample, bufferType, bufferType, bufferType, sample, sample, storage,
-                           bufferType, bufferType, storage, sample, storage, sample, storage, sample};
+                           bufferType, bufferType, storage, sample, storage, sample, storage, sample,
+                           sample, sample};
 static_assert(types.size() == static_cast<size_t>(Binding::count));
 
 struct Module {
@@ -111,8 +112,10 @@ void Programs::buffer(Binding slot, const Buffer& buffer) {
 void Programs::image(Binding slot, ImageView image, uint32_t element) {
     auto descriptor = write(slot);
     descriptor.dstArrayElement = element;
-    VkDescriptorImageInfo info{{}, image.view, descriptor.descriptorType == storage ?
-        VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (descriptor.descriptorType == storage) layout = VK_IMAGE_LAYOUT_GENERAL;
+    else if (aspect(image.format) == VK_IMAGE_ASPECT_DEPTH_BIT) layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo info{{}, image.view, layout};
     descriptor.pImageInfo = &info;
     vkUpdateDescriptorSets(gpu_.device, 1, &descriptor, 0, nullptr);
 }
@@ -146,7 +149,7 @@ VkPipeline Programs::compute(const char* name) {
 }
 
 VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const VkFormat> colors,
-                              VkFormat depth, bool overlay) {
+                              VkFormat depth, bool overlay, bool depthWrite, bool premultiplied) {
     Module vertex(gpu_, VK_SHADER_STAGE_VERTEX_BIT, vs, cooked), pixel(gpu_, VK_SHADER_STAGE_FRAGMENT_BIT, ps, cooked);
     VkPipelineShaderStageCreateInfo stages[]{vertex.stage, pixel.stage};
     auto input = vkInfo<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
@@ -171,7 +174,8 @@ VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const Vk
     auto sampling = vkInfo<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
     sampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     auto depthTest = vkInfo<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
-    depthTest.depthTestEnable = depthTest.depthWriteEnable = depth != VK_FORMAT_UNDEFINED;
+    depthTest.depthTestEnable = depth != VK_FORMAT_UNDEFINED;
+    depthTest.depthWriteEnable = depth != VK_FORMAT_UNDEFINED && depthWrite;
     depthTest.depthCompareOp = VK_COMPARE_OP_GREATER;
     std::vector<VkPipelineColorBlendAttachmentState> attachments(colors.size());
     for (auto& a : attachments) {
@@ -180,6 +184,10 @@ VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const Vk
             a.blendEnable = true;
             a.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             a.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            a.dstColorBlendFactor = a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        } else if (premultiplied) {
+            a.blendEnable = true;
+            a.srcColorBlendFactor = a.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             a.dstColorBlendFactor = a.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         }
     }

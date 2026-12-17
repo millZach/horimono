@@ -27,6 +27,10 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
                        (dot(g, l1) <= 0 || dot(n, l1) <= 0 ? 0 :
                         (occluded(rayOrigin(p, g, v, .00022), l1, rayLimit) ? 0 : 1));
             shadow = .5 * (v0 + v1);
+        } else if (isEyeGlobeProfile(profile)) {
+            // Recessed iris sits ~2 mm behind lid margins; use 0.05 mm bias to preserve lid/lash shadow.
+            shadow = .5 * (visibility(p, n, normalize(l + delta), v, .00005)
+                         + visibility(p, n, normalize(l - delta), v, .00005));
         } else {
             shadow = .5 * (visibility(p,n,normalize(l+delta),v) + visibility(p,n,normalize(l-delta),v));
         }

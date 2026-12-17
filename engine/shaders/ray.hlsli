@@ -97,10 +97,10 @@ bool occluded(float3 origin, float3 direction, float distance) {
 
 static const float rayLimit = 65504;
 
-float visibility(float3 p, float3 n, float3 l, float3 toSource) {
+float visibility(float3 p, float3 n, float3 l, float3 toSource, float baseBias = .00125) {
     if ((frame.controls.y & Effect::shadows) == 0) return 1;
     if (dot(n, l) <= 0) return 0;
-    return occluded(rayOrigin(p,n,toSource), l, rayLimit) ? 0 : 1;
+    return occluded(rayOrigin(p,n,toSource,baseBias), l, rayLimit) ? 0 : 1;
 }
 
 // Rotate the representative surface in each 2x2 cell. Reconstruction uses

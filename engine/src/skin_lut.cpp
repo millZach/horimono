@@ -65,30 +65,33 @@ std::pair<float, float> ggxBasis(double muV, double r) {
 
 std::vector<glm::vec4> buildSkinLut() {
     std::vector<glm::vec4> out;
-    out.reserve(514 + 64 * 64 + 64);
+    out.reserve(514 + 64 * 64 + 64 + 514);
 
-    // 1. 257-row Burley 1D marginal kernel table for dpx in [0, 4].
-    constexpr std::array<double, 7> edges{0.5, 1.5, 2.5, 4.0, 6.5, 10.0, 14.5};
-    for (int i = 0; i <= 256; ++i) {
-        const double d = 4.0 * static_cast<double>(i) / 256.0;
-        if (i == 0) {
-            out.emplace_back(1.f, 0.f, 0.f, 0.f);
-            out.emplace_back(0.f, 0.f, 0.f, 0.f);
-            continue;
+    auto appendBurleyTable = [&](const std::array<double, 7>& edges, double maxD) {
+        for (int i = 0; i <= 256; ++i) {
+            const double d = maxD * static_cast<double>(i) / 256.0;
+            if (i == 0) {
+                out.emplace_back(1.f, 0.f, 0.f, 0.f);
+                out.emplace_back(0.f, 0.f, 0.f, 0.f);
+                continue;
+            }
+            std::array<double, 7> h{};
+            for (size_t k = 0; k < edges.size(); ++k) h[k] = burleyH(edges[k], d);
+            const double invNorm = 1.0 / std::max(1e-7, 1.0 - 2.0 * h.back());
+            const float w0 = static_cast<float>((1.0 - 2.0 * h[0]) * invNorm);
+            const float w1 = static_cast<float>((h[0] - h[1]) * invNorm);
+            const float w2 = static_cast<float>((h[1] - h[2]) * invNorm);
+            const float w3 = static_cast<float>((h[2] - h[3]) * invNorm);
+            const float w4 = static_cast<float>((h[3] - h[4]) * invNorm);
+            const float w5 = static_cast<float>((h[4] - h[5]) * invNorm);
+            const float w6 = static_cast<float>((h[5] - h[6]) * invNorm);
+            out.emplace_back(w0, w1, w2, w3);
+            out.emplace_back(w4, w5, w6, 0.f);
         }
-        std::array<double, 7> h{};
-        for (size_t k = 0; k < edges.size(); ++k) h[k] = burleyH(edges[k], d);
-        const double invNorm = 1.0 / std::max(1e-7, 1.0 - 2.0 * h.back());
-        const float w0 = static_cast<float>((1.0 - 2.0 * h[0]) * invNorm);
-        const float w1 = static_cast<float>((h[0] - h[1]) * invNorm);
-        const float w2 = static_cast<float>((h[1] - h[2]) * invNorm);
-        const float w3 = static_cast<float>((h[2] - h[3]) * invNorm);
-        const float w4 = static_cast<float>((h[3] - h[4]) * invNorm);
-        const float w5 = static_cast<float>((h[4] - h[5]) * invNorm);
-        const float w6 = static_cast<float>((h[5] - h[6]) * invNorm);
-        out.emplace_back(w0, w1, w2, w3);
-        out.emplace_back(w4, w5, w6, 0.f);
-    }
+    };
+
+    // 1. 257-row standard Burley 1D marginal kernel table for dpx in [0, 4], offsets +/-[1,2,3,5,8,12].
+    appendBurleyTable({0.5, 1.5, 2.5, 4.0, 6.5, 10.0, 14.5}, 4.0);
 
     // 2. 64x64 dual-lobe directional albedo basis (A1, B1, A2, B2) and 64-entry cosine average.
     std::array<glm::vec4, 64> avg{};
@@ -111,6 +114,9 @@ std::vector<glm::vec4> buildSkinLut() {
         avg[static_cast<size_t>(ir)] = {static_cast<float>(sumA / sumW), static_cast<float>(sumB / sumW), 0.f, 0.f};
     }
     for (const auto& row : avg) out.push_back(row);
+
+    // 3. 257-row close-up wide Burley 1D marginal kernel table for dpx in [0, 12], offsets +/-[1,3,6,11,19,33].
+    appendBurleyTable({0.5, 2.0, 4.5, 8.5, 15.0, 26.0, 40.0}, 12.0);
     return out;
 }
 } // namespace tatara

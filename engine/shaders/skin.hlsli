@@ -8,35 +8,45 @@
 
 static const uint SKIN_GGX_BASE = 514u;
 static const uint SKIN_EBAR_BASE = 514u + 4096u;
+static const uint SKIN_WIDE_BASE = 514u + 4096u + 64u;
 
 float3 skinBurleyD(int profile) {
-    if (profile == Profile::skinFine) return float3(0.001350, 0.000420, 0.000180);
-    if (profile == Profile::skin) return float3(0.001600, 0.000500, 0.000220);
+    if (profile == Profile::skinFine) return float3(0.000750, 0.000216, 0.000093);
+    if (profile == Profile::skin) return float3(0.001235, 0.000354, 0.000146);
     return float3(0.000560, 0.000560, 0.000560); // eyeGlobe sclera
 }
 
 float skinScatterWeight(int profile) {
-    if (profile == Profile::skinFine) return 0.35;
-    if (profile == Profile::skin) return 0.38;
+    if (profile == Profile::skinFine) return 0.127;
+    if (profile == Profile::skin) return 0.245;
     return 0.072; // eyeGlobe sclera
 }
 
-void skinBurleyWeights1D(float dpx, out float w[7]) {
-    float x = clamp(dpx, 0.0, 4.0) * 64.0;
+float3 skinSmoothNormalAt(int2 q, int profile) {
+    if (isSkinProfile(profile)) {
+        float4 em = emissionMap[q];
+        if (em.b > 0.5) return decodeOct(em.rg);
+        return decodeOctUnorm(float2(baseMap[q].a, opticsMap[q].x));
+    }
+    return normalize(normalMap[q].xyz);
+}
+
+void skinBurleyWeights1D(float dpx, uint tableBase, float maxD, out float w[7]) {
+    float x = clamp(dpx, 0.0, maxD) * (256.0 / maxD);
     uint i0 = min(255u, uint(x));
     uint i1 = i0 + 1u;
     float f = x - float(i0);
-    float4 a = lerp(skinLut[i0 * 2u], skinLut[i1 * 2u], f);
-    float4 b = lerp(skinLut[i0 * 2u + 1u], skinLut[i1 * 2u + 1u], f);
+    float4 a = lerp(skinLut[tableBase + i0 * 2u], skinLut[tableBase + i1 * 2u], f);
+    float4 b = lerp(skinLut[tableBase + i0 * 2u + 1u], skinLut[tableBase + i1 * 2u + 1u], f);
     w[0] = a.x; w[1] = a.y; w[2] = a.z; w[3] = a.w;
     w[4] = b.x; w[5] = b.y; w[6] = b.z;
 }
 
-void skinBurleyWeightsRGB(float3 dpx, out float3 w[7]) {
+void skinBurleyWeightsRGB(float3 dpx, uint tableBase, float maxD, out float3 w[7]) {
     float wr[7], wg[7], wb[7];
-    skinBurleyWeights1D(dpx.r, wr);
-    skinBurleyWeights1D(dpx.g, wg);
-    skinBurleyWeights1D(dpx.b, wb);
+    skinBurleyWeights1D(dpx.r, tableBase, maxD, wr);
+    skinBurleyWeights1D(dpx.g, tableBase, maxD, wg);
+    skinBurleyWeights1D(dpx.b, tableBase, maxD, wb);
     [unroll] for (int i = 0; i < 7; ++i) w[i] = float3(wr[i], wg[i], wb[i]);
 }
 
@@ -84,20 +94,19 @@ float skinDualGGX(float3 n, float3 v, float3 l, float r, float f0) {
     return F * (0.65 * d1 * v1 + 0.35 * d2 * v2);
 }
 
-// 13-tap separable Christensen-Burley gather with profile, geometric-normal and
-// tangent-plane depth gating plus intervening-sample discontinuity rejection.
-float3 skinBurleyAxis(Texture2D<float4> src, int2 pixel, int2 axis, int profile, float3 P, float3 Gp, float viewZ) {
+// 13-tap separable Christensen-Burley gather with profile, smooth-normal bisector
+// curvature gating (vanishing on circular arcs such as the nose bridge and lips),
+// and intervening-sample discontinuity rejection.
+float3 skinBurleyAxisSet(Texture2D<float4> src, int2 pixel, int2 axis, int profile,
+                         float3 P, float3 Up, float viewZ, float3 dpx,
+                         uint tableBase, float maxD, int offsets[6]) {
     float3 center = src[pixel].rgb;
-    float3 dpx = skinBurleyD(profile) * (frame.projInfo.x / max(0.05, viewZ));
-    if (max(dpx.r, max(dpx.g, dpx.b)) < 0.02) return center;
-
     float3 w[7];
-    skinBurleyWeightsRGB(dpx, w);
+    skinBurleyWeightsRGB(dpx, tableBase, maxD, w);
     float3 sum = center * w[0];
     float3 total = w[0];
     int2 limit = int2(frame.size.xy) - 1;
     float sigma = max(0.0012, 1.8 * viewZ / max(1.0, frame.projInfo.x));
-    static const int offsets[6] = {1, 2, 3, 5, 8, 12};
 
     [unroll] for (int dir = -1; dir <= 1; dir += 2) {
         int prevOff = 0;
@@ -105,33 +114,56 @@ float3 skinBurleyAxis(Texture2D<float4> src, int2 pixel, int2 axis, int profile,
             float3 wk = w[k + 1];
             if (max(wk.r, max(wk.g, wk.b)) < 1e-4) break;
             int off = offsets[k];
-            // On sparse jumps (3->5, 5->8, 8->12), probe the midpoint so thin
-            // hair strands or finger gaps cannot be bridged across.
+            // On sparse jumps, probe the midpoint for profile, sclera and bisector-depth
+            // continuity so hair strands, lids or finger gaps cannot be bridged across.
             if (off - prevOff > 1) {
                 int midOff = (off + prevOff) / 2;
                 int2 mq = pixel + axis * (dir * midOff);
                 if (any(mq < 0) || any(mq > limit)) break;
-                if (depthMap[mq] == 0 || surfaceProfile(motionMap[mq].w) != profile) break;
+                float md = depthMap[mq];
+                if (md == 0 || surfaceProfile(motionMap[mq].w) != profile) break;
+                if (isEyeGlobeProfile(profile) && baseMap[mq].a <= 0.25) break;
+                float3 Um = skinSmoothNormalAt(mq, profile);
+                float cm = dot(Up, Um);
+                if (cm <= -0.3) break;
+                float3 M = worldPoint((mq + .5) * frame.size.zw, md);
+                float3 bSumM = Up + Um;
+                float hm = dot(bSumM, bSumM) > 1e-6 ? abs(dot(M - P, normalize(bSumM))) : length(M - P);
+                if (hm > 4.0 * sigma) break;
             }
             int2 q = pixel + axis * (dir * off);
             if (any(q < 0) || any(q > limit)) break;
             float dq = depthMap[q];
             if (dq == 0 || surfaceProfile(motionMap[q].w) != profile) break;
+            if (isEyeGlobeProfile(profile) && baseMap[q].a <= 0.25) break;
+            float3 Uq = skinSmoothNormalAt(q, profile);
+            float c = dot(Up, Uq);
+            if (c <= -0.3) break;
             float3 Q = worldPoint((q + .5) * frame.size.zw, dq);
-            float3 Gq = isSkinProfile(profile)
-                      ? decodeOctUnorm(float2(baseMap[q].a, opticsMap[q].x))
-                      : normalize(normalMap[q].xyz);
-            float3 delta = Q - P;
-            float h = max(abs(dot(delta, Gp)), abs(dot(delta, Gq)));
+            float3 bSum = Up + Uq;
+            float h = dot(bSum, bSum) > 1e-6 ? abs(dot(Q - P, normalize(bSum))) : length(Q - P);
             if (h > 4.0 * sigma) break;
-            float ng = smoothstep(0.05, 0.65, dot(Gp, Gq));
-            if (ng <= 0.001) break;
-            float gate = ng * exp2(-(h / sigma) * (h / sigma));
+            float gate = smoothstep(-0.3, 0.35, c) * exp2(-(h / sigma) * (h / sigma));
             sum += src[q].rgb * (wk * gate);
             total += wk * gate;
             prevOff = off;
         }
     }
     return sum / max(total, 1e-6);
+}
+
+float3 skinBurleyAxis(Texture2D<float4> src, int2 pixel, int2 axis, int profile, float3 P, float3 Up, float viewZ) {
+    float3 dpx = skinBurleyD(profile) * (frame.projInfo.x / max(0.05, viewZ));
+    float maxD = max(dpx.r, max(dpx.g, dpx.b));
+    if (maxD < 0.02) return src[pixel].rgb;
+    bool wide = maxD > 3.5;
+    int offsets[6];
+    if (wide) {
+        offsets[0] = 1; offsets[1] = 3; offsets[2] = 6; offsets[3] = 11; offsets[4] = 19; offsets[5] = 33;
+    } else {
+        offsets[0] = 1; offsets[1] = 2; offsets[2] = 3; offsets[3] = 5; offsets[4] = 8; offsets[5] = 12;
+    }
+    return skinBurleyAxisSet(src, pixel, axis, profile, P, Up, viewZ, dpx,
+                             wide ? SKIN_WIDE_BASE : 0u, wide ? 12.0 : 4.0, offsets);
 }
 #endif

@@ -70,7 +70,7 @@ float filteredSun(int2 p) {
     if (blend == 0) return center;
 #ifdef TATARA_COOKED
     int centerProfile = surfaceProfile(motion.w);
-    bool skin = isSkinProfile(centerProfile);
+    bool skinOrEye = isScatterProfile(centerProfile);
 #endif
     float tolerance = max(.01, .02 * abs(z));
     float sum = 0, total = 0, splits = 0;
@@ -82,7 +82,8 @@ float filteredSun(int2 p) {
             // Signed depth separates a skinned mesh from its background.
             float w = saturate(1 - abs(mq.z - z) / tolerance);
 #ifdef TATARA_COOKED
-            if (skin && surfaceProfile(mq.w) != centerProfile) w = 0;
+            int qProfile = surfaceProfile(mq.w);
+            if ((skinOrEye || isEyeGlobeProfile(qProfile)) && qProfile != centerProfile) w = 0;
 #endif
             w *= 1 - .07 * (x*x+y*y);
             sum += w*s;

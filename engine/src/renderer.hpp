@@ -19,6 +19,7 @@ private:
     void resize(VkExtent2D size, VkFormat format, bool windowed);
     void parameters(const Camera& camera, float dt);
     void surfaces(VkCommandBuffer cmd);
+    void clearEyes(VkCommandBuffer cmd);
     void composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final);
     void readback(VkCommandBuffer cmd);
     void dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor = 1);
@@ -35,11 +36,12 @@ private:
     std::unique_ptr<Overlay> inspector;
     VkPipeline skinPass{}, surfacePass{}, maskedPass{}, shadowPass{};
     VkPipeline indirectPass{}, reconstructPass{}, reflectionPass{};
-    VkPipeline skinLightPass{}, skinBlurXPass{};
+    VkPipeline skinLightPass{}, skinBlurXPass{}, eyePass{};
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
     Buffer frame, pixels, air, skinLut;
+    glm::uvec4 clearRect{};
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory;
     Settings previousSettings{};

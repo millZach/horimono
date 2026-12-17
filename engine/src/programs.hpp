@@ -12,7 +12,8 @@ enum class Binding : uint32_t {
     history, resolvedWrite, resolved, font, optics, bloomWrite, bloom, picture,
     mirrorWrite, mirror, sky, emission, bindPose, palette, previousPositions,
     previousIndirect, bounce, indirectWrite, air,
-    skinLut, skinDWrite, skinD, skinXWrite, skinX, skinSharpWrite, skinSharp, count
+    skinLut, skinDWrite, skinD, skinXWrite, skinX, skinSharpWrite, skinSharp,
+    opticsTrans, opticsGlint, count
 };
 
 class Programs {
@@ -29,7 +30,8 @@ public:
     void acceleration(VkAccelerationStructureKHR handle);
     VkPipeline compute(const char* name);
     VkPipeline graphics(const char* vs, const char* ps, std::span<const VkFormat> colors,
-                        VkFormat depth = VK_FORMAT_UNDEFINED, bool overlay = false);
+                        VkFormat depth = VK_FORMAT_UNDEFINED, bool overlay = false,
+                        bool depthWrite = true, bool premultiplied = false);
     void bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) const;
 
     VkPipelineLayout layout{};

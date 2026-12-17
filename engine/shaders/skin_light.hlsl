@@ -4,10 +4,11 @@
 [[vk::binding(40)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> skinDOut;
 [[vk::binding(44)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> skinSharpOut;
 
-// Ray-queried straight geometric chord through the posed actor + exterior sun visibility.
-// Returns backlit transmission radiance (linear HDR before aerial) for thin ears/fingers,
-// and exact zero for thick or exterior-occluded regions such as cheeks.
-float3 skinBacklight(float3 P, float3 Gp, float3 albedo, float roughness, float f0,
+// Ray-queried straight geometric chord through an opposing thin slab + exterior
+// sun visibility. Smooth-normal opposition plus a short inward thickness probe
+// restrict transmission strictly to genuine opposing sheets (ears, fingers) and
+// eliminate tangent-chord stripes on curved ridges (nose bridge, nostril, lips).
+float3 skinBacklight(float3 P, float3 Gp, float3 Up, float roughness, float f0,
                      float e_v, float ebar, bool isHead, uint2 pixel) {
     if (frame.sun.w <= 0 || (frame.controls.y & Effect::shadows) == 0) return 0;
     float3 sunDir = frame.sun.xyz;
@@ -36,8 +37,9 @@ float3 skinBacklight(float3 P, float3 Gp, float3 albedo, float roughness, float 
     Vertex a = vertices[indices[first]];
     Vertex b = vertices[indices[first + 1u]];
     Vertex c = vertices[indices[first + 2u]];
+    uint expectedKind = isHead ? SurfaceKind::skinFine : SurfaceKind::skin;
     uint hitKind = materials[a.material].flags & MaterialFlag::kindMask;
-    if (hitKind != SurfaceKind::skinFine && hitKind != SurfaceKind::skin) return 0;
+    if (hitKind != expectedKind) return 0;
 
     float3 wa = mul(obj.transform, float4(a.position, 1)).xyz;
     float3 wb = mul(obj.transform, float4(b.position, 1)).xyz;
@@ -47,13 +49,38 @@ float3 skinBacklight(float3 P, float3 Gp, float3 albedo, float roughness, float 
     float3 nVert = a.normal * bw.x + b.normal * bw.y + c.normal * bw.z;
     float4 dummyT = float4(1, 0, 0, 1);
     transformBasis((float3x3)obj.transform, nVert, dummyT);
-    float3 Gq = dot(triN, triN) > 1e-16 ? normalize(triN) : normalize(nVert);
-    if (dot(Gq, nVert) < 0) Gq = -Gq;
+    float3 Uq = normalize(nVert);
+    float3 Gq = dot(triN, triN) > 1e-16 ? normalize(triN) : Uq;
+    if (dot(Gq, Uq) < 0) Gq = -Gq;
 
     float mu_q = dot(Gq, L);
     if (mu_q <= 0.025) return 0;
-    float g = smoothstep(0.025, 0.12, mu_p) * (1.0 - smoothstep(0.5, 0.9, dot(Gp, Gq)));
-    if (g <= 0.001) return 0;
+    float opposed = smoothstep(isHead ? 0.55 : 0.25, isHead ? 0.90 : 0.75, -dot(Up, Uq));
+    if (opposed <= 0.001) return 0;
+
+    // Verify a genuinely thin opposing wall via a short inward normal probe.
+    if (dot(Gp, Up) <= 0.0) return 0;
+    RayDesc probe;
+    probe.Origin = P;
+    probe.Direction = -Up;
+    probe.TMin = 0.00005;
+    probe.TMax = isHead ? 0.004 : 0.020;
+    Hit hProbe = trace(probe, RAY_FLAG_NONE);
+    if (!hProbe.found || hProbe.instance != hit.instance) return 0;
+    uint pFirst = obj.range.x + hProbe.primitive * 3u;
+    Vertex pa = vertices[indices[pFirst]];
+    Vertex pb = vertices[indices[pFirst + 1u]];
+    Vertex pc = vertices[indices[pFirst + 2u]];
+    if ((materials[pa.material].flags & MaterialFlag::kindMask) != expectedKind) return 0;
+    float3 pbw = float3(1 - hProbe.bary.x - hProbe.bary.y, hProbe.bary.x, hProbe.bary.y);
+    float3 pnVert = pa.normal * pbw.x + pb.normal * pbw.y + pc.normal * pbw.z;
+    float4 pDummyT = float4(1, 0, 0, 1);
+    transformBasis((float3x3)obj.transform, pnVert, pDummyT);
+    float3 Uh = normalize(pnVert);
+    float shell = smoothstep(0.45, 0.85, -dot(Up, Uh)) *
+                  (1.0 - smoothstep(isHead ? 0.003 : 0.017, isHead ? 0.004 : 0.020, hProbe.distance));
+    if (shell <= 0.001) return 0;
+    float g = smoothstep(0.025, 0.12, mu_p) * opposed * shell;
 
     // Exterior visibility along the exact same line starting cleanly past the exit surface.
     RayDesc ext;
@@ -64,7 +91,7 @@ float3 skinBacklight(float3 P, float3 Gp, float3 albedo, float roughness, float 
     if (trace(ext, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).found) return 0;
 
     // Planar-transport fit matched to Cycles Random Walk (g = 0.18).
-    float3 R0 = float3(1.0, 0.472, 0.26) * (isHead ? 0.00135 : 0.00150);
+    float3 R0 = float3(1.0, 0.472, 0.26) * (isHead ? 0.00104 : 0.00150);
     float3 x = hit.distance / R0;
     float fade = 1.0 - smoothstep(0.015, 0.022, hit.distance);
     float3 fa = isHead ? float3(0.39215, 0.72083, 0.88048) : float3(0.31953, 0.62870, 0.82467);
@@ -72,16 +99,12 @@ float3 skinBacklight(float3 P, float3 Gp, float3 albedo, float roughness, float 
     float3 fc = isHead ? float3(0.72452, 0.47587, 0.40030) : float3(0.50382, 0.48114, 0.44177);
     float3 Tfit = fade * exp(-fa * x + fb * (1.0 - exp(-fc * x)));
 
-    // Gently preserve local pigment variation (freckles/creases) without tinting the transport fit.
-    float3 Aref = isHead ? float3(0.5210, 0.2623, 0.1529) : float3(0.5906, 0.3278, 0.1912);
-    float3 modA = clamp(albedo / Aref, 0.65, 1.35);
-
     float e1q, e2q, eq, ebarq;
     skinDirAlbedo(mu_q, roughness, f0, e1q, e2q, eq, ebarq);
     float k_q = (1.0 - eq) / max(0.05, 1.0 - ebar);
-    float w_sss = isHead ? 0.35 : 0.38;
+    float w_sss = isHead ? 0.127 : 0.245;
     float3 sunC = frame.sunTint.rgb * frame.sun.w;
-    return sunC * (g * mu_q * w_sss * (1.0 - e_v) * k_q / PI) * (Tfit * modA);
+    return sunC * (g * mu_q * w_sss * (1.0 - e_v) * k_q / PI) * Tfit;
 }
 
 [numthreads(8, 8, 1)]
@@ -89,7 +112,7 @@ void skinLightCS(uint3 id : SV_DispatchThreadID) {
     int2 pixel = id.xy;
     if (any(pixel >= frame.size.xy)) return;
     int profile = surfaceProfile(motionMap[pixel].w);
-    if (!isSkinProfile(profile)) return;
+    if (!isScatterProfile(profile)) return;
     float depth = depthMap[pixel];
     if (depth == 0) return;
 
@@ -101,6 +124,79 @@ void skinLightCS(uint3 id : SV_DispatchThreadID) {
     float3 G = s.geoNormal;
     float r = s.roughness;
     float f0 = s.reflectance;
+
+    if (isEyeGlobeProfile(profile)) {
+        // Opaque globe (sclera + recessed iris): real lid/lash shadows, subtle sclera SSS
+        // (gated strictly in Burley gather), and authored lower-iris corneal focus gain
+        // on illuminated tissue only.
+        float3 I = s.glow.a * indirectAt(pixel, P);
+        float3 D = I;
+        float3 S = 0;
+        float nv = max(.001, dot(N, V));
+        float3 Fv = fresnel(f0, nv);
+        float irisGain = 1.0 + 0.39 * s.irisFocusMask;
+        float alpha = max(.003, r * r);
+        float a2 = alpha * alpha;
+
+        float3 Lsun = frame.sun.xyz;
+        float nlSun = saturate(dot(N, Lsun));
+        if (frame.sun.w > 0 && nlSun > 0) {
+            float vis = filteredSun(pixel);
+            if (vis > 0) {
+                float3 h = normalize(V + Lsun);
+                float nh = saturate(dot(N, h));
+                float q = nh * nh * (a2 - 1) + 1;
+                float dist = a2 / (PI * q * q);
+                float gVis = .5 / max(1e-5, nlSun * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nlSun * nlSun * (1 - a2) + a2));
+                float3 Fh = fresnel(f0, dot(V, h));
+                float3 Csun = frame.sunTint.rgb * (frame.sun.w * vis * nlSun);
+                D += Csun * (irisGain * (1.0 - Fh) / PI);
+                S += Csun * (Fh * dist * gVis);
+            }
+        }
+
+        [loop] for (uint i = 0; i < 12; ++i) {
+            if (frame.lights[i].w <= 0) break;
+            float3 delta = frame.lights[i].xyz - P;
+            float r2 = dot(delta, delta);
+            float cutoff = saturate(1 - r2 * frame.lights[i].w);
+            if (cutoff <= 0) continue;
+            float dist = sqrt(max(r2, 1e-6));
+            float3 L = delta / dist;
+            float nl = saturate(dot(N, L));
+            if (nl <= 0) continue;
+            float3 h = normalize(V + L);
+            float nh = saturate(dot(N, h));
+            float q = nh * nh * (a2 - 1) + 1;
+            float dTermGGX = a2 / (PI * q * q);
+            float gVis = .5 / max(1e-5, nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2));
+            float3 Fh = fresnel(f0, dot(V, h));
+            float3 Ci = frame.intensity[i].rgb * (cutoff * cutoff / (.16 + r2) * nl);
+            float3 diff = Ci * ((1.0 - Fh) / PI);
+            float3 spec = Ci * (Fh * dTermGGX * gVis);
+            if (all(s.albedo * irisGain * diff + spec < .0004)) continue;
+            float reach = dist - frame.intensity[i].w;
+            float visible = 1;
+            if ((frame.controls.y & Effect::shadows) && reach > .002) {
+                float3 origin = rayOrigin(P, N, V, .00005);
+                float3 span = .4 * frame.intensity[i].w * disk(L, sample2D(pixel, 4 + i));
+                if (occluded(origin, normalize(delta + span), reach)) visible -= .5;
+                if (occluded(origin, normalize(delta - span), reach)) visible -= .5;
+            }
+            D += visible * irisGain * diff;
+            S += visible * spec;
+        }
+
+        float broad = smoothstep(.32, .65, r);
+        float smith = 1 - nv * log(1 + 1 / nv);
+        float specInt = lerp(1, smith, r * r);
+        float3 refl = filteredReflection(pixel, float4(N, r));
+        float3 Senv = Fv * refl * (1 - broad) + f0 * specInt * broad * I;
+        skinDOut[pixel] = float4(D, 1);
+        skinSharpOut[pixel] = float4(S + Senv + s.glow.rgb, 0);
+        return;
+    }
+
     bool isHead = profile == Profile::skinFine;
 
     float e1_v, e2_v, e_v, ebar;
@@ -162,7 +258,7 @@ void skinLightCS(uint3 id : SV_DispatchThreadID) {
     float3 Senv = 0.65 * e1_v * (m * Lrefl + (1.0 - m) * I) + 0.35 * e2_v * I;
 
     // Backlit thin-tissue transmission (ears, fingers).
-    float3 B = skinBacklight(P, G, s.albedo, r, f0, e_v, ebar, isHead, pixel);
+    float3 B = skinBacklight(P, G, s.smoothNormal, r, f0, e_v, ebar, isHead, pixel);
 
     skinDOut[pixel] = float4(D, 1);
     skinSharpOut[pixel] = float4(S + Senv + B + s.glow.rgb, 0);

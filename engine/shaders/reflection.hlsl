@@ -63,8 +63,11 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     float depth = depthMap[pixel];
     float4 n = normalMap[pixel];
     bool skin = false;
+    bool eyeGlobe = false;
 #ifdef TATARA_COOKED
-    skin = isSkinProfile(surfaceProfile(motionMap[pixel].w));
+    int profile = surfaceProfile(motionMap[pixel].w);
+    skin = isSkinProfile(profile);
+    eyeGlobe = isEyeGlobeProfile(profile);
 #endif
     float rTrace = skin ? max(.26, n.w) : n.w;
     if (depth == 0 || (frame.controls.y & Effect::reflections) == 0 || rTrace >= .65) {
@@ -78,11 +81,14 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
         int2 q = indirectPixel(pixel / 2);
         float4 other = normalMap[q];
         bool otherSkin = false;
+        bool otherGlobe = false;
 #ifdef TATARA_COOKED
-        otherSkin = isSkinProfile(surfaceProfile(motionMap[q].w));
+        int otherProfile = surfaceProfile(motionMap[q].w);
+        otherSkin = isSkinProfile(otherProfile);
+        otherGlobe = isEyeGlobeProfile(otherProfile);
 #endif
         float otherR = otherSkin ? max(.26, other.w) : other.w;
-        if (any(q != pixel) && otherSkin == skin && otherR < .65 && abs(rTrace - otherR) < .06 &&
+        if (any(q != pixel) && otherSkin == skin && otherGlobe == eyeGlobe && otherR < .65 && abs(rTrace - otherR) < .06 &&
             dot(n.xyz, other.xyz) > .985 && abs(depth - depthMap[q]) < .00016) {
             reflectionOut[pixel] = float4(-1,-1,-1,0);
             return;

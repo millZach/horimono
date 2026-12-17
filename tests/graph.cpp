@@ -65,3 +65,23 @@ TEST_CASE("name a cycle, an unbound read or a conflicting producer") {
     g.add("C", {{"x", Access::color}});
     CHECK_THROWS_WITH_AS(g.compile("C"), doctest::Contains("Multiple writers for x"), std::logic_error);
 }
+
+TEST_CASE("read-only depth attachment shares depth with sampled readers without conflicting with its writer") {
+    RenderGraph g;
+    g.add("Display", {{"optics", Access::sample}, {"depth", Access::depthRead}, {"screen", Access::color}});
+    g.add("Clear", {{"lit", Access::sample}, {"depth", Access::depthRead}, {"optics", Access::color}});
+    g.add("Light", {{"depth", Access::depthRead}, {"lit", Access::storage}});
+    g.add("Surfaces", {{"depth", Access::depth}});
+    auto plan = g.compile("Display");
+    REQUIRE(plan.steps.size() == 4);
+    CHECK(g.pass(plan.steps[0].pass).name == "Surfaces");
+    CHECK(g.pass(plan.steps[1].pass).name == "Light");
+    CHECK(g.pass(plan.steps[2].pass).name == "Clear");
+    CHECK(g.pass(plan.steps[3].pass).name == "Display");
+    // Depth transitions once from depth to depthRead before Light, never again.
+    CHECK(plan.steps[1].transitions.front().before == Access::depth);
+    CHECK(plan.steps[1].transitions.front().after == Access::depthRead);
+    for (size_t i = 2; i < plan.steps.size(); ++i)
+        for (const auto& t : plan.steps[i].transitions)
+            CHECK(t.resource != "depth");
+}

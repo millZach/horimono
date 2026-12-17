@@ -1,5 +1,6 @@
 #pragma once
 #include "acceleration.hpp"
+#include "lights.hpp"
 #include "overlay.hpp"
 #include "resolution.hpp"
 #include <tatara/application.hpp>
@@ -16,7 +17,7 @@ public:
     FrameTime timing;
 private:
     void resize(VkExtent2D size, VkFormat format, bool windowed);
-    void parameters(const Camera& camera);
+    void parameters(const Camera& camera, float dt);
     void surfaces(VkCommandBuffer cmd);
     void composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final);
     void readback(VkCommandBuffer cmd);
@@ -26,6 +27,7 @@ private:
     const Options& options_;
     RenderScale scale;
     Resolution resolution;
+    LightPicker lights;
     VkExtent2D outputSize{};
     World world;
     Acceleration acceleration;

@@ -10,6 +10,23 @@
 
 namespace cook {
 namespace {
+// glTF emissive textures are sRGB. Average the source texels in linear
+// space even when the corresponding BC7 chain was already cached.
+glm::vec3 meanColor(const uint8_t* pixels, size_t count) {
+    static const auto linear = [] {
+        std::array<double, 256> table{};
+        for (size_t i = 0; i < table.size(); ++i) {
+            double x = static_cast<double>(i) / 255.;
+            table[i] = x <= .04045 ? x / 12.92 : std::pow((x + .055) / 1.055, 2.4);
+        }
+        return table;
+    }();
+    glm::dvec3 sum(0);
+    for (size_t i = 0; i < count; ++i, pixels += 4)
+        sum += glm::dvec3(linear[pixels[0]], linear[pixels[1]], linear[pixels[2]]);
+    return glm::vec3(sum / static_cast<double>(count));
+}
+
 void normalizeMip(const DirectX::Image& image) {
     for (size_t y = 0; y < image.height; ++y) {
         auto pixel = image.pixels + y * image.rowPitch;
@@ -23,7 +40,7 @@ void normalizeMip(const DirectX::Image& image) {
 }
 } // namespace
 
-TextureRef Cache::texture(Bytes png, TextureFormat format) {
+TextureRef Cache::texture(Bytes png, TextureFormat format, glm::vec3* mean) {
     using namespace DirectX;
     require(png.size() > 24 && png.size() <= INT_MAX && png[24] == 8, "Texture must be an 8-bit PNG");
     int width{}, height{}, channels{};
@@ -35,11 +52,14 @@ TextureRef Cache::texture(Bytes png, TextureFormat format) {
     TextureRef ref{hash(png, static_cast<uint32_t>(format), textureVersion), format, side};
     std::lock_guard lock(textureLocks[ref.key.low % textureLocks.size()]);
     auto path = folder / (ref.key.hex() + ".bc");
-    if (fs::exists(path) && fs::file_size(path) == textureBytes(side)) return ref;
+    const bool cached = fs::exists(path) && fs::file_size(path) == textureBytes(side);
+    if (cached && !mean) return ref;
 
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
         stbi_load_from_memory(png.data(), length, &width, &height, &channels, 4), stbi_image_free);
     require(bool(pixels), "Cannot decode PNG texture");
+    if (mean) *mean = meanColor(pixels.get(), side * side);
+    if (cached) return ref;
     const bool color = format == TextureFormat::bc7Srgb;
     const bool normal = format == TextureFormat::bc5;
     const auto source = color ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;

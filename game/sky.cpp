@@ -1,9 +1,35 @@
 #include "yard.hpp"
 #include "shaders/sky_data.h"
+#include <cmath>
 #include <span>
+#include <utility>
 
 namespace yard {
 void lightYard(tatara::Scene& scene) {
+    // Store the original output once. Fading the material changes both
+    // the paper seen by rays and the source measured from that paper.
+    struct Schedule { size_t index; glm::vec3 day, night; };
+    std::vector<Schedule> schedule;
+    for (size_t i = 0; i < scene.materialNames.size(); ++i) {
+        const auto& name = scene.materialNames[i];
+        auto radiance = scene.materials[i].emissiveColor;
+        if (name.starts_with("m.lantern-")) schedule.push_back({i, glm::vec3(0), radiance});
+        // The orbital yards switch to blue-white working lights at dusk.
+        // Their narrow windows cover little solid angle from the ground.
+        // Eight stops in blue give about a quarter of the moon's irradiance
+        // on open ground. Keep their exported daytime appearance intact.
+        if (name.starts_with("m.orbital-windows"))
+            schedule.push_back({i, radiance, radiance * glm::vec3(20, 64, 256)});
+    }
+    if (!schedule.empty()) {
+        scene.update = [tick = std::move(scene.update), lamps = std::move(schedule)](tatara::Frame frame) {
+            if (tick) tick(frame);
+            float level = glm::smoothstep(5.5f, 6.5f, std::abs(frame.hours - 12));
+            for (const auto& lamp : lamps)
+                frame.materials[lamp.index].emissiveColor = glm::mix(lamp.day, lamp.night, level);
+        };
+    }
+
     auto& env = scene.environment;
     env.noon = {-.73f, .78f, .32f};
     env.evening = {.46f, 0, -.91f};

@@ -29,6 +29,6 @@ private:
 struct Navigation {
     Camera camera;
     bool detached{};
-    Camera advance(Scene& scene, Input input, float dt, float seconds, bool windowed);
+    Camera advance(Scene& scene, Input input, float dt, float seconds, bool windowed, float hours = 12);
 };
 } // namespace tatara

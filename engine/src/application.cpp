@@ -109,7 +109,7 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
     for (uint32_t i = 0; i < options.warmup + options.frames; ++i) {
         const float seconds = (static_cast<float>(i) - static_cast<float>(options.warmup)) / 60.f;
         auto input = options.script && i >= options.warmup ? options.script(i - options.warmup) : Input{};
-        auto camera = navigation.advance(scene, input, 1.f / 60, seconds, false);
+        auto camera = navigation.advance(scene, input, 1.f / 60, seconds, false, renderer.settings.hours);
         const auto prepared = Clock::now();
         renderer.draw(camera, nullptr, i + 1 == options.warmup + options.frames);
         validation.check();
@@ -172,7 +172,8 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
         auto seconds = static_cast<float>(now - start) * 1e-9f;
         float dt = static_cast<float>(now - last) * 1e-9f;
         last = now;
-        auto camera = navigation.advance(scene, flight.read(renderer.settings.hours, dt), dt, seconds, true);
+        auto input = flight.read(renderer.settings.hours, dt);
+        auto camera = navigation.advance(scene, input, dt, seconds, true, renderer.settings.hours);
         renderer.draw(camera, &target, false, dt);
         target.present();
         validation.check();

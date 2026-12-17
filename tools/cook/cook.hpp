@@ -26,7 +26,7 @@ struct Cache {
 
     Key hash(Bytes input, uint32_t kind, uint32_t revision = version) const;
     void save(const fs::path& path, Bytes bytes) const;
-    TextureRef texture(Bytes png, TextureFormat format);
+    TextureRef texture(Bytes png, TextureFormat format, glm::vec3* mean = nullptr);
     Model importModel(Bytes glb);
     Key asset(const fs::path& path, Model& data);
     void character(const fs::path& path, const std::vector<fs::path>& clips);

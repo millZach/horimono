@@ -15,7 +15,8 @@ struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
     glm::vec4 eyeHours, sun, sunTint, size, outputSize, jitter, skyLight, groundLight;
     glm::uvec4 controls;
-    glm::vec4 lights[12], intensity[12];
+    glm::vec4 lights[LightPicker::capacity], intensity[LightPicker::capacity];
+    glm::uvec4 sources[LightPicker::capacity / 4];
 };
 
 VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
@@ -46,8 +47,6 @@ void beginRendering(VkCommandBuffer cmd, VkExtent2D size, std::span<const VkRend
 Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     : settings(options.settings), gpu_(gpu), scene_(scene), options_(options), scale(options.renderScale),
       world(gpu), acceleration(gpu), programs(gpu) {
-    if (scene.lights.size() > std::size(FrameData{}.lights))
-        throw std::runtime_error("Scene exceeds the light array in the frame uniform");
     world.load(scene);
     acceleration.create(world);
     frame.create(gpu, sizeof(FrameData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
@@ -225,7 +224,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::bloom, graph->image("Bloom"));
 }
 
-void Renderer::parameters(const Camera& camera) {
+void Renderer::parameters(const Camera& camera, float dt) {
     auto size = graph->size();
     float w = static_cast<float>(size.width), h = static_cast<float>(size.height);
     FrameData data{};
@@ -267,11 +266,10 @@ void Renderer::parameters(const Camera& camera) {
     data.jitter.w = std::exp2(scene_.exposureStops);
     previousSettings = settings;
     size_t i = 0;
-    for (const auto& light : scene_.lights) {
-        float gain = glm::mix(light.gain.night, light.gain.day, day);
-        if (gain <= light.minimumGain) continue;
+    for (const auto& light : lights.select(scene_, camera, outW / outH, day, dt)) {
         data.lights[i] = {light.position, 1.f / (light.range * light.range)};
-        data.intensity[i] = {light.intensity * gain, light.radius};
+        data.intensity[i] = {light.intensity, light.radius};
+        data.sources[i / 4][i % 4] = light.instance;
         ++i;
     }
     frame.write(&data, sizeof(data));
@@ -370,7 +368,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     }
     if (inspector) inspector->update(output, size, dt, timing, world, settings, scale);
     copying = readPixels;
-    parameters(camera);
+    parameters(camera, dt);
     graph->record(gpu_.begin());
     if (target) gpu_.submit(target->acquired, target->rendered());
     else gpu_.submit();

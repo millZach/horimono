@@ -103,10 +103,10 @@ void Flight::fly(Camera& camera, const Input& input, float dt) {
     camera.eye += direction * (distance / std::max(1.f, glm::length(direction)));
 }
 
-Camera Navigation::advance(Scene& scene, Input input, float dt, float seconds, bool windowed) {
+Camera Navigation::advance(Scene& scene, Input input, float dt, float seconds, bool windowed, float hours) {
     if (scene.followCamera && input.toggleCamera) detached = !detached;
     const bool flying = detached || (!scene.followCamera && windowed);
-    scene.advance(dt, seconds, flying ? Input{} : input);
+    scene.advance(dt, seconds, flying ? Input{} : input, hours);
     if (flying) Flight::fly(camera, input, dt);
     else camera = scene.camera(seconds);
     return camera;

@@ -11,12 +11,13 @@
 // to the layout or the cooking rules to invalidate old content keys.
 namespace tatara::cooked {
 namespace fs = std::filesystem;
-inline constexpr uint32_t version = 4;
+inline constexpr uint32_t version = 5;
 // A new manifest or mesh layout need not invalidate compressed mip chains.
 inline constexpr uint32_t textureVersion = 2;
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(Vertex) == 64 && sizeof(Material) == 80 && sizeof(glm::mat4) == 64);
 static_assert(sizeof(Influences) == 20 && sizeof(Transform) == 40 && sizeof(Motion) == 28);
+static_assert(sizeof(Emitter) == 36);
 
 struct Key {
     uint64_t high{}, low{};
@@ -129,6 +130,7 @@ template<class IO> void model(IO& io, Model& data) {
         io.array(mesh->vertices);
         io.array(mesh->indices);
         io.array(mesh->influences);
+        io.array(mesh->emitters);
     }
     io.list(data.skeleton, [&](Joint& joint) {
         io.array(joint.name);

@@ -1,5 +1,6 @@
 #include "cooked.hpp"
 #include <algorithm>
+#include <cmath>
 #include <map>
 
 namespace tatara {
@@ -89,6 +90,13 @@ struct Loader {
             for (auto& vertex : mesh->vertices) {
                 require(vertex.material < data.materials.size(), "Invalid cooked material index");
                 vertex.material += firstMaterial;
+            }
+            for (auto& light : mesh->emitters) {
+                require(light.material < data.materials.size() && light.area > 0 && light.radius > 0 &&
+                        std::isfinite(light.area + light.radius + glm::dot(light.center, light.center)) &&
+                        glm::all(glm::greaterThanEqual(light.mean, glm::vec3(0))) &&
+                        glm::all(glm::lessThanEqual(light.mean, glm::vec3(1))), "Invalid cooked emitter");
+                light.material += firstMaterial;
             }
             mesh->masked = mesh == &data.masked;
             mesh->objectCount = scene.meshes.size() == firstMesh ? 1u : 0u;

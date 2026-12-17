@@ -78,11 +78,15 @@ float4 previousLight(float3 at, float3 n, bool skinned) {
 // Small emitters are also sampled explicitly. Use the balance between
 // their projected solid angle and the cosine sampler to avoid counting
 // a rare high-energy hit as a second full copy of a direct light.
-float emissionWeight(float3 at, float distance) {
+float emissionWeight(float3 at, float distance, uint instance) {
     [loop] for (uint i = 0; i < 12; ++i) {
         if (frame.lights[i].w <= 0) break;
         float3 delta = at - frame.lights[i].xyz;
         float radius2 = frame.intensity[i].w * frame.intensity[i].w;
+        // A long row of bright panels can extend well past the shadow
+        // sampling sphere. Identify the actual source even on its ends.
+        if (frame.sources[i / 4][i % 4] == instance)
+            return radius2 * radius2 / max(1e-12, radius2 * radius2 + pow(distance, 4));
         if (radius2 > 0 && dot(delta, delta) <= radius2)
             return radius2 / (radius2 + distance * distance);
     }
@@ -107,7 +111,7 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v) {
     color += s.glow.rgb;
 #endif
     float3 at = ray.Origin + hit.distance * direction;
-    if (any(color > 0)) color *= emissionWeight(at, hit.distance);
+    if (any(color > 0)) color *= emissionWeight(at, hit.distance, hit.instance);
     float nl = dot(s.normal, frame.sun.xyz);
     float facing = nl < 0 ? -1 : 1;
     if (dot(s.normal, direction) >= 0) return color;

@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 #include <tatara/assets.hpp>
+#include "lights.hpp"
 #include <algorithm>
 #include <fstream>
 #include <set>
@@ -63,6 +64,21 @@ TEST_CASE("binary scene loads shared geometry, material maps and collision witho
     const auto& light = scene.materials.at(static_cast<size_t>(lens - scene.materialNames.begin()));
     CHECK(light.emissiveColor.r == 3);
     CHECK(scene.textures.at(light.emissiveMap).format == TextureFormat::bc7Srgb);
+    const auto& sources = scene.meshes[scene.objects[3].mesh].emitters;
+    REQUIRE(sources.size() == 1);
+    const auto& cap = sources.front();
+    CHECK(&scene.materials.at(cap.material) == &light);
+    CHECK(glm::distance(cap.center, glm::vec3(0, 1.43f, 0)) < .0001f);
+    CHECK(cap.area == doctest::Approx(2 * .74 * .74 + 4 * .74 * .26));
+    // Three bright columns per dark column, averaged after sRGB decoding.
+    CHECK(glm::distance(cap.mean, glm::vec3(.759887f, .281500f, .014840f)) < .00001f);
+    LightPicker picker;
+    auto placed = picker.select(scene, {}, 1, 0, 1.f/60);
+    REQUIRE(placed.size() == 4);
+    CHECK(glm::distance(placed[0].position, glm::vec3(-8.2f, 1.43f*.55f, 3.15f)) < .0001f);
+    CHECK(placed[0].intensity.r == doctest::Approx(cap.mean.r * 3 * cap.area * .7 / 4));
+    scene.materials[cap.material].emissiveColor = {};
+    CHECK(picker.select(scene, {}, 1, 0, 1.f/60).empty());
 }
 
 TEST_CASE("the loader rejects missing, stale or truncated caches") {

@@ -17,6 +17,7 @@ struct Frame {
     uint4 controls;   // Frame number, enabled effects, debug view, valid history
     float4 lights[12];    // position, inverse squared range
     float4 intensity[12]; // radiant intensity, emitter radius
+    uint4 sources[3]; // owning instances, four per vector
 };
 struct Vertex {
     float3 position;

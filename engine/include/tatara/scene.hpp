@@ -52,6 +52,16 @@ struct Influences {
     glm::vec4 weights{};
 };
 
+// One isotropic source per emissive primitive in model space. Multiplying
+// the linear texture mean by the live material gives its radiance.
+struct Emitter {
+    glm::vec3 center{};
+    float radius{};
+    glm::vec3 mean{1};
+    float area{};
+    uint32_t material{};
+};
+
 // Placements of a mesh also share its pose. An empty influence array
 // leaves rigid geometry on the static path.
 struct Mesh {
@@ -61,6 +71,7 @@ struct Mesh {
     bool masked{};
     std::vector<Influences> influences;
     uint32_t firstJoint{};
+    std::vector<Emitter> emitters;
 };
 
 // A placement references immutable mesh data. Keeping its history here lets
@@ -77,6 +88,7 @@ struct Frame {
     std::span<Material> materials;
     std::span<glm::mat4> joints;
     Input input;
+    float hours = 12;
 };
 
 struct Light {
@@ -159,10 +171,10 @@ struct Scene {
     bool followCamera{};
     std::function<void(Frame)> update;
 
-    void advance(float dt, float seconds, Input input = {}) {
+    void advance(float dt, float seconds, Input input = {}, float hours = 12) {
         if (!update) return;
         for (auto& object : objects) object.previous = object.transform;
-        update({dt, seconds, objects, materials, joints, input});
+        update({dt, seconds, objects, materials, joints, input, hours});
     }
 };
 } // namespace tatara

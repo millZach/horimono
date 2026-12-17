@@ -1,6 +1,33 @@
 #include <doctest/doctest.h>
 #include "../engine/shaders/neutral.h"
 #include "daylight.hpp"
+#include "lights.hpp"
+
+TEST_CASE("a camera turn fades light slots between two sets of visible sources") {
+    tatara::Scene scene;
+    tatara::Camera camera;
+    tatara::LightPicker picker;
+    for (float z : {-10.f, 10.f})
+        for (int i = 0; i < 12; ++i)
+            scene.lights.push_back({{.1f * i, 0, z}, 4, glm::vec3(1)});
+    auto sample = [&] {
+        auto lights = picker.select(scene, camera, 1, 0, 1.f / 60);
+        REQUIRE(lights.size() <= 12);
+        glm::vec2 power{};
+        for (auto& light : lights) power[light.position.z > 0 ? 1 : 0] += light.intensity.r;
+        return power;
+    };
+    auto previous = sample();
+    CHECK(previous == glm::vec2(12, 0));
+    camera.aimAt({0, 0, 1});
+    for (int frame = 0; frame < 60; ++frame) {
+        auto next = sample();
+        CHECK(next.x + next.y >= 9);
+        CHECK(glm::distance(previous, next) < .6f);
+        previous = next;
+    }
+    CHECK(previous == glm::vec2(0, 12));
+}
 
 TEST_CASE("Khronos PBR Neutral in linear Rec. 709") {
     // Values evaluated in double precision from the published equations,

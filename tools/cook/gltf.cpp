@@ -12,12 +12,34 @@ namespace cook {
 namespace {
 using namespace std::string_view_literals;
 
+// A primitive can include many triangles of quite different sizes. Its
+// centre and power must not depend on how densely it was tessellated.
+Emitter measure(const Mesh& mesh, size_t first, uint32_t material, glm::vec3 mean) {
+    auto point = [&](size_t i) { return glm::dvec3(mesh.vertices[mesh.indices[i]].position); };
+    double area = 0;
+    glm::dvec3 moment(0);
+    for (size_t i = first; i < mesh.indices.size(); i += 3) {
+        auto a = point(i), b = point(i+1), c = point(i+2);
+        double triangle = .5 * glm::length(glm::cross(b-a, c-a));
+        area += triangle;
+        moment += (a + b + c) * (triangle / 3.);
+    }
+    require(area > 0 && std::isfinite(static_cast<float>(area)), "Invalid emissive surface area");
+    auto center = moment / area;
+    double radius = 0;
+    for (size_t i = first; i < mesh.indices.size(); ++i)
+        radius = std::max(radius, glm::distance(point(i), center));
+    return {glm::vec3(center), static_cast<float>(radius), mean, static_cast<float>(area), material};
+}
+
 struct Importer {
     Cache& cache;
     Model model;
     std::map<const cgltf_material*, uint32_t> rows;
 
-    uint32_t texture(const cgltf_texture_view& view, const char* role, TextureFormat format) {
+    std::vector<glm::vec3> emissionMeans;
+
+    uint32_t texture(const cgltf_texture_view& view, const char* role, TextureFormat format, glm::vec3* mean = nullptr) {
         auto image = view.texture ? view.texture->image : nullptr;
         if (!image || !image->buffer_view)
             throw std::runtime_error(std::string("Missing embedded ") + role + " texture");
@@ -25,7 +47,7 @@ struct Importer {
         require(view.texcoord == 0 && !view.has_transform, "Textures must use the asset's single UV set");
         const auto* bytes = cgltf_buffer_view_data(image->buffer_view);
         require(bytes != nullptr, "Missing texture data");
-        auto ref = cache.texture({bytes, image->buffer_view->size}, format);
+        auto ref = cache.texture({bytes, image->buffer_view->size}, format, mean);
         auto it = std::ranges::find(model.textures, ref.key, &TextureRef::key);
         auto index = static_cast<uint32_t>(it - model.textures.begin());
         if (it == model.textures.end()) model.textures.push_back(ref);
@@ -58,8 +80,11 @@ struct Importer {
         }
         m.emissiveColor = glm::make_vec3(source.emissive_factor);
         if (source.has_emissive_strength) m.emissiveColor *= source.emissive_strength.emissive_strength;
+        require(glm::all(glm::greaterThanEqual(m.emissiveColor, glm::vec3(0))) &&
+                std::isfinite(glm::length(m.emissiveColor)), "Invalid emissive colour or strength");
+        auto& mean = emissionMeans.emplace_back(1.f);
         if (source.emissive_texture.texture)
-            m.emissiveMap = texture(source.emissive_texture, "emissive", TextureFormat::bc7Srgb);
+            m.emissiveMap = texture(source.emissive_texture, "emissive", TextureFormat::bc7Srgb, &mean);
         return it->second;
     }
 
@@ -145,6 +170,7 @@ struct Importer {
         auto row = material(*prim.material);
         auto& mesh = prim.material->alpha_mode == cgltf_alpha_mode_mask ? model.masked : model.solid;
         influences(prim, pos->count, mesh);
+        const auto first = mesh.indices.size();
         indices(prim, pos->count, mesh.vertices.size(), mesh.indices);
         const glm::mat3 basis(transform);
         float determinant = glm::determinant(basis);
@@ -161,6 +187,8 @@ struct Importer {
             if (tint) v.tint = glm::packUnorm4x8(glm::vec4(glm::vec3(read(*tint, i)), 1));
             if (wind) v.wind = glm::vec2(read(*wind, i));
         }
+        if (model.materials[row].emissiveColor != glm::vec3(0))
+            mesh.emitters.push_back(measure(mesh, first, row, emissionMeans[row]));
     }
 
     void node(const cgltf_node& source) {
@@ -213,7 +241,7 @@ Model Cache::importModel(Bytes glb) {
     auto data = parseGlb(glb);
     auto scene = data->scene ? data->scene : data->scenes;
     require(scene != nullptr, "Missing glTF scene");
-    Importer importer{*this, {}, {}, {}};
+    Importer importer{*this, {}, {}, {}, {}};
     if (data->skins_count) {
         auto bind = bindPose(*data);
         importer.model.skeleton = std::move(bind.skeleton);

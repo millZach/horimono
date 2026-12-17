@@ -1,5 +1,6 @@
 #pragma once
 #include <tatara/assets.hpp>
+#include <tatara/sim.hpp>
 #include <bit>
 #include <compare>
 #include <fstream>
@@ -14,10 +15,20 @@ namespace fs = std::filesystem;
 inline constexpr uint32_t version = 5;
 // A new manifest or mesh layout need not invalidate compressed mip chains.
 inline constexpr uint32_t textureVersion = 2;
+// Independent versions for simulation assets so mesh/scene caches stay valid.
+inline constexpr uint32_t groomVersion = 1;
+inline constexpr uint32_t clothVersion = 1;
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(Vertex) == 64 && sizeof(Material) == 80 && sizeof(glm::mat4) == 64);
 static_assert(sizeof(Influences) == 20 && sizeof(Transform) == 40 && sizeof(Motion) == 28);
 static_assert(sizeof(Emitter) == 36);
+static_assert(sizeof(BodyCapsule) == 48 && sizeof(WorldCapsule) == 80);
+static_assert(sizeof(GroomGuidePoint) == 64 && sizeof(GroomGuideStrand) == 32);
+static_assert(sizeof(GroomRenderStrand) == 64 && sizeof(GroomRenderPoint) == 16);
+static_assert(sizeof(GroomProxyBinding) == 48);
+static_assert(sizeof(ClothParticle) == 80 && sizeof(ClothTriangle) == 48);
+static_assert(sizeof(ClothHinge) == 32 && sizeof(ClothRenderBinding) == 48);
+static_assert(sizeof(ClothSubmeshRange) == 16 && sizeof(ClothProxyContact) == 32);
 
 struct Key {
     uint64_t high{}, low{};
@@ -113,11 +124,48 @@ public:
     }
 };
 
-template<class IO> void header(IO& io, uint32_t magic) {
-    uint32_t tag = magic, revision = version;
+class Writer {
+    std::ofstream file;
+    std::string path;
+
+    void writeLength(size_t count) {
+        if (count > UINT32_MAX) throw std::runtime_error("Cooked array exceeds uint32_t length: " + path);
+        uint32_t n = static_cast<uint32_t>(count);
+        scalar(n);
+    }
+public:
+    explicit Writer(const fs::path& name) : file(name, std::ios::binary | std::ios::trunc), path(name.string()) {
+        if (!file) throw std::runtime_error("Cannot open cooked file for write: " + path);
+    }
+    void bytes(const void* data, size_t n) {
+        if (n && !file.write(static_cast<const char*>(data), static_cast<std::streamsize>(n)))
+            throw std::runtime_error("Failed writing cooked file: " + path);
+    }
+    void finish() {
+        file.flush();
+        if (!file) throw std::runtime_error("Failed flushing cooked file: " + path);
+    }
+    template<class T> void scalar(const T& value) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        bytes(&value, sizeof(T));
+    }
+    template<class Container> void array(const Container& values) {
+        using T = typename Container::value_type;
+        static_assert(std::is_trivially_copyable_v<T>);
+        writeLength(values.size());
+        bytes(values.data(), values.size() * sizeof(T));
+    }
+    template<class T, class F> void list(std::vector<T>& values, F item) {
+        writeLength(values.size());
+        for (auto& value : values) item(value);
+    }
+};
+
+template<class IO> void header(IO& io, uint32_t magic, uint32_t expected = version) {
+    uint32_t tag = magic, revision = expected;
     io.scalar(tag);
     io.scalar(revision);
-    if (tag != magic || revision != version)
+    if (tag != magic || revision != expected)
         throw std::runtime_error("Wrong file type or cooked version, rerun tatara-cook");
 }
 
@@ -176,5 +224,40 @@ template<class IO> void manifest(IO& io, Manifest& data) {
     io.scalar(data.exposureStops);
     io.scalar(data.air.color);
     io.array(data.air.stops);
+}
+
+template<class IO> void groom(IO& io, GroomAsset& data) {
+    header(io, 0x4d524754, groomVersion); // TGRM
+    io.scalar(data.skeletonKey);
+    io.scalar(data.rootJoint);
+    io.scalar(data.tieJoint);
+    io.scalar(data.fallbackMeshIndex);
+    io.scalar(data.bindGravity);
+    io.array(data.guides);
+    io.array(data.guidePoints);
+    io.array(data.strands);
+    io.array(data.strandPoints);
+    io.array(data.proxyBindings);
+    for (auto mesh : {&data.proxyOpaque, &data.proxyMasked}) {
+        io.array(mesh->vertices);
+        io.array(mesh->indices);
+        io.array(mesh->influences);
+        io.array(mesh->emitters);
+    }
+    io.array(data.colliders);
+}
+
+template<class IO> void cloth(IO& io, ClothAsset& data) {
+    header(io, 0x544c4354, clothVersion); // TCLT
+    io.scalar(data.skeletonKey);
+    io.array(data.particles);
+    io.array(data.triangles);
+    io.array(data.hinges);
+    io.array(data.renderBindings);
+    io.array(data.renderRanges);
+    io.array(data.proxyContacts);
+    io.array(data.colliders);
+    io.array(data.triangleColorOffsets);
+    io.array(data.hingeColorOffsets);
 }
 } // namespace tatara::cooked

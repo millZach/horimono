@@ -24,7 +24,9 @@ public:
 private:
     Gpu& gpu_;
     Programs& programs_;
-    Image font;
+    void fitHeight(uint32_t height);
+    float uiScale{};
+    std::unique_ptr<Image> font;
     ImGuiContext* context{};
     VkPipeline pipeline{};
     std::unique_ptr<Buffer> vertices, indices;

@@ -10,8 +10,9 @@ namespace {
 constexpr ImVec4 accent{1.f, .59f, .35f, 1};
 constexpr ImVec4 muted{.67f, .73f, .8f, 1};
 
-void theme() {
+void theme(float scale) {
     auto& style = ImGui::GetStyle();
+    style = ImGuiStyle{};
     style.WindowPadding = {16, 14};
     style.WindowBorderSize = 0;
     style.WindowRounding = 8;
@@ -20,6 +21,7 @@ void theme() {
     style.ItemSpacing = {8, 7};
     style.GrabRounding = 5;
     style.ScrollbarSize = 10;
+    style.ScaleAllSizes(scale);
     auto colors = style.Colors;
     colors[ImGuiCol_WindowBg] = {.045f, .075f, .103f, .96f};
     colors[ImGuiCol_PopupBg] = {.078f, .11f, .15f, 1};
@@ -40,10 +42,10 @@ void right(const char* text) {
     ImGui::TextUnformatted(text);
 }
 
-void resolutionControls(VkExtent2D size, RenderScale& scale) {
+void resolutionControls(VkExtent2D size, RenderScale& scale, float unit) {
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Render");
-    ImGui::SameLine(91);
+    ImGui::SameLine(91 * unit);
     auto mode = [&](const char* label, bool automatic) {
         bool selected = scale.automatic == automatic;
         if (selected) ImGui::PushStyleColor(ImGuiCol_Text, accent);
@@ -59,8 +61,8 @@ void resolutionControls(VkExtent2D size, RenderScale& scale) {
     if (!scale.automatic) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Scale");
-        ImGui::SameLine(91);
-        ImGui::SetNextItemWidth(-54);
+        ImGui::SameLine(91 * unit);
+        ImGui::SetNextItemWidth(-54 * unit);
         int percent = static_cast<int>(std::round(scale.fixed * 100));
         if (ImGui::SliderInt("##Scale", &percent, 50, 100, "", ImGuiSliderFlags_NoInput))
             scale.fixed = static_cast<float>(percent) / 100;
@@ -69,30 +71,30 @@ void resolutionControls(VkExtent2D size, RenderScale& scale) {
     }
 }
 
-void controls(Settings& settings) {
+void controls(Settings& settings, float unit) {
     constexpr const char* names[]{"Lit", "Base colour", "Normals", "Roughness", "Shadow", "Ambient",
                                   "Reflection", "Motion"};
     int view = static_cast<int>(settings.view);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("View");
-    ImGui::SameLine(91);
+    ImGui::SameLine(91 * unit);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::Combo("##View", &view, names, IM_ARRAYSIZE(names))) settings.view = static_cast<View>(view);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Time");
-    ImGui::SameLine(91);
-    ImGui::SetNextItemWidth(-54);
+    ImGui::SameLine(91 * unit);
+    ImGui::SetNextItemWidth(-54 * unit);
     int minutes = static_cast<int>(std::round(settings.hours * 60)) % 1440;
     if (ImGui::SliderInt("##Time", &minutes, 0, 1439, "", ImGuiSliderFlags_NoInput))
         settings.hours = static_cast<float>(minutes) / 60;
     ImGui::SameLine();
     ImGui::Text("%02d:%02d", minutes / 60, minutes % 60);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {2, 2});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {2 * unit, 2 * unit});
     ImGui::Checkbox("Shadows", &settings.shadows);
-    ImGui::SameLine(164);
+    ImGui::SameLine(164 * unit);
     ImGui::Checkbox("Ambient", &settings.ambient);
     ImGui::Checkbox("Reflections", &settings.reflections);
-    ImGui::SameLine(164);
+    ImGui::SameLine(164 * unit);
     ImGui::Checkbox("Noise filter", &settings.filter);
     ImGui::PopStyleVar();
 }
@@ -127,28 +129,39 @@ void breakdown(const FrameTime& stats) {
 }
 } // namespace
 
-Overlay::Overlay(Gpu& gpu, Programs& programs) : gpu_(gpu), programs_(programs), font(gpu) {
+Overlay::Overlay(Gpu& gpu, Programs& programs) : gpu_(gpu), programs_(programs) {
     IMGUI_CHECKVERSION();
     std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)> owner(
         ImGui::CreateContext(), ImGui::DestroyContext);
     auto& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
-    ImFontConfig config;
-    config.SizePixels = 16;
-    io.Fonts->AddFontDefaultVector(&config);
-    unsigned char* pixels{};
-    int w{}, h{};
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
-    font.uploadRgba({static_cast<uint32_t>(w), static_cast<uint32_t>(h)},
-                    std::as_bytes(std::span(pixels, size_t(w) * h * 4)));
-    programs_.image(Binding::font, font);
-    io.Fonts->SetTexID(1);
-    theme();
     context = owner.release();
 }
 
 Overlay::~Overlay() { ImGui::DestroyContext(context); }
+
+void Overlay::fitHeight(uint32_t height) {
+    // Rasterize at an integral display size. Changing the render scale never
+    // rebuilds the atlas. Keep the 1080p font legible in smaller windows.
+    const float fontSize = std::max(16.f, std::round(16.f * static_cast<float>(height) / 1080.f));
+    if (fontSize == 16 * uiScale) return;
+    uiScale = fontSize / 16;
+    auto& io = ImGui::GetIO();
+    io.Fonts->Clear();
+    ImFontConfig config;
+    config.SizePixels = fontSize;
+    io.Fonts->AddFontDefaultVector(&config);
+    unsigned char* pixels{};
+    int w{}, h{};
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+    font = std::make_unique<Image>(gpu_);
+    font->uploadRgba({static_cast<uint32_t>(w), static_cast<uint32_t>(h)},
+                     std::as_bytes(std::span(pixels, size_t(w) * h * 4)));
+    programs_.image(Binding::font, *font);
+    io.Fonts->SetTexID(1);
+    theme(uiScale);
+}
 
 void Overlay::configure(VkFormat format) {
     pipeline = programs_.graphics("overlayVS", "overlayPS", std::array{format}, VK_FORMAT_UNDEFINED, true);
@@ -220,13 +233,15 @@ void Overlay::update(VkExtent2D size, VkExtent2D renderSize, float dt, const Fra
         }
     }
     if (!visible) return;
+    fitHeight(size.height);
     auto& io = ImGui::GetIO();
     io.DisplaySize = {static_cast<float>(size.width), static_cast<float>(size.height)};
     io.DeltaTime = std::max(.0001f, dt);
     ImGui::NewFrame();
-    ImGui::SetNextWindowPos({16, 16});
-    float w = std::clamp(io.DisplaySize.x - 32, 284.f, 340.f);
-    ImGui::SetNextWindowSizeConstraints({w, 0}, {w, std::max(96.f, io.DisplaySize.y - 32)});
+    float margin = 16 * uiScale;
+    ImGui::SetNextWindowPos({margin, margin});
+    float w = std::clamp(io.DisplaySize.x - 2 * margin, 284 * uiScale, 340 * uiScale);
+    ImGui::SetNextWindowSizeConstraints({w, 0}, {w, std::max(96.f, io.DisplaySize.y - 2 * margin)});
     ImGui::Begin("Tatara", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
                                     ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
@@ -249,9 +264,9 @@ void Overlay::update(VkExtent2D size, VkExtent2D renderSize, float dt, const Fra
     right(text);
     ImGui::Spacing();
     ImGui::Separator();
-    resolutionControls(renderSize, scale);
+    resolutionControls(renderSize, scale, uiScale);
     ImGui::Separator();
-    controls(settings);
+    controls(settings, uiScale);
     ImGui::Spacing();
     ImGui::Separator();
     breakdown(stats);

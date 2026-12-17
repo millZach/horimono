@@ -92,8 +92,11 @@ float3 shadeEyeReflectedHit(Hit hit, float3 origin, float3 dir, uint2 pixel) {
     float sun = visibility(pHit, toward, frame.sun.xyz, -dir);
     bool skinned = objects[hit.instance].range.w != 0xffffffffu;
     float3 diffuse = 0;
-    if (frame.controls.y & Effect::indirect)
-        diffuse = previousLight(pHit + prevDelta, s.normal, skinned, isEyeGlobeProfile(s.profile)).rgb;
+    if (frame.controls.y & Effect::indirect) {
+        float4 measured = previousLight(pHit + prevDelta, s.normal, skinned, isEyeGlobeProfile(s.profile));
+        if (measured.a != 0) diffuse = measured.rgb;
+        else diffuse = traceIndirect(pixel, pHit, s.normal, -dir);
+    }
     float3 color = frame.sunTint.rgb * frame.sun.w * sun * brdf(s, -dir, frame.sun.xyz)
                  + s.glow.rgb + s.albedo * s.emission + indirectDiffuse(s, diffuse, -dir);
     return aerial(min(color, 12.0), dir, t);

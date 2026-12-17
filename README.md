@@ -31,6 +31,14 @@ Unpack **horimono-windows.zip** or **horimono-linux.tar.gz** from the Desktop wo
 | Toggle borderless fullscreen | F11 | |
 | Quit | Esc | |
 
+### Render size
+
+The window starts in **Auto**. It keeps the display's shape and renders up to 2,073,600 pixels. When GPU time stays above 14 ms it reduces the scene resolution, down to 60% of that starting width and height. It increases resolution again with sustained headroom. The final image is scaled to the display with a cubic filter. Text stays at native resolution.
+
+Press F1 to see the render size. Choose **Fixed** to set a percentage of the window from 50% to 100%, or **Auto** to resume tracking GPU time.
+
+Captures default to the requested size. Pass `--render-scale auto` for adaptive resolution or `--render-scale 0.75` for 75% of each axis. A positive `--frame-budget` in milliseconds selects Auto unless a fixed scale is explicitly set.
+
 ## Build from source
 
 Install Git, Python 3, CMake 3.24 or later and Ninja. The first build needs network access. The build script checks out the pinned vcpkg revision, bootstraps it, installs the [dependencies](THIRD_PARTY.md) including DXC, compiles HLSL and C++20, and runs the CPU tests.
@@ -55,7 +63,7 @@ python tools/build.py --frame-check
 python tools/perf.py
 ```
 
-- **Frame check** renders six views at 960 × 540 without a desktop. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average. Inspect captures in `build/release/frames/`.
+- **Frame check** renders six views at 960 × 540 and a seventh at 1440 × 810 scaled to 1920 × 1080 without a desktop. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average. Inspect captures in `build/release/frames/`.
 - **Performance** uses the existing release build. It warms up for 60 frames and measures 600 uncapped frames along a 1080p camera path with every effect enabled. The limits are 13.3 ms mean, 16.6 ms at the 99th percentile and 25 ms maximum. Raw results and the last image are in `build/perf/`.
 
 Run these examples from the package or build output directory. The first needs a desktop. The second works headless.
@@ -67,7 +75,7 @@ Run these examples from the package or build output directory. The first needs a
 
 Choose `wide`, `spheres`, `basin`, `gate`, `blade`, `drum` or `path`. Set `--time` in decimal hours from 0 to 24. Capture advances the scene in fixed 1/60 second steps and holds the chosen hour. The path takes ten seconds and loops. Use `--help` for intermediate views. The graph dump lists live passes, reads, writes, transitions and transient images.
 
-Frame time is elapsed time through GPU completion. CPU time covers preparation, recording and submission. GPU time comes from Vulkan timestamps. The timings JSON includes per-pass CPU and GPU measurements, the driver and the peak device-local bytes allocated through Vulkan Memory Allocator.
+Frame time is elapsed time through GPU completion. CPU time covers preparation, recording and submission. GPU time comes from Vulkan timestamps. The timings JSON includes each frame's `render_width` and `render_height`, per-pass CPU and GPU measurements, the driver and the peak device-local bytes allocated through Vulkan Memory Allocator.
 
 ## What is in this repo
 

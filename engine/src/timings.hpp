@@ -6,6 +6,7 @@
 namespace tatara {
 struct FrameTime {
     double frameMs{}, cpuMs{}, gpuMs{};
+    VkExtent2D renderSize{};
     std::vector<PassTime> passes;
 };
 

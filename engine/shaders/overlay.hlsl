@@ -12,7 +12,7 @@ GuiVertex overlayVS([[vk::location(0)]] float2 pos : POSITION,
                     [[vk::location(1)]] float2 uv : TEXCOORD0,
                     [[vk::location(2)]] float4 color : COLOR0) {
     GuiVertex v;
-    v.position = float4(pos * frame.size.zw * 2 - 1, 0, 1);
+    v.position = float4(pos * frame.outputSize.zw * 2 - 1, 0, 1);
     v.uv = uv;
     v.color = color;
     return v;

@@ -28,6 +28,8 @@ void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTi
         {"driver_version", gpu.properties.driverVersion}, {"peak_graphics_bytes", gpu.peakLocalBytes},
         {"camera", options.camera}, {"width", options.width}, {"height", options.height},
         {"hours", settings.hours}, {"warmup", options.warmup}, {"step_hz", 60},
+        {"render_scale", options.renderScale.automatic ? json("auto") : json(options.renderScale.fixed)},
+        {"frame_budget_ms", options.renderScale.budgetMs},
         {"effects", {{"shadows", settings.shadows}, {"ambient", settings.ambient},
                      {"reflections", settings.reflections}, {"filter", settings.filter}}},
         {"summary", {{"frame_ms", distribution(samples, &FrameTime::frameMs)},
@@ -36,7 +38,8 @@ void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTi
     };
     auto& frames = output["frames"];
     for (const auto& time : samples) {
-        json row{{"frame_ms", time.frameMs}, {"cpu_ms", time.cpuMs}, {"gpu_ms", time.gpuMs}};
+        json row{{"frame_ms", time.frameMs}, {"cpu_ms", time.cpuMs}, {"gpu_ms", time.gpuMs},
+                 {"render_width", time.renderSize.width}, {"render_height", time.renderSize.height}};
         for (const auto& pass : time.passes) {
             row["gpu_pass_ms"][pass.name] = pass.gpuMs;
             row["cpu_pass_ms"][pass.name] = pass.cpuMs;

@@ -9,7 +9,7 @@ void Renderer::save(const std::string& path) {
     auto write = [](void* context, void* data, int length) {
         static_cast<std::ofstream*>(context)->write(static_cast<const char*>(data), length);
     };
-    auto size = graph->size();
+    auto size = outputSize;
     int ok = stbi_write_png_to_func(write, &file, static_cast<int>(size.width), static_cast<int>(size.height),
                                      4, pixels.read(), static_cast<int>(size.width) * 4);
     file.close();

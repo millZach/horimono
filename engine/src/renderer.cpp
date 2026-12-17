@@ -13,7 +13,7 @@ constexpr std::array surfaceFormats{VK_FORMAT_R8G8B8A8_SRGB, half4, half4, VK_FO
 
 struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
-    glm::vec4 eyeHours, sun, sunTint, size, jitter, orbitalBand;
+    glm::vec4 eyeHours, sun, sunTint, size, outputSize, jitter, orbitalBand;
     glm::uvec4 controls;
     glm::vec4 lights[12], intensity[12];
 };
@@ -54,7 +54,8 @@ void beginRendering(VkCommandBuffer cmd, VkExtent2D size, std::span<const VkRend
 } // namespace
 
 Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
-    : settings(options.settings), gpu_(gpu), scene_(scene), options_(options), world(gpu), acceleration(gpu), programs(gpu) {
+    : settings(options.settings), gpu_(gpu), scene_(scene), options_(options), scale(options.renderScale),
+      world(gpu), acceleration(gpu), programs(gpu) {
     if (scene.lights.size() > std::size(FrameData{}.lights))
         throw std::runtime_error("Scene exceeds the light array in the frame uniform");
     world.load(scene);
@@ -76,12 +77,14 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     lightPass = programs.compute("lightingCS");
     temporalPass = programs.compute("temporalCS");
     bloomPass = programs.compute("bloomCS");
+    picturePass = programs.graphics("displayVS", "displayPS", std::array{rgba});
     if (gpu.surface) inspector = std::make_unique<Overlay>(gpu_, programs);
 }
 
 void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     if (displayFormat != format) {
-        displayPass = programs.graphics("displayVS", "displayPS", std::array{format});
+        displayPass = format == rgba ? picturePass : programs.graphics("displayVS", "displayPS", std::array{format});
+        scalePass = programs.graphics("displayVS", "scalePS", std::array{format});
         if (inspector) inspector->configure(format);
         displayFormat = format;
     }
@@ -109,24 +112,36 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     if (windowed) {
         graph->add("Present", {{"Display", Access::present}}, {});
     } else {
-        pixels.create(gpu_, VkDeviceSize(size.width) * size.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
-        graph->transient("Display", format);
+        // A capture's output stays fixed even if the scene resizes during the run.
+        if (!pixels.handle)
+            pixels.create(gpu_, VkDeviceSize(outputSize.width) * outputSize.height * 4,
+                          VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        graph->transient("Display", format, 1, outputSize);
         graph->add("Readback", {{"Display", Access::copyFrom}, {"Pixels", Access::readback}},
                    [this](auto cmd) { readback(cmd); });
         // Make copy writes available to the host before the submission
         // fence is signalled. The mapped allocation is invalidated on read.
         graph->add("Host read", {{"Pixels", Access::hostRead}}, {});
     }
+    const bool scaled = size.width != outputSize.width || size.height != outputSize.height;
     std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
-        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Bloom", Access::sample}, {"Display", Access::color}};
+        {"Ambient", Access::sample}, {"Reflection", Access::sample}, {"Bloom", Access::sample}};
+    if (scaled) {
+        graph->transient("Picture", rgba);
+        displayUses.push_back({"Picture", Access::color});
+        graph->add("Tone map", std::move(displayUses), [this](auto cmd) { composite(cmd, picturePass, false); });
+        displayUses = {{"Camera", Access::buffer}, {"Picture", Access::sample}};
+    }
+    displayUses.push_back({"Display", Access::color});
     if (inspector) {
         graph->input("Font", Access::sample);
         graph->input("Inspector geometry", Access::buffer);
         displayUses.push_back({"Font", Access::sample});
         displayUses.push_back({"Inspector geometry", Access::buffer});
     }
-    graph->add("Display", std::move(displayUses), [this](auto cmd) { display(cmd); });
+    graph->add("Display", std::move(displayUses),
+               [this, scaled](auto cmd) { composite(cmd, scaled ? scalePass : displayPass, true); });
     graph->add("Bloom", {{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}},
         [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
     graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
@@ -154,6 +169,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         {"Motion", Access::color}, {"Optics", Access::color}, {"Depth", Access::depth}}, [this](auto cmd) { surfaces(cmd); });
     graph->compile(windowed ? "Present" : "Host read", size);
     if (!options_.dumpGraph.empty()) graph->dump(options_.dumpGraph);
+    if (scaled) programs.image(Binding::picture, graph->image("Picture"));
     programs.image(Binding::albedo, graph->image("Base"));
     programs.image(Binding::normal, graph->image("Normal"));
     programs.image(Binding::motion, graph->image("Motion"));
@@ -176,7 +192,8 @@ void Renderer::parameters(const Camera& camera) {
     auto size = graph->size();
     float w = static_cast<float>(size.width), h = static_cast<float>(size.height);
     FrameData data{};
-    auto projection = camera.viewProjection(w / h);
+    float outW = static_cast<float>(outputSize.width), outH = static_cast<float>(outputSize.height);
+    auto projection = camera.viewProjection(outW / outH);
     data.previousVP = frameNumber ? previousVP : projection;
     previousVP = projection;
     glm::mat4 shift{1};
@@ -206,6 +223,7 @@ void Renderer::parameters(const Camera& camera) {
                               glm::smoothstep(0.f, .75f, altitude));
     data.sunTint = {glm::mix(warm, glm::vec3(.48f, .69f, 1), moon), day};
     data.size = {w, h, 1 / w, 1 / h};
+    data.outputSize = {outW, outH, 1 / outW, 1 / outH};
     uint32_t effects = (settings.shadows ? 1u : 0u) | (settings.ambient ? 2u : 0u) |
                        (settings.reflections ? 4u : 0u) | (settings.filter ? 8u : 0u);
     // A held time key should still get antialiasing as the light changes.
@@ -245,12 +263,12 @@ void Renderer::dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divis
     vkCmdDispatch(cmd, (size.width + tile - 1) / tile, (size.height + tile - 1) / tile, 1);
 }
 
-void Renderer::display(VkCommandBuffer cmd) {
-    std::array color{attachment(graph->image("Display"), false)};
-    beginRendering(cmd, graph->size(), color);
-    programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, displayPass);
+void Renderer::composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final) {
+    std::array color{attachment(graph->image(final ? "Display" : "Picture"), false)};
+    beginRendering(cmd, final ? outputSize : graph->size(), color);
+    programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdDraw(cmd, 3, 1, 0, 0);
-    if (inspector) inspector->draw(cmd);
+    if (final && inspector) inspector->draw(cmd);
     vkCmdEndRendering(cmd);
 }
 
@@ -258,7 +276,7 @@ void Renderer::readback(VkCommandBuffer cmd) {
     if (!copying) return;
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = {graph->size().width, graph->size().height, 1};
+    copy.imageExtent = {outputSize.width, outputSize.height, 1};
     vkCmdCopyImageToBuffer(cmd, graph->image("Display").image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            pixels.handle, 1, &copy);
 }
@@ -266,10 +284,14 @@ void Renderer::readback(VkCommandBuffer cmd) {
 void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool readPixels, float dt) {
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
-    VkExtent2D size = target ? target->extent : VkExtent2D{options_.width, options_.height};
+    VkExtent2D output = target ? target->extent : VkExtent2D{options_.width, options_.height};
+    auto size = resolution.select(output, scale);
     VkFormat format = target ? target->format : rgba;
-    if (!graph || graph->size().width != size.width || graph->size().height != size.height || format != displayFormat)
+    if (!graph || outputSize.width != output.width || outputSize.height != output.height ||
+        graph->size().width != size.width || graph->size().height != size.height || format != displayFormat) {
+        outputSize = output;
         resize(size, format, target != nullptr);
+    }
     if (target) graph->bind("Display", {target->image(), target->view(), target->format});
     // A completed frame leaves its result sampled by the display pass.
     // Swap the physical images without copying or reading uninitialised data.
@@ -280,7 +302,7 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     programs.image(Binding::history, last);
     programs.image(Binding::resolved, current);
     programs.image(Binding::resolvedWrite, current);
-    if (inspector) inspector->update(size, dt, timing, world, settings);
+    if (inspector) inspector->update(output, size, dt, timing, world, settings, scale);
     copying = readPixels;
     parameters(camera);
     world.update(scene_, seconds);
@@ -291,7 +313,9 @@ void Renderer::draw(const Camera& camera, float seconds, Swapchain* target, bool
     gpu_.wait();
     graph->collect();
     timing.gpuMs = graph->gpuMs;
+    timing.renderSize = size;
     timing.passes = graph->timings;
+    resolution.observe(timing.gpuMs);
     ++frameNumber;
 }
 } // namespace tatara

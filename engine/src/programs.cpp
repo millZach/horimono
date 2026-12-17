@@ -14,7 +14,7 @@ constexpr VkDescriptorType storage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 constexpr std::array types{uniform, bufferType, bufferType, bufferType, bufferType, sample, VK_DESCRIPTOR_TYPE_SAMPLER,
                            sample, sample, sample, sample, storage, sample,
                            VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, storage, sample, storage, sample,
-                           storage, sample, sample, storage, sample, sample, sample, storage, sample};
+                           storage, sample, sample, storage, sample, sample, sample, storage, sample, sample};
 static_assert(types.size() == static_cast<size_t>(Binding::count));
 
 struct Module {

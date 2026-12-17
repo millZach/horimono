@@ -1,4 +1,4 @@
-// Usage: compare_frames reference.png actual.png [--night | --stability]
+// Usage: compare_frames reference.png actual.png [--night | --stability | --scaled]
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -13,25 +13,26 @@
 #include <stb_image.h>
 
 namespace {
-constexpr int width = 960, height = 540;
-constexpr int count = width * height;
-
-auto readRgb(const char* path) {
+auto readRgb(const char* path, int width, int height) {
     int w{}, h{}, channels{};
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
         stbi_load(path, &w, &h, &channels, 3), stbi_image_free);
     if (!pixels) throw std::runtime_error(std::string("Cannot read ") + path + ": " + stbi_failure_reason());
-    if (w != width || h != height) throw std::runtime_error(std::string("Expected 960x540: ") + path);
+    if (w != width || h != height)
+        throw std::runtime_error("Expected " + std::to_string(width) + "x" + std::to_string(height) + ": " + path);
     return pixels;
 }
 } // namespace
 
 int main(int argc, char** argv) try {
     std::string_view mode = argc == 4 ? argv[3] : "";
-    if (argc < 3 || argc > 4 || (!mode.empty() && mode != "--night" && mode != "--stability"))
-        throw std::runtime_error("Expected reference.png actual.png [--night | --stability]");
-    auto reference = readRgb(argv[1]);
-    auto actual = readRgb(argv[2]);
+    if (argc < 3 || argc > 4 || (!mode.empty() && mode != "--night" && mode != "--stability" && mode != "--scaled"))
+        throw std::runtime_error("Expected reference.png actual.png [--night | --stability | --scaled]");
+    const int width = mode == "--scaled" ? 1920 : 960;
+    const int height = mode == "--scaled" ? 1080 : 540;
+    const int count = width * height;
+    auto reference = readRgb(argv[1], width, height);
+    auto actual = readRgb(argv[2], width, height);
     int outliers = 0;
     uint64_t error = 0, brightness = 0;
     for (int i = 0; i < count; ++i) {
@@ -45,7 +46,7 @@ int main(int argc, char** argv) try {
         }
         if (worst > 16) ++outliers;
     }
-    constexpr double samples = count * 3.;
+    const double samples = count * 3.;
     double mean = static_cast<double>(error) / samples;
     double fraction = outliers * 100. / count;
     double level = static_cast<double>(brightness) / samples;

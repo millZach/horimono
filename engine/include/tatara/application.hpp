@@ -11,6 +11,12 @@ struct Settings {
     bool operator==(const Settings&) const = default;
 };
 
+struct RenderScale {
+    bool automatic = true;
+    float fixed = 1.f;
+    float budgetMs = 14.f;
+};
+
 struct Options {
     std::string title;
     bool validate = false;
@@ -18,6 +24,7 @@ struct Options {
     std::string dumpGraph{}, capture{}, timings{}, camera{};
     uint32_t width = 1920, height = 1080, frames = 64, warmup = 0;
     Settings settings{};
+    RenderScale renderScale{};
 };
 // The renderer takes ownership so it can release geometry as it uploads.
 void run(const Options& options, Scene scene);

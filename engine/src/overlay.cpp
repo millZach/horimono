@@ -40,6 +40,35 @@ void right(const char* text) {
     ImGui::TextUnformatted(text);
 }
 
+void resolutionControls(VkExtent2D size, RenderScale& scale) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Render");
+    ImGui::SameLine(91);
+    auto mode = [&](const char* label, bool automatic) {
+        bool selected = scale.automatic == automatic;
+        if (selected) ImGui::PushStyleColor(ImGuiCol_Text, accent);
+        if (ImGui::Button(label)) scale.automatic = automatic;
+        if (selected) ImGui::PopStyleColor();
+        ImGui::SameLine();
+    };
+    mode("Auto", true);
+    mode("Fixed", false);
+    char dims[32];
+    std::snprintf(dims, sizeof dims, "%ux%u", size.width, size.height);
+    right(dims);
+    if (!scale.automatic) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Scale");
+        ImGui::SameLine(91);
+        ImGui::SetNextItemWidth(-54);
+        int percent = static_cast<int>(std::round(scale.fixed * 100));
+        if (ImGui::SliderInt("##Scale", &percent, 50, 100, "", ImGuiSliderFlags_NoInput))
+            scale.fixed = static_cast<float>(percent) / 100;
+        ImGui::SameLine();
+        ImGui::Text("%3d%%", percent);
+    }
+}
+
 void controls(Settings& settings) {
     constexpr const char* names[]{"Lit", "Base colour", "Normals", "Roughness", "Shadow", "Ambient",
                                   "Reflection", "Motion"};
@@ -156,9 +185,16 @@ void Overlay::event(SDL_Window* window, const SDL_Event& e) {
     }
 }
 
-void Overlay::update(VkExtent2D size, float dt, const FrameTime& timing, const World& world, Settings& settings) {
+void Overlay::update(VkExtent2D size, VkExtent2D renderSize, float dt, const FrameTime& timing,
+                     const World& world, Settings& settings, RenderScale& scale) {
     // Report a short mean so the table stays legible while moving.
     if (!timing.passes.empty()) {
+        // Switching between 1:1 and scaled output changes the pass list.
+        if (sum.passes.size() != timing.passes.size()) {
+            elapsed = 0;
+            frames = 0;
+            stats = {};
+        }
         if (frames == 0) sum = timing;
         else {
             sum.cpuMs += timing.cpuMs;
@@ -212,6 +248,8 @@ void Overlay::update(VkExtent2D size, float dt, const FrameTime& timing, const W
     std::snprintf(text, sizeof text, "%.0f MiB", static_cast<double>(gpu_.localMemory()) / 1048576.);
     right(text);
     ImGui::Spacing();
+    ImGui::Separator();
+    resolutionControls(renderSize, scale);
     ImGui::Separator();
     controls(settings);
     ImGui::Spacing();

@@ -16,7 +16,8 @@ public:
     Overlay& operator=(const Overlay&) = delete;
     void configure(VkFormat format);
     void event(SDL_Window* window, const SDL_Event& event);
-    void update(VkExtent2D size, float dt, const FrameTime& timing, const World& world, Settings& settings);
+    void update(VkExtent2D size, VkExtent2D renderSize, float dt, const FrameTime& timing,
+                const World& world, Settings& settings, RenderScale& scale);
     void draw(VkCommandBuffer cmd);
     bool visible{};
 

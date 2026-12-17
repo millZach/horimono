@@ -121,16 +121,16 @@ def geometry(folder):
     group.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
     flat = png(folder, "flat", 8, lambda u, v: (128, 128, 255), True)
     matte = png(folder, "matte", 16, lambda u, v: (255, 222, 0), True)
-    tile = png(folder, "tile", 128, lambda u, v: (205, 195, 177) if (int(16*u) + int(16*v)) % 2
-               else (219, 211, 195))
+    tile = png(folder, "tile", 128, lambda u, v: (166, 154, 135) if (int(40*u) + int(40*v)) % 2
+               else (184, 173, 157))
     floor = material("floor", tile, flat, matte)
-    box("Deck", (0, 0, -.1), (15, 13, .2), floor)
-    box("col.deck", (0, 0, -.1), (15, 13, .2))
+    box("Deck", (0, 0, -.1), (24, 21, .2), floor)
+    box("col.deck", (0, 0, -.1), (24, 21, .2))
     export("floor")
 
     silver = png(folder, "silver", 16, lambda u, v: (246, 250, 255))
     polish = png(folder, "polish", 8, lambda u, v: (255, 9, 255), True)
-    box("Mirror", (0, 0, .012), (3.35, 3.45, .024), material("silver", silver, flat, polish))
+    box("Mirror", (0, 0, .012), (3.35, 3.7, .024), material("silver", silver, flat, polish))
     export("mirror")
 
     bpy.ops.mesh.primitive_plane_add(size=2.1, location=(0, 0, 1.05), rotation=(pi/2, 0, 0))
@@ -159,8 +159,8 @@ def camera(name, eye, target, fov):
     return dict(name=name, position=eye, rotation=[q.x, q.y, q.z, q.w], vertical_fov_degrees=fov)
 
 
-def place(asset, x=0, z=0, angle=0, height=1):
-    return dict(asset=asset, position=[x, 0, z], rotation=[0, sin(angle/2), 0, cos(angle/2)], scale=[1, height, 1])
+def place(asset, x=0, z=0, angle=0, height=1, y=0):
+    return dict(asset=asset, position=[x, y, z], rotation=[0, sin(angle/2), 0, cos(angle/2)], scale=[1, height, 1])
 
 
 def main():
@@ -169,13 +169,13 @@ def main():
         geometry(Path(folder))
     scene = dict(
         name="fixture", assets={a: a + ".glb" for a in ("floor", "card", "mirror", "beacon")},
-        placements=[place("floor"), place("card", -1.25), place("mirror", -1.25, 1.76),
-                    place("beacon", -4.8, -2, .15), place("beacon", -3.25, -3, .7, 1.25),
-                    place("beacon", 3.8, -2.5, -.4, 1.5), place("beacon", 4.3, 1.6, .3, .8)],
-        cameras=[camera("wide", [4.7, 4.9, 9], [0, .6, 0], 40),
-                 camera("cutout", [0, 3.55, 5.8], [0, .35, 0], 41)],
+        placements=[place("floor"), place("card", -1.5, y=.9), place("mirror", -1, 1.88),
+                    place("beacon", -8.2, 3.15, .15, .55), place("beacon", -4.45, 5.5, .7, 1.05),
+                    place("beacon", 6.25, .1, -.4, 1.5), place("beacon", 4.9, 3.7, .3, .8)],
+        cameras=[camera("wide", [1.05, 8.6, 13.5], [-.5, .55, 1.6], 45),
+                 camera("cutout", [.25, 4.3, 6.5], [.05, .7, .05], 44)],
         markers=[dict(name="player-start", position=[1, 0, 3], rotation=[0, 0, 0, 1])],
-        sun=dict(hour=12, direction_to_sun=[-.72, .52, .63]))
+        sun=dict(hour=12, direction_to_sun=[-.82, .36, .77]))
     budget = dict(triangles=256, texture_megabytes=1, largest_texture=256)
     for suffix, data in (("scene", scene), ("budget", budget)):
         (OUT / f"fixture.{suffix}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

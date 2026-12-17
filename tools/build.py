@@ -61,7 +61,7 @@ def check_scale_change(exe, compare, out, env):
     full, floor = (1920, 1080), (1152, 648)
     for image, warmup in ((first, 0), (settled, 60)):
         log = image.with_suffix(".json")
-        run(exe, "--validate", "--capture", image, "--timings", log, "--size", "1920x1080",
+        run(exe, "--scene", "test", "--validate", "--capture", image, "--timings", log, "--size", "1920x1080",
             "--camera", "wide", "--time", "22", "--render-scale", "auto", "--frame-budget", "0.5",
             "--warmup", str(warmup), "--frames", "17", env=env)
         data = json.loads(log.read_text())
@@ -79,9 +79,11 @@ def check_frames(build, env):
     out.mkdir(exist_ok=True)
     for name, camera, hour in (("wide", "wide", 12), ("dusk", "wide", 17.9), ("night", "wide", 22),
                                ("spheres", "spheres", 12), ("basin", "basin", 12), ("gate", "gate", 12),
-                               ("wide-scaled", "wide", 12)):
+                               ("wide-scaled", "wide", 12),
+                               ("fixture-wide", "wide", 12), ("fixture-cutout", "cutout", 12)):
         image = out / (name + ".png")
-        args = [exe, "--validate", "--camera", camera, "--time", str(hour)]
+        scene = "fixture" if name.startswith("fixture-") else "test"
+        args = [exe, "--scene", scene, "--validate", "--camera", camera, "--time", str(hour)]
         if name == "wide-scaled":
             args += ["--size", "1920x1080", "--render-scale", "0.75"]
         else:
@@ -100,7 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", "-j", type=int, default=4)
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--frame-check", action="store_true", help="check seven goldens, stability and a scale change")
+    parser.add_argument("--frame-check", action="store_true", help="check nine goldens, stability and a scale change")
     parser.add_argument("--package", action="store_true", help="stage and archive the release")
     args = parser.parse_args()
     if args.jobs < 1:

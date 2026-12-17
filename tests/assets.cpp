@@ -17,7 +17,7 @@ TEST_CASE("binary scene loads shared geometry, material maps and collision witho
     CHECK(std::ranges::any_of(card.vertices, [](const Vertex& v) { return v.wind.x > .9f; }));
     CHECK(std::ranges::any_of(card.vertices, [](const Vertex& v) { return v.position.y > 2.f; }));
     CHECK(scene.objects[3].mesh == scene.objects[6].mesh);
-    CHECK(scene.objects[3].transform[3].x == doctest::Approx(-4.8f));
+    CHECK(scene.objects[3].transform[3].x == doctest::Approx(-8.2f));
     CHECK(scene.objects[6].transform[1].y == doctest::Approx(.8f));
     CHECK(scene.objects[6].previous == scene.objects[6].transform);
     REQUIRE(scene.collisionMeshes.size() == 2);
@@ -32,13 +32,13 @@ TEST_CASE("binary scene loads shared geometry, material maps and collision witho
 
     REQUIRE(scene.cameras.size() == 2);
     CHECK(scene.cameras[1].pose.name == "cutout");
-    CHECK(scene.cameras[1].verticalFov == 41.f);
+    CHECK(scene.cameras[1].verticalFov == 44.f);
     CHECK(scene.cameras[1].pose.rotation.x < 0);
     REQUIRE(scene.markers.size() == 1);
     CHECK(scene.markers[0].name == "player-start");
     CHECK(scene.markers[0].position.z == 3);
     CHECK(scene.sun.hour == 12);
-    CHECK(scene.sun.direction.y == doctest::Approx(.52f));
+    CHECK(scene.sun.direction.y == doctest::Approx(.36f));
 
     REQUIRE(scene.materials.size() == 5);
     REQUIRE(scene.textures.size() == 10);

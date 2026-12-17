@@ -31,12 +31,6 @@ bool isFinite4(float4 v) {
     return !any(isnan(v)) && !any(isinf(v));
 }
 
-float3 safeNormalize(float3 v, float3 fallback) {
-    if (!isFinite3(v)) return fallback;
-    float l2 = dot(v, v);
-    return l2 > 1e-12 ? v * rsqrt(l2) : fallback;
-}
-
 float linearViewZ(float depth) {
     return (isFiniteF(depth) && depth > 1e-7) ? (shadowNearZ / depth) : 0.0;
 }

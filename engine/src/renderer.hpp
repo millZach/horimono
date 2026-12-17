@@ -21,6 +21,8 @@ private:
     void surfaces(VkCommandBuffer cmd);
     void composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final);
     void readback(VkCommandBuffer cmd);
+    void poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView indirectImg, VkExtent2D indExt,
+                       ImageView shadowImg, bool readback);
     void dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor = 1);
     Gpu& gpu_;
     Scene& scene_;
@@ -28,7 +30,7 @@ private:
     RenderScale scale;
     Resolution resolution;
     LightPicker lights;
-    VkExtent2D outputSize{};
+    VkExtent2D outputSize{}, hdrExtent{}, indirectExtent{};
     World world;
     Acceleration acceleration;
     Programs programs;
@@ -39,7 +41,7 @@ private:
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
-    Buffer frame, pixels, air, shadowState, shadowDirty;
+    Buffer frame, pixels, hdrPixels, indirectPixels, air, shadowState, shadowDirty;
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory, shadowHistory, shadowGuide;
     Settings previousSettings{};
@@ -48,6 +50,6 @@ private:
     VkExtent2D previousRenderSize{};
     glm::vec2 previousJitterPx{0};
     uint32_t frameNumber{};
-    bool copying = false;
+    bool copying = false, windowed_ = false;
 };
 } // namespace tatara

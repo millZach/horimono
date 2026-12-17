@@ -63,6 +63,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--warmup") options.warmup = number(value(), 0u, 1'000'000u);
         else if (arg == "--reference-shadows") options.referenceShadowSamples = number(value(), 1u, 4096u);
         else if (arg == "--reference-seed") options.referenceShadowSeed = number(value(), 0u, 1'000'000u);
+        else if (arg == "--poison-history") options.poisonFrame = number(value(), 1u, 1'000'000u);
         else if (arg == "--time") {
             options.settings.hours = number(value(), 0.f, 24.f);
             timeSet = true;
@@ -94,8 +95,8 @@ int main(int argc, char** argv) try {
     }
     if (!options.capture.empty() && options.testWindow)
         throw std::runtime_error("--capture and --selftest window are mutually exclusive");
-    if (options.capture.empty() && (!options.timings.empty() || options.warmup || options.referenceShadowSamples))
-        throw std::runtime_error("--timings, --warmup and --reference-shadows need --capture");
+    if (options.capture.empty() && (!options.timings.empty() || options.warmup || options.referenceShadowSamples || options.poisonFrame))
+        throw std::runtime_error("--timings, --warmup, --reference-shadows and --poison-history need --capture");
     if (options.referenceShadowSeed && !options.referenceShadowSamples)
         throw std::runtime_error("--reference-seed needs --reference-shadows");
     if (!script.empty()) {

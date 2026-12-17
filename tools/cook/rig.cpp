@@ -24,17 +24,22 @@ Transform localTransform(const cgltf_node* node) {
     cgltf_node_transform_local(node, glm::value_ptr(m));
     Transform result;
     result.translation = m[3];
+    require(std::isfinite(glm::dot(result.translation, result.translation)), "Non-finite joint translation");
     for (int i = 0; i < 3; ++i) {
         result.scale[i] = glm::length(m[i]);
-        require(result.scale[i] > 0, "Singular joint transform");
+        require(result.scale[i] > 1e-6f && std::isfinite(result.scale[i]), "Singular joint transform");
         m[i] /= result.scale[i];
     }
-    result.rotation = glm::normalize(glm::quat_cast(m));
+    auto q = glm::quat_cast(m);
+    float qlen = glm::length(q);
+    require(qlen > 1e-4f && std::isfinite(qlen), "Singular joint transform");
+    result.rotation = q / qlen;
     return result;
 }
 
 glm::quat rotation(glm::vec4 v) {
-    require(glm::dot(v, v) > .0001f, "Invalid rotation key");
+    float d = glm::dot(v, v);
+    require(d > .0001f && std::isfinite(d), "Invalid rotation key");
     return glm::normalize(glm::quat(v.w, v.x, v.y, v.z));
 }
 
@@ -92,9 +97,13 @@ BindPose bindPose(const cgltf_data& data) {
         size_t source = members.at(node);
         result.indices[source] = index;
         Joint joint{node->name, parent, localTransform(node)};
-        if (inverse)
+        if (inverse) {
             require(cgltf_accessor_read_float(inverse, source, glm::value_ptr(joint.inverseBind), 16),
                     "Invalid inverse bind matrix");
+            for (int c = 0; c < 4; ++c)
+                require(std::isfinite(glm::dot(joint.inverseBind[c], joint.inverseBind[c])),
+                        "Invalid inverse bind matrix");
+        }
         result.skeleton.push_back(joint);
         std::vector<const cgltf_node*> children;
         for (auto child : std::span(node->children, node->children_count))

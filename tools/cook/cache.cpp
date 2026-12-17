@@ -79,7 +79,7 @@ Key Cache::asset(const fs::path& path, Model& data) {
             // An incomplete cache can be regenerated from the original GLB.
         }
     }
-    data = importModel(source);
+    data = importModel(source, path.filename().string());
     Writer output;
     model(output, data);
     save(file, output.bytes);

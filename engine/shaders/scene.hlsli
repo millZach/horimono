@@ -96,12 +96,23 @@ float3 worldRay(float2 uv) {
     return mul(frame.inverseVP, float4(uv * 2 - 1, 0, 1)).xyz;
 }
 
+static const float maxHalf = 65000.0;
+
+float3 safeNormalize(float3 v, float3 fallback = float3(0, 1, 0)) {
+    float l2 = dot(v, v);
+    return isfinite(l2) && l2 > 1e-12 ? normalize(v) : fallback;
+}
+
+float3 orthogonal(float3 n) {
+    return normalize(cross(abs(n.y) > .99 ? float3(0, 0, 1) : float3(0, 1, 0), n));
+}
+
 Surface loadSurface(int2 pixel) {
     float4 base = baseMap[pixel], normal = normalMap[pixel];
     Surface s;
     s.albedo = base.rgb;
     s.metallic = base.a;
-    s.normal = normalize(normal.xyz);
+    s.normal = safeNormalize(normal.xyz);
     s.roughness = normal.w;
     s.emission = motionMap[pixel].w;
 #ifdef TATARA_COOKED
@@ -128,9 +139,9 @@ void transformBasis(float3x3 basis, inout float3 n, inout float4 t) {
 
 Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, float3 bump, float3 orm,
                  float3 emissive = 1) {
-    float3 normal = normalize(n);
-    float3 tangent = normalize(t.xyz - normal * dot(normal, t.xyz));
-    float3 bitangent = cross(normal, tangent) * t.w;
+    float3 normal = safeNormalize(n);
+    float3 tangent = safeNormalize(t.xyz - normal * dot(normal, t.xyz), orthogonal(normal));
+    float3 bitangent = cross(normal, tangent) * (isfinite(t.w) && t.w < 0 ? -1 : 1);
     float3 v = bump * 2 - 1;
     Surface s;
 #ifdef TATARA_COOKED
@@ -145,7 +156,7 @@ Surface evaluate(Material mat, float3 tint, float3 n, float4 t, float3 base, flo
     s.roughness = clamp(mat.roughness * (2 * orm.x), 0.036, 1.0);
     s.metallic = saturate(mat.metallic * orm.y);
 #endif
-    s.normal = normalize(normal * v.z + (tangent * v.x + bitangent * v.y) * mat.normalScale);
+    s.normal = safeNormalize(normal * v.z + (tangent * v.x + bitangent * v.y) * mat.normalScale, normal);
     s.emission = lerp(mat.emission.x, mat.emission.y, frame.sunTint.w);
     s.reflectance = mat.reflectance;
     s.transmission = mat.transmission;

@@ -3,7 +3,8 @@
 [[vk::binding(25)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> bloomOut;
 
 float3 highlights(int2 p) {
-    float3 c = min(8, resolved[p].rgb);
+    float3 c = resolved[p].rgb;
+    c = all(isfinite(c)) ? min(8, c) : 0;
     // Use the brightest channel so an amber light keeps its colour.
     float peak = max(max(c.r,c.g),c.b);
     return c * smoothstep(.98,2.8,peak);

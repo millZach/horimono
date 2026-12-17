@@ -25,7 +25,7 @@ struct Vertex {
     uint tint;
     float4 tangent;
     float2 uv;
-    float2 padding;
+    float2 wind;
 };
 struct Object {
     float4x4 transform;
@@ -36,9 +36,11 @@ struct Material {
     float3 color;
     float reflectance;
     float roughness, metallic, normalScale, transmission;
-    uint albedoMap, normalMap, surfaceMap, padding;
+    uint albedoMap, normalMap, surfaceMap, emissiveMap;
     float2 emission; // Night, day
-    float2 reserved;
+    float opacity, occlusionStrength;
+    float3 emissiveColor;
+    uint doubleSided;
 };
 struct Surface {
     float3 albedo;

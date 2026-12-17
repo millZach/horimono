@@ -1,0 +1,64 @@
+#include "cook.hpp"
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <DirectXTex.h>
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+
+namespace cook {
+namespace {
+void normalizeMip(const DirectX::Image& image) {
+    for (size_t y = 0; y < image.height; ++y) {
+        auto pixel = image.pixels + y * image.rowPitch;
+        for (size_t x = 0; x < image.width; ++x, pixel += 4) {
+            glm::vec3 n = glm::vec3(pixel[0], pixel[1], pixel[2]) / 127.5f - 1.f;
+            n = glm::normalize(n);
+            for (int i = 0; i < 3; ++i)
+                pixel[i] = static_cast<uint8_t>(std::lround((n[i] + 1.f) * 127.5f));
+        }
+    }
+}
+} // namespace
+
+TextureRef Cache::texture(Bytes png, TextureFormat format) {
+    using namespace DirectX;
+    require(png.size() > 24 && png.size() <= INT_MAX && png[24] == 8, "Texture must be an 8-bit PNG");
+    int width{}, height{}, channels{};
+    int length = static_cast<int>(png.size());
+    require(stbi_info_from_memory(png.data(), length, &width, &height, &channels) != 0, "Invalid PNG texture");
+    const auto side = static_cast<uint32_t>(width);
+    require(width == height && std::has_single_bit(side), "Texture must be square and a power of two");
+    require(side <= largest, "Texture exceeds largest_texture (" + std::to_string(largest) + ")");
+    TextureRef ref{hash(png, static_cast<uint32_t>(format)), format, side};
+    auto path = folder / (ref.key.hex() + ".bc");
+    if (fs::exists(path) && fs::file_size(path) == textureBytes(side)) return ref;
+
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(png.data(), length, &width, &height, &channels, 4), stbi_image_free);
+    require(bool(pixels), "Cannot decode PNG texture");
+    const bool color = format == TextureFormat::bc7Srgb;
+    const bool normal = format == TextureFormat::bc5;
+    const auto source = color ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const auto target = color ? DXGI_FORMAT_BC7_UNORM_SRGB : normal ? DXGI_FORMAT_BC5_UNORM : DXGI_FORMAT_BC7_UNORM;
+    Image base{side, side, source, side * 4u, side * side * 4u, pixels.get()};
+    ScratchImage mips, compressed;
+    // The sRGB source format makes the box filter average colour in linear light.
+    // Use the same CPU implementation on Windows and Linux, without a WIC session.
+    auto filter = static_cast<TEX_FILTER_FLAGS>(TEX_FILTER_BOX | TEX_FILTER_FORCE_NON_WIC);
+    auto result = side == 1 ? mips.InitializeFromImage(base) : GenerateMipMaps(base, filter, 0, mips);
+    require(SUCCEEDED(result), "Cannot generate mip chain");
+    if (normal)
+        for (size_t i = 1; i < mips.GetImageCount(); ++i) normalizeMip(mips.GetImages()[i]);
+    auto flags = normal ? TEX_COMPRESS_DEFAULT : TEX_COMPRESS_BC7_QUICK;
+    result = Compress(mips.GetImages(), mips.GetImageCount(), mips.GetMetadata(), target, flags,
+                      TEX_THRESHOLD_DEFAULT, compressed);
+    require(SUCCEEDED(result) && compressed.GetPixelsSize() == textureBytes(side),
+            "Cannot compress full BC mip chain");
+    save(path, {compressed.GetPixels(), compressed.GetPixelsSize()});
+    ++newTextures;
+    return ref;
+}
+} // namespace cook

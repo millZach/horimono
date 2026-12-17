@@ -1,0 +1,144 @@
+#pragma once
+#include <tatara/assets.hpp>
+#include <bit>
+#include <compare>
+#include <fstream>
+#include <stdexcept>
+#include <type_traits>
+
+// Private binary contract between the offline cooker and loader. Desktop
+// builds share the little-endian renderer layout. Bump version on any change
+// to the layout or the cooking rules to invalidate old content keys.
+namespace tatara::cooked {
+namespace fs = std::filesystem;
+inline constexpr uint32_t version = 1;
+static_assert(std::endian::native == std::endian::little);
+static_assert(sizeof(Vertex) == 64 && sizeof(Material) == 80 && sizeof(glm::mat4) == 64);
+
+struct Key {
+    uint64_t high{}, low{};
+    auto operator<=>(const Key&) const = default;
+    std::string hex() const {
+        std::string value;
+        for (auto word : {high, low})
+            for (int bit = 60; bit >= 0; bit -= 4) value += "0123456789abcdef"[(word >> bit) & 15];
+        return value;
+    }
+};
+
+struct TextureRef {
+    Key key;
+    TextureFormat format{};
+    uint32_t size{};
+};
+
+struct Model {
+    std::vector<TextureRef> textures;
+    std::vector<Material> materials;
+    std::vector<std::string> names;
+    Mesh solid, masked;
+    std::vector<CollisionMesh> hulls;
+    uint32_t triangles() const {
+        return static_cast<uint32_t>((solid.indices.size() + masked.indices.size()) / 3);
+    }
+};
+
+struct Placement {
+    uint32_t asset{};
+    glm::mat4 transform{1};
+};
+
+struct Manifest {
+    std::vector<Key> assets;
+    std::vector<Placement> placements;
+    std::vector<NamedCamera> cameras;
+    std::vector<Pose> markers;
+    Sun sun;
+};
+
+// The writer implements the same scalar, array and list operations. Strings
+// and flat arrays are length-prefixed. No host pointers or size_t on disk.
+class Reader {
+    std::ifstream file;
+    size_t remaining{};
+    std::string path;
+
+    uint32_t length(size_t stride) {
+        uint32_t count{};
+        scalar(count);
+        if (count > remaining / stride) invalid();
+        return count;
+    }
+    [[noreturn]] void invalid() const {
+        throw std::runtime_error("Invalid or truncated cooked file: " + path);
+    }
+public:
+    explicit Reader(const fs::path& name) : file(name, std::ios::binary | std::ios::ate), path(name.string()) {
+        if (!file) throw std::runtime_error("Missing cooked file: " + path);
+        remaining = static_cast<size_t>(file.tellg());
+        file.seekg(0);
+    }
+    void bytes(void* data, size_t n) {
+        if (n > remaining || (n && !file.read(static_cast<char*>(data), static_cast<std::streamsize>(n)))) invalid();
+        remaining -= n;
+    }
+    void finish() const {
+        if (remaining) invalid();
+    }
+    template<class T> void scalar(T& value) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        bytes(&value, sizeof(T));
+    }
+    template<class Container> void array(Container& values) {
+        using T = typename Container::value_type;
+        static_assert(std::is_trivially_copyable_v<T>);
+        values.resize(length(sizeof(T)));
+        bytes(values.data(), values.size() * sizeof(T));
+    }
+    template<class T, class F> void list(std::vector<T>& values, F item) {
+        values.resize(length(sizeof(uint32_t)));
+        for (auto& value : values) item(value);
+    }
+};
+
+template<class IO> void header(IO& io, uint32_t magic) {
+    uint32_t tag = magic, revision = version;
+    io.scalar(tag);
+    io.scalar(revision);
+    if (tag != magic || revision != version)
+        throw std::runtime_error("Wrong file type or cooked version, rerun tatara-cook");
+}
+
+template<class IO> void model(IO& io, Model& data) {
+    header(io, 0x48534d54); // TMSH
+    io.array(data.textures);
+    io.array(data.materials);
+    io.list(data.names, [&](std::string& name) { io.array(name); });
+    for (auto mesh : {&data.solid, &data.masked}) {
+        io.array(mesh->vertices);
+        io.array(mesh->indices);
+    }
+    io.list(data.hulls, [&](CollisionMesh& hull) {
+        io.array(hull.name);
+        io.array(hull.vertices);
+        io.array(hull.indices);
+    });
+}
+
+template<class IO> void manifest(IO& io, Manifest& data) {
+    header(io, 0x4e435354); // TSCN
+    io.array(data.assets);
+    io.array(data.placements);
+    auto pose = [&](Pose& p) {
+        io.array(p.name);
+        io.scalar(p.position);
+        io.scalar(p.rotation);
+    };
+    io.list(data.cameras, [&](NamedCamera& camera) {
+        pose(camera.pose);
+        io.scalar(camera.verticalFov);
+    });
+    io.list(data.markers, pose);
+    io.scalar(data.sun);
+}
+} // namespace tatara::cooked

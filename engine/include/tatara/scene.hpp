@@ -1,9 +1,11 @@
 #pragma once
 #include <tatara/camera.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace tatara {
@@ -13,15 +15,25 @@ struct Brightness {
     float night{}, day{};
 };
 
-// Linear material factors. The three texture indices address independent
-// layers for albedo, tangent-space normals and roughness/metalness.
+enum class TextureFormat : uint32_t { bc7Srgb, bc5, bc7 };
+struct Texture {
+    TextureFormat format{};
+    uint32_t size{};
+    std::vector<std::byte> blocks; // Complete mip chain, largest level first.
+};
+
+inline constexpr uint32_t noTexture = UINT32_MAX;
+
+// Linear factors. The surface texture packs occlusion, roughness and metalness.
 struct Material {
     glm::vec3 color{1};
     float reflectance = .04f;
     float roughness = .5f, metallic = 0, normalScale = 1, transmission = 0;
-    uint32_t albedoMap{}, normalMap{}, surfaceMap{}, padding{};
+    uint32_t albedoMap{}, normalMap{}, surfaceMap{}, emissiveMap = noTexture;
     Brightness emission{};
-    glm::vec2 reserved{};
+    float opacity = 1, occlusionStrength = 1;
+    glm::vec3 emissiveColor{};
+    uint32_t doubleSided{};
 };
 
 struct Vertex {
@@ -31,7 +43,7 @@ struct Vertex {
     uint32_t tint = 0xffffffffu;
     glm::vec4 tangent{};
     glm::vec2 uv{};
-    glm::vec2 padding{};
+    glm::vec2 wind{};
 };
 
 // Objects that share one rigid transform can share a mesh and draw call.
@@ -39,6 +51,7 @@ struct Mesh {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     uint32_t objectCount{};
+    bool masked{};
 };
 
 // A placement references immutable mesh data. Keeping its history here lets
@@ -80,10 +93,40 @@ struct Environment {
     glm::vec3 skyNight{}, skyDay{}, groundNight{}, groundDay{};
 };
 
+struct CollisionMesh {
+    std::string name;
+    std::vector<glm::vec3> vertices;
+    std::vector<uint32_t> indices;
+};
+
+struct Pose {
+    std::string name;
+    glm::vec3 position{};
+    glm::quat rotation{1, 0, 0, 0};
+};
+
+struct NamedCamera {
+    Pose pose;
+    float verticalFov{};
+};
+
+struct Sun {
+    float hour{};
+    glm::vec3 direction{};
+};
+
 struct Scene {
     std::vector<Mesh> meshes;
     std::vector<Object> objects;
     std::vector<Material> materials;
+    std::vector<std::string> materialNames;
+    std::vector<Texture> textures;
+    std::vector<CollisionMesh> collisionMeshes;
+    std::vector<Object> colliders;
+    std::vector<NamedCamera> cameras;
+    std::vector<Pose> markers;
+    Sun sun;
+    // Generated textures can still be supplied as an uncompressed layer array.
     uint32_t textureSize{};
     std::vector<uint32_t> texturePixels;
     std::vector<Light> lights;

@@ -5,7 +5,7 @@
 
 namespace tatara {
 static_assert(sizeof(Vertex) == 64 && offsetof(Vertex, tangent) == 32);
-static_assert(sizeof(Material) == 64 && offsetof(Material, albedoMap) == 32 && offsetof(Material, emission) == 48);
+static_assert(sizeof(Material) == 80 && offsetof(Material, albedoMap) == 32 && offsetof(Material, emission) == 48);
 static_assert(sizeof(ObjectData) == 144);
 
 World::~World() {

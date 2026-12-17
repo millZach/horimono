@@ -44,9 +44,12 @@ void Resolution::observe(double gpuMs) {
         spareWindows = 0;
         if (load <= 1. || percent == 60) return;
     }
-    // Pixel cost varies with the square of the linear resolution. Leave
-    // a little room for variation in the next frame's workload.
-    percent = static_cast<int>(std::clamp(percent * std::sqrt(.94 / load), 60., 100.));
+    // Pixel cost varies with the square of the linear resolution. When
+    // reducing, allow for work that does not shrink with the image (scene
+    // traversal, submission and the extra scaling pass). Keep the recovery
+    // target higher so a small increase always adds pixels.
+    const double target = load > 1 ? .89 : .94;
+    percent = static_cast<int>(std::clamp(percent * std::sqrt(target / load), 60., 100.));
     spareWindows = 0;
 }
 } // namespace tatara

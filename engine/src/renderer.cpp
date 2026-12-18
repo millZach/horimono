@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include "daylight.hpp"
 
@@ -122,6 +123,19 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
         skinLut.upload(gpu, std::as_bytes(std::span(&zero, 1)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     }
     programs.buffer(Binding::skinLut, skinLut);
+    {
+        const HairParamsGpu zeroHair{};
+        const uint32_t emptyFront = 0xffffffffu;
+        const std::array<uint32_t, 4> emptyBins{};
+        hairDummyParams.upload(gpu, std::as_bytes(std::span(&zeroHair, 1)), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        hairDummyDomFront.upload(gpu, std::as_bytes(std::span(&emptyFront, 1)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        hairDummyDomBins.upload(gpu, std::as_bytes(std::span(emptyBins)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        programs.buffer(Binding::hairParams, hairDummyParams);
+        programs.buffer(Binding::hairDomFront, hairDummyDomFront);
+        programs.buffer(Binding::hairDomBins, hairDummyDomBins);
+        programs.buffer(Binding::hairProxyVertices, world.vertices);
+        programs.buffer(Binding::hairProxyIndices, world.indices);
+    }
     for (uint32_t i = 0; i < world.textures.size(); ++i)
         programs.image(Binding::textures, *world.textures[i], i);
     programs.sampler(Binding::sampler, world.sampler);
@@ -151,6 +165,41 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     bloomPass = programs.compute("bloomCS");
     picturePass = programs.graphics("displayVS", "displayPS", std::array{rgba});
     if (gpu.surface) inspector = std::make_unique<Overlay>(gpu_, programs);
+}
+
+void Renderer::attachHair(HairSimGpu* sim, glm::vec3 localBoundsMin, glm::vec3 localBoundsMax) {
+    vkDeviceWaitIdle(gpu_.device);
+    if (!sim) {
+        detachHair();
+        return;
+    }
+    hair_ = std::make_unique<HairRenderer>(gpu_, programs, *sim, world.compressedBytes != 0,
+                                           localBoundsMin, localBoundsMax);
+    hair_->setConfig(pendingHairConfig_);
+    hair_->bindSceneDescriptors(programs);
+    graph.reset();
+}
+
+void Renderer::detachHair() {
+    vkDeviceWaitIdle(gpu_.device);
+    hair_.reset();
+    programs.buffer(Binding::hairParams, hairDummyParams);
+    programs.buffer(Binding::hairDomFront, hairDummyDomFront);
+    programs.buffer(Binding::hairDomBins, hairDummyDomBins);
+    programs.buffer(Binding::hairProxyVertices, world.vertices);
+    programs.buffer(Binding::hairProxyIndices, world.indices);
+    graph.reset();
+}
+
+void Renderer::setHairConfig(const HairFrameConfig& config) {
+    pendingHairConfig_ = config;
+    if (hair_) hair_->setConfig(config);
+}
+
+void Renderer::copyCapturedRgba(std::vector<uint8_t>& out) {
+    const size_t n = size_t(outputSize.width) * outputSize.height * 4;
+    out.resize(n);
+    if (n) std::memcpy(out.data(), pixels.read(), n);
 }
 
 void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
@@ -193,7 +242,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->input("History", Access::undefined);
     graph->input("Previous indirect", Access::undefined);
     graph->input("Camera", Access::buffer);
-    if (world.skinCount || world.windCount) {
+    if (world.skinCount || world.windCount || hair_) {
         std::vector<Use> deformUses{{"Camera", Access::buffer}, {"Geometry", Access::bufferWrite}};
         if (world.skinCount) {
             graph->input("Bind pose", Access::buffer);
@@ -207,6 +256,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
             deformUses.push_back({"Wind rest", Access::buffer});
             deformUses.push_back({"Wind placements", Access::buffer});
         }
+        if (hair_) deformUses.push_back({"Hair sim", Access::bufferWrite});
         graph->add("Deform", std::move(deformUses),
             [this](auto cmd) {
                 if (world.skinCount) {
@@ -223,6 +273,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
                         vkCmdDispatch(cmd, (n + 63) / 64, 1, 1);
                     }
                 }
+                if (hair_) hair_->recordDeform(cmd);
             });
     } else graph->input("Geometry", Access::buffer);
     graph->input("Objects", Access::buffer);
@@ -241,7 +292,9 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Reflection", half4);
     graph->transient("Mirror", VK_FORMAT_R32G32B32A32_UINT);
     graph->transient("HDR", half4);
+    if (hair_) graph->transient("Composited", half4);
     graph->transient("Bloom", half4, 4);
+    const char* finalHdr = hair_ ? "Composited" : "Resolved";
     if (windowed) {
         graph->add("Present", {{"Display", Access::present}}, {});
     } else {
@@ -256,7 +309,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
         }
         graph->transient("Display", format, 1, outputSize);
-        graph->add("Readback", {{"Display", Access::copyFrom}, {"Resolved", Access::copyFrom},
+        graph->add("Readback", {{"Display", Access::copyFrom}, {finalHdr, Access::copyFrom},
                                 {"Indirect", Access::copyFrom}, {"Pixels", Access::readback}},
                    [this](auto cmd) { readback(cmd); });
         // Make copy writes available to the host before the submission
@@ -264,7 +317,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         graph->add("Host read", {{"Pixels", Access::hostRead}}, {});
     }
     const bool scaled = size.width != outputSize.width || size.height != outputSize.height;
-    std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
+    std::vector<Use> displayUses{{"Camera", Access::buffer}, {finalHdr, Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::depthRead},
         {"Reflection", Access::sample}, {"Mirror", Access::sample}, {"Bloom", Access::sample}};
     if (world.hasClear) displayUses.push_back({"Optics glint", Access::sample});
@@ -283,7 +336,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     }
     graph->add("Display", std::move(displayUses),
                [this, scaled](auto cmd) { composite(cmd, scaled ? scalePass : displayPass, true); });
-    std::vector<Use> bloomUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}};
+    std::vector<Use> bloomUses{{"Camera", Access::buffer}, {finalHdr, Access::sample}, {"Bloom", Access::storage}};
     if (world.hasClear) bloomUses.push_back({"Optics glint", Access::sample});
     graph->add("Bloom", std::move(bloomUses), [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
     std::vector<Use> temporalUses{{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
@@ -292,12 +345,34 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     if (world.hasClear) temporalUses.push_back({"Optics trans", Access::sample});
     graph->add("Temporal AA", std::move(temporalUses), [this](auto cmd) { dispatch(cmd, temporalPass); });
     // Candidate triangles in every ray pass can now read geometry, UVs and alpha.
-    auto rayInputs = [](std::vector<Use> uses) {
+    auto rayInputs = [this](std::vector<Use> uses) {
         uses.insert(uses.end(), {{"Camera", Access::buffer}, {"Depth", Access::depthRead}, {"Normal", Access::sample},
             {"Scene", Access::query}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
             {"Materials", Access::buffer}, {"Textures", Access::sample}});
+        if (hair_) uses.push_back({"Hair DOM", Access::buffer});
         return uses;
     };
+    if (hair_) {
+        graph->add("Hair DOM", {{"Camera", Access::buffer}, {"Hair sim", Access::buffer}, {"Hair DOM", Access::bufferWrite}},
+            [this](auto cmd) { hair_->recordDom(cmd); });
+        graph->add("Hair OptDepth", {{"Camera", Access::buffer}, {"Hair sim", Access::buffer},
+            {"Depth", Access::depthRead}, {"Hair opt depth", Access::bufferWrite}},
+            [this](auto cmd) { hair_->recordOpticalDepth(cmd, graph->image("Depth")); });
+        graph->add("Hair Visibility", {{"Camera", Access::buffer}, {"Hair sim", Access::buffer},
+            {"Depth", Access::depthRead}, {"Hair opt depth", Access::buffer}, {"Hair vis", Access::bufferWrite}},
+            [this](auto cmd) { hair_->recordVisibility(cmd); });
+        graph->add("Hair Indirect", rayInputs({{"Sky", Access::buffer}, {"Air", Access::buffer},
+            {"Previous indirect", Access::sample}, {"Hair vis", Access::buffer},
+            {"Hair indirect", Access::bufferWrite}}),
+            [this](auto cmd) { hair_->recordIndirectTiles(cmd); });
+        graph->add("Hair Resolve", rayInputs({{"Sky", Access::buffer}, {"Air", Access::buffer},
+            {"Hair opt depth", Access::buffer}, {"Hair vis", Access::buffer},
+            {"Hair indirect", Access::buffer}, {"Hair resolve", Access::bufferWrite}}),
+            [this](auto cmd) { hair_->recordResolve(cmd); });
+        graph->add("Hair TAA", {{"Camera", Access::buffer}, {"Hair resolve", Access::buffer},
+            {"Resolved", Access::sample}, {"Composited", Access::storage}},
+            [this](auto cmd) { hair_->recordTaaAndComposite(cmd); });
+    }
     auto lightUses = rayInputs({{"Base", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample},
         {"Optics", Access::sample}, {"Indirect", Access::sample}, {"Reflection", Access::sample}, {"Mirror", Access::sample},
         {"Sky", Access::buffer}, {"Air", Access::buffer}, {"Previous indirect", Access::sample}, {"HDR", Access::storage}});
@@ -394,8 +469,14 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         {"Reflection", Access::storage}, {"Previous indirect", Access::sample}, {"Mirror", Access::storage}});
     if (world.compressedBytes) reflectionUses.push_back({"Motion", Access::sample});
     graph->add("Reflections", std::move(reflectionUses), [this](auto cmd) { dispatch(cmd, reflectionPass); });
-    graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
-        [this](auto cmd) { acceleration.update(cmd, world); });
+    std::vector<Use> instanceUses{{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}};
+    if (hair_) instanceUses.push_back({"Hair sim", Access::buffer});
+    graph->add("Instances", std::move(instanceUses),
+        [this](auto cmd) {
+            if (hair_) hair_->recordProxyBlas(cmd);
+            acceleration.update(cmd, world, hair_ ? hair_->proxyInstances()
+                                                  : std::span<const VkAccelerationStructureInstanceKHR>{});
+        });
     graph->add("Surfaces", std::move(surfaceUses), [this](auto cmd) { surfaces(cmd); });
     graph->compile(windowed ? "Present" : "Host read", size);
     if (!options_.dumpGraph.empty()) graph->dump(options_.dumpGraph);
@@ -444,6 +525,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         programs.image(Binding::opticsTrans, dummy);
         programs.image(Binding::opticsGlint, dummy);
     }
+    if (hair_) programs.image(Binding::resolved, graph->image("Composited"));
 }
 
 void Renderer::parameters(const Camera& camera, float dt) {
@@ -569,6 +651,12 @@ void Renderer::parameters(const Camera& camera, float dt) {
     data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
     data.jitter.z = delta > 0 ? .32f : 0.f;
     data.jitter.w = std::exp2(scene_.exposureStops);
+    currentVP_ = data.vp;
+    currentUnjitteredVP_ = projection;
+    currentPreviousVP_ = data.previousVP;
+    currentSunDir_ = daylight.direction;
+    currentSunIrradiance_ = daylight.irradiance;
+    currentHistoryValid_ = valid;
     previousSettings = settings;
     size_t i = 0;
     for (const auto& light : lights.select(scene_, camera, outW / outH, day, dt)) {
@@ -678,6 +766,12 @@ void Renderer::parameters(const Camera& camera, float dt) {
                     boxes[boxCount++] = {{lo, 0.5f * glm::length(hi - lo)}, {hi, 0.f}};
                 }
             }
+            if (hair_ && boxCount < maxShadowDirtyBoxes) {
+                glm::vec3 hLo{}, hHi{};
+                if (hair_->worldBounds(hLo, hHi) && inSunCorridor(hLo, hHi)) {
+                    boxes[boxCount++] = {{hLo, 0.5f * glm::length(hHi - hLo)}, {hHi, 0.f}};
+                }
+            }
         }
         sdata.previousSun = {frameNumber ? previousSunDir : daylight.direction, sunDelta};
         sdata.projInfo = {0.5f * w * projScale / aspect, 0.5f * h * projScale, std::tan(daylight.radius), 0.f};
@@ -777,7 +871,7 @@ void Renderer::readback(VkCommandBuffer cmd) {
                                dst.handle, 1, &copy);
     };
     copyImage("Display", pixels, outputSize);
-    copyImage("Resolved", hdrPixels, hdrExtent);
+    copyImage(hair_ ? "Composited" : "Resolved", hdrPixels, hdrExtent);
     copyImage("Indirect", indirectPixels, indirectExtent);
 }
 
@@ -902,15 +996,16 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     // Swap the physical images without copying or reading uninitialised data.
     auto& current = *history[frameNumber & 1];
     auto& last = previousHistory ? *previousHistory : *history[1 - (frameNumber & 1)];
-    const Access historyState = frameNumber ? (windowed_ ? Access::sample : Access::copyFrom) : Access::undefined;
+    const Access historyState = frameNumber ? ((windowed_ || hair_) ? Access::sample : Access::copyFrom) : Access::undefined;
+    const Access indirectHistoryState = frameNumber ? (windowed_ ? Access::sample : Access::copyFrom) : Access::undefined;
     graph->bind("History", last, historyState);
     graph->bind("Resolved", current);
     programs.image(Binding::history, last);
-    programs.image(Binding::resolved, current);
+    programs.image(Binding::resolved, hair_ ? graph->image("Composited") : ImageView(current));
     programs.image(Binding::resolvedWrite, current);
     auto& indirect = *indirectHistory[frameNumber & 1];
     auto& prior = previousIndirect ? *previousIndirect : *indirectHistory[1 - (frameNumber & 1)];
-    graph->bind("Previous indirect", prior, historyState);
+    graph->bind("Previous indirect", prior, indirectHistoryState);
     graph->bind("Indirect", indirect);
     programs.image(Binding::previousIndirect, prior);
     programs.image(Binding::indirect, indirect);
@@ -934,8 +1029,10 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     }
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
-    if (auto capacity = world.update(scene_)) {
-        acceleration.reserve(capacity);
+    const uint32_t capacity = world.update(scene_);
+    const uint32_t needCapacity = static_cast<uint32_t>(world.draws.size() + (hair_ ? 1u : 0u));
+    if (capacity || needCapacity > acceleration.capacity()) {
+        acceleration.reserve(std::max(capacity, std::max(1u, needCapacity)));
         programs.buffer(Binding::objects, world.instances);
         programs.acceleration(acceleration.handle());
     }
@@ -954,6 +1051,11 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
         ensure(indirectPixels, VkDeviceSize(indirectExtent.width) * indirectExtent.height * 8);
     }
     parameters(camera, dt);
+    if (hair_) {
+        hair_->prepare({currentVP_, currentUnjitteredVP_, currentPreviousVP_,
+                        currentSunDir_, currentSunIrradiance_, size, currentHistoryValid_,
+                        current, graph->image("Composited")});
+    }
     graph->record(gpu_.begin());
     if (target) gpu_.submit(target->acquired, target->rendered());
     else gpu_.submit();

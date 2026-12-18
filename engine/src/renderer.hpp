@@ -1,5 +1,6 @@
 #pragma once
 #include "acceleration.hpp"
+#include "hair_render.hpp"
 #include "lights.hpp"
 #include "overlay.hpp"
 #include "resolution.hpp"
@@ -12,6 +13,12 @@ public:
     void draw(const Camera& camera, Swapchain* target, bool readPixels, float dt = 1.f / 60);
     Overlay& overlay() { return *inspector; }
     void save(const std::string& path);
+    void copyCapturedRgba(std::vector<uint8_t>& out);
+    void attachHair(HairSimGpu* sim, glm::vec3 localBoundsMin = {-0.26f, -0.34f, -0.26f},
+                    glm::vec3 localBoundsMax = {0.26f, 0.24f, 0.26f});
+    void detachHair();
+    void setHairConfig(const HairFrameConfig& config);
+    HairRenderer* hairRenderer() { return hair_.get(); }
 
     Settings settings;
     FrameTime timing;
@@ -44,6 +51,13 @@ private:
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
     Buffer frame, pixels, hdrPixels, indirectPixels, air, skinLut, shadowState, shadowDirty;
+    Buffer hairDummyParams, hairDummyDomFront, hairDummyDomBins;
+    std::unique_ptr<HairRenderer> hair_;
+    HairFrameConfig pendingHairConfig_{};
+    glm::mat4 currentVP_{1}, currentUnjitteredVP_{1}, currentPreviousVP_{1};
+    glm::vec3 currentSunDir_{0, 1, 0};
+    float currentSunIrradiance_ = 0.f;
+    bool currentHistoryValid_ = false;
     glm::uvec4 clearRect{}, skinRect{};
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory, shadowHistory, shadowGuide;

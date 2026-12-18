@@ -54,8 +54,8 @@ class Cooker(unittest.TestCase):
         shutil.copytree(FIXTURES, self.source, ignore=shutil.ignore_patterns("characters", "anim", "world"))
         self.card = self.source / "card.glb"
 
-    def cook(self, *errors, jobs=None):
-        args = [COOKER, self.source, self.out]
+    def cook(self, *errors, jobs=None, extra=()):
+        args = [COOKER, *extra, self.source, self.out]
         if jobs is not None:
             args.extend(["--jobs", str(jobs)])
         result = subprocess.run(args, capture_output=True, text=True)
@@ -447,6 +447,19 @@ class Cooker(unittest.TestCase):
                            [(float("nan"), 0.0, 0.0), (0.0, float("inf"), 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0)],
                            "<3f", "VEC3")
         self.cook("card.glb", "Plane", "2", "position")
+
+    def test_texture_quality_flags_isolate_cache(self):
+        # Use a tiny 16x16 albedo so full BC7 finishes in milliseconds.
+        change_glb(self.card, lambda doc, add: doc["images"][0].update(bufferView=add(png(16))))
+        self.cook(extra=("--quick",))
+        quick_bc = set(self.out.glob("*.bc"))
+        quick_mesh = set(self.out.glob("*.mesh"))
+        out = self.cook(extra=("--high",))
+        self.assertNotIn("Built 0 meshes, 0 textures", out)
+        self.assertGreater(len(set(self.out.glob("*.bc")) - quick_bc), 0)
+        self.assertGreater(len(set(self.out.glob("*.mesh")) - quick_mesh), 0)
+        # Switching back to --quick hits the original cache with zero rebuilds.
+        self.assertIn("Built 0 meshes, 0 textures", self.cook(extra=("--quick",)))
 
 
 if __name__ == "__main__":

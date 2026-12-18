@@ -181,6 +181,8 @@ TextureRef Cache::texture(Bytes png, TextureFormat format, glm::vec3* mean, MipP
         const auto refByte = static_cast<uint32_t>(std::clamp<long>(std::lround(clampedRef * 255.f), 1, 254));
         keyKind |= (static_cast<uint32_t>(mipPolicy) << 8) | (refByte << 16);
     }
+    if (format != TextureFormat::bc5 && quality != TextureQuality::quick)
+        keyKind |= (static_cast<uint32_t>(quality) << 24);
     TextureRef ref{hash(png, keyKind, textureVersion), format, side};
     std::lock_guard lock(textureLocks[ref.key.low % textureLocks.size()]);
     auto path = folder / (ref.key.hex() + ".bc");
@@ -210,7 +212,11 @@ TextureRef Cache::texture(Bytes png, TextureFormat format, glm::vec3* mean, MipP
     } else if (color && mipPolicy == MipPolicy::hairCoverage && mips.GetImageCount() > 1) {
         buildHairCoverageMips(mips, clampedRef);
     }
-    auto flags = normal ? TEX_COMPRESS_DEFAULT : TEX_COMPRESS_BC7_QUICK;
+    TEX_COMPRESS_FLAGS flags = TEX_COMPRESS_DEFAULT;
+    if (!normal) {
+        if (quality == TextureQuality::quick) flags = TEX_COMPRESS_BC7_QUICK;
+        else if (quality == TextureQuality::thorough) flags = TEX_COMPRESS_BC7_USE_3SUBSETS;
+    }
     result = Compress(mips.GetImages(), mips.GetImageCount(), mips.GetMetadata(), target, flags,
                       TEX_THRESHOLD_DEFAULT, compressed);
     require(SUCCEEDED(result) && compressed.GetPixelsSize() == textureBytes(side),

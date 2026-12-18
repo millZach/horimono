@@ -19,6 +19,12 @@ enum class MipPolicy : uint32_t {
     hairCoverage = 2,
 };
 
+enum class TextureQuality : uint32_t {
+    quick = 0,
+    standard = 1,
+    thorough = 2,
+};
+
 struct AlphaImage {
     uint32_t width{}, height{};
     std::vector<uint8_t> alpha;
@@ -29,6 +35,7 @@ struct Cache {
     explicit Cache(fs::path output) : folder(std::move(output)) {}
     fs::path folder;
     size_t jobs = 4;
+    TextureQuality quality = TextureQuality::quick;
     uint32_t largest{};
     std::atomic<size_t> newModels{}, newTextures{};
     size_t newClips{};

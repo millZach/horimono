@@ -19,6 +19,7 @@ private:
     void resize(VkExtent2D size, VkFormat format, bool windowed);
     void parameters(const Camera& camera, float dt);
     void surfaces(VkCommandBuffer cmd);
+    void clearEyes(VkCommandBuffer cmd);
     void composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final);
     void readback(VkCommandBuffer cmd);
     void poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView indirectImg, VkExtent2D indExt,
@@ -35,13 +36,15 @@ private:
     Acceleration acceleration;
     Programs programs;
     std::unique_ptr<Overlay> inspector;
-    VkPipeline skinPass{}, surfacePass{}, maskedPass{}, shadowPass{}, shadowRefPass{};
+    VkPipeline skinPass{}, windPass{}, surfacePass{}, maskedPass{}, shadowPass{}, shadowRefPass{};
     VkPipeline shadowResolvePass{}, shadowFilterPass{};
     VkPipeline indirectPass{}, reconstructPass{}, reflectionPass{};
+    VkPipeline skinLightPass{}, skinBlurXPass{}, eyePass{};
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
-    Buffer frame, pixels, hdrPixels, indirectPixels, air, shadowState, shadowDirty;
+    Buffer frame, pixels, hdrPixels, indirectPixels, air, skinLut, shadowState, shadowDirty;
+    glm::uvec4 clearRect{}, skinRect{};
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory, shadowHistory, shadowGuide;
     Settings previousSettings{};

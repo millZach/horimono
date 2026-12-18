@@ -58,3 +58,11 @@ float3 filteredReflection(int2 p, float4 n) {
     if (!centerValid || center.x < 0) return filtered;
     return lerp(center, filtered, .56 + .44*spread);
 }
+
+// Sun visibility is temporally accumulated and filtered in its own passes
+// before lighting (ADR 0021). Negative values pack a shadow transition as -(2*k + vis).
+float filteredSun(int2 p) {
+    float s = shadowMap[p];
+    float decoded = -s - 2.0 * floor(-s * 0.5);
+    return select(isfinite(s), saturate(s < 0 ? decoded : s), 1.0);
+}

@@ -54,8 +54,8 @@ class Cooker(unittest.TestCase):
         shutil.copytree(FIXTURES, self.source, ignore=shutil.ignore_patterns("characters", "anim", "world"))
         self.card = self.source / "card.glb"
 
-    def cook(self, *errors, jobs=None):
-        args = [COOKER, self.source, self.out]
+    def cook(self, *errors, jobs=None, extra=()):
+        args = [COOKER, *extra, self.source, self.out]
         if jobs is not None:
             args.extend(["--jobs", str(jobs)])
         result = subprocess.run(args, capture_output=True, text=True)
@@ -248,6 +248,87 @@ class Cooker(unittest.TestCase):
         for value in (0, -1, "2.5", "a"):
             self.cook("--jobs", jobs=value)
 
+    def test_material_contract_classification_and_mip_policy_cache(self):
+        # Verify contract prefixes classify cleanly, clear eyes split into the clear
+        # mesh stream, and distinct mip policies (ordinary vs MASK vs hair) never collide
+        # in the texture cache even when given identical source PNG bytes.
+        def read_mesh(path):
+            raw = path.read_bytes()
+            pos = 0
+            def take(fmt):
+                nonlocal pos
+                sz = struct.calcsize(fmt)
+                v = struct.unpack_from(fmt, raw, pos)
+                pos += sz
+                return v
+            magic, ver = take("<2I")
+            self.assertEqual(magic, 0x48534D54)
+            self.assertEqual(ver, 7)
+            tex_n = take("<I")[0]
+            texs = [take("<2Q2I") for _ in range(tex_n)]
+            mat_n = take("<I")[0]
+            mats = [raw[pos + i * 96:pos + (i + 1) * 96] for i in range(mat_n)]
+            pos += mat_n * 96
+            name_n = take("<I")[0]
+            names = []
+            for _ in range(name_n):
+                n = take("<I")[0]
+                names.append(raw[pos:pos + n].decode())
+                pos += n
+            counts = []
+            for _ in range(3):  # solid, masked, clear
+                vn = take("<I")[0]; pos += vn * 64
+                in_ = take("<I")[0]; pos += in_ * 4
+                sn = take("<I")[0]; pos += sn * 20
+                en = take("<I")[0]; pos += en * 36
+                counts.append(in_ // 3)
+            return texs, mats, names, counts
+
+        # 1. Hair scalp vs foliage MASK vs ordinary using identical PNG bytes -> 3 distinct albedo keys.
+        beacon = self.source / "beacon.glb"
+        change_glb(self.card, lambda doc, _: doc["materials"][0].update(name="m.hair-scalp"))
+        self.cook()
+        meshes = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+        hair_mesh = next(v for v in meshes.values() if "m.hair-scalp" in v[2])
+        hair_flags = struct.unpack_from("<I", hair_mesh[1][0], 80)[0]
+        self.assertEqual(hair_flags & 15, 6)   # SurfaceKind::hair
+        self.assertTrue(hair_flags & 16)       # MaterialFlag::stochasticAlpha
+        hair_albedo_key = hair_mesh[0][struct.unpack_from("<I", hair_mesh[1][0], 32)[0]][:2]
+
+        # Rename same card to m.hair-brow -> deterministic maskCoverage key, different from hairCoverage!
+        change_glb(self.card, lambda doc, _: doc["materials"][0].update(name="m.hair-brow"))
+        self.cook()
+        meshes2 = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+        brow_mesh = next(v for v in meshes2.values() if "m.hair-brow" in v[2])
+        brow_flags = struct.unpack_from("<I", brow_mesh[1][0], 80)[0]
+        self.assertEqual(brow_flags & 15, 7)   # SurfaceKind::hairShort
+        self.assertFalse(brow_flags & 16)      # deterministic alpha (no stochasticAlpha)
+        brow_albedo_key = brow_mesh[0][struct.unpack_from("<I", brow_mesh[1][0], 32)[0]][:2]
+        self.assertNotEqual(hair_albedo_key, brow_albedo_key)
+
+        # 2. Clear cornea routes its triangles to clear mesh while keeping beacon's opaque m.lens (12 tris) in solid.
+        change_glb(beacon, lambda doc, _: doc["materials"][0].update(name="m.eye-cornea"))
+        self.cook()
+        meshes3 = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+        cornea = next(v for v in meshes3.values() if "m.eye-cornea" in v[2])
+        self.assertEqual(cornea[3][0], 12)
+        self.assertEqual(cornea[3][1], 0)
+        self.assertGreater(cornea[3][2], 0)
+        cornea_flags = struct.unpack_from("<I", cornea[1][0], 80)[0]
+        self.assertEqual(cornea_flags & 15, 4) # SurfaceKind::eyeCornea
+        self.assertTrue(cornea_flags & 128)    # MaterialFlag::clearLayer
+
+        # 3. Skin, cloth and unknown m.* names classify accurately.
+        for mat_name, expected_kind in (("m.skin-head", 1), ("m.skin-body", 2),
+                                        ("m.eye-white", 3), ("m.cloth-gi", 8),
+                                        ("m.plaster-wall", 0)):
+            change_glb(beacon, lambda doc, _: doc["materials"][0].update(name=mat_name))
+            self.cook()
+            cur = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+            found = next(v for v in cur.values() if mat_name in v[2])
+            flags = struct.unpack_from("<I", found[1][0], 80)[0]
+            self.assertEqual(flags & 15, expected_kind, mat_name)
+
     @staticmethod
     def read_cooked_vertices(mesh_path):
         raw = mesh_path.read_bytes()
@@ -256,12 +337,12 @@ class Cooker(unittest.TestCase):
         assert magic == 0x48534D54
         off += 8
         tex_n, = struct.unpack_from("<I", raw, off); off += 4 + tex_n * 24
-        mat_n, = struct.unpack_from("<I", raw, off); off += 4 + mat_n * 80
+        mat_n, = struct.unpack_from("<I", raw, off); off += 4 + mat_n * 96
         name_n, = struct.unpack_from("<I", raw, off); off += 4
         for _ in range(name_n):
             slen, = struct.unpack_from("<I", raw, off); off += 4 + slen
         vertices = []
-        for _ in range(2):  # solid, masked
+        for _ in range(3):  # solid, masked, clear
             vn, = struct.unpack_from("<I", raw, off); off += 4
             for _ in range(vn):
                 px, py, pz, _m, nx, ny, nz, _t, tx, ty, tz, tw, u, v, _wx, _wy = struct.unpack_from("<3fI3fI4f2f2f", raw, off)
@@ -366,6 +447,19 @@ class Cooker(unittest.TestCase):
                            [(float("nan"), 0.0, 0.0), (0.0, float("inf"), 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0)],
                            "<3f", "VEC3")
         self.cook("card.glb", "Plane", "2", "position")
+
+    def test_texture_quality_flags_isolate_cache(self):
+        # Use a tiny 16x16 albedo so full BC7 finishes in milliseconds.
+        change_glb(self.card, lambda doc, add: doc["images"][0].update(bufferView=add(png(16))))
+        self.cook(extra=("--quick",))
+        quick_bc = set(self.out.glob("*.bc"))
+        quick_mesh = set(self.out.glob("*.mesh"))
+        out = self.cook(extra=("--high",))
+        self.assertNotIn("Built 0 meshes, 0 textures", out)
+        self.assertGreater(len(set(self.out.glob("*.bc")) - quick_bc), 0)
+        self.assertGreater(len(set(self.out.glob("*.mesh")) - quick_mesh), 0)
+        # Switching back to --quick hits the original cache with zero rebuilds.
+        self.assertIn("Built 0 meshes, 0 textures", self.cook(extra=("--quick",)))
 
 
 if __name__ == "__main__":

@@ -1,23 +1,32 @@
 #include "ray.hlsli"
 #include "shadow_common.hlsli"
-[[vk::binding(39)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> shadowRawOut;
-[[vk::binding(41)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> shadowGuideOut;
+[[vk::binding(50)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> shadowRawOut;
+[[vk::binding(52)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> shadowGuideOut;
 
 // Isolated sun visibility query returning continuous transmittance in [0, 1]
 // and nearest attenuating blocker distance in metres (0 on miss).
-// Multilayer fractional transmittance (e.g. hair) slots directly in here:
-// accumulate product(tau_i) and min(t_i) over intersections with tau_i < 1.
-float2 traceSun(float3 p, float3 n, float3 l, float3 toSource) {
+// On cooked scenes, multilayer fractional hair transmittance accumulates inside
+// shadowTransmittanceDist() while keeping opaque and ordinary MASK hits exact.
+float2 traceSun(float3 p, float3 n, float3 l, float3 toSource,
+                float baseBias = .00125, float receiverWidth = 0.0,
+                float tanAngularRadius = 0.0, bool twoSided = false) {
     if ((frame.controls.y & Effect::shadows) == 0) return float2(1.0, 0.0);
-    if (dot(n, l) <= 0.0) return float2(0.0, 0.0);
+    if (!twoSided && dot(n, l) <= 0.0) return float2(0.0, 0.0);
     RayDesc ray;
-    ray.Origin = rayOrigin(p, n, toSource);
+    ray.Origin = twoSided ? p + (dot(n, l) >= 0.0 ? n : -n) * offsetFor(p, baseBias)
+                          : rayOrigin(p, n, toSource, baseBias);
     ray.Direction = l;
     ray.TMin = 0.0;
     ray.TMax = rayLimit;
+#ifdef TATARA_COOKED
+    float rw = receiverWidth > 0.0 ? receiverWidth : 2.0 * length(frame.eyeHours.xyz - p) / max(1.0, frame.projInfo.x);
+    float tanR = tanAngularRadius > 0.0 ? tanAngularRadius : frame.skyLight.w;
+    return shadowTransmittanceDist(ray, rw, tanR);
+#else
     Hit hit = trace(ray, RAY_FLAG_NONE);
     if (!hit.found) return float2(1.0, 0.0);
     return float2(0.0, clamp(hit.distance, 1e-4, shadowMaxHalf));
+#endif
 }
 
 float3 reconstructGeometricNormal(int2 pixel, int2 limit, float3 p, float z, bool skinned, float3 fallback, out bool unreliable) {
@@ -82,7 +91,8 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
     float3 p = worldPoint((float2(pixel) + 0.5) * frame.size.zw, depth);
     float3 v = safeNormalize(frame.eyeHours.xyz - p, float3(0, 1, 0));
     float3 shadeN = safeNormalize(normalMap[pixel].xyz, v);
-    bool skinned = motionMap[pixel].z < 0.0;
+    float4 motion = motionMap[pixel];
+    bool skinned = motion.z < 0.0;
     bool unreliable = false;
     float3 geomN = reconstructGeometricNormal(pixel, size - 1, p, z, skinned, shadeN, unreliable);
     shadowGuideOut[pixel] = packShadowGuide(z, geomN, skinned, unreliable);
@@ -98,6 +108,23 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
         rayN = geomN;
     }
     float3 dir = sunSampleDirection(uint2(pixel), frame.controls.x);
+#ifdef TATARA_COOKED
+    int profile = surfaceProfile(motion.w);
+    float receiverW = 2.0 * z / max(1.0, frame.projInfo.x);
+    float tanSun = frame.skyLight.w;
+    float2 sample;
+    if (isHairProfile(profile)) {
+        sample = traceSun(p, shadeN, dir, v, .00025, receiverW, tanSun, true);
+    } else if (isSkinProfile(profile)) {
+        float3 g = decodeOctUnorm(float2(baseMap[pixel].a, opticsMap[pixel].x));
+        sample = traceSun(p, g, dir, v, .00022, receiverW, tanSun, false);
+    } else if (isEyeGlobeProfile(profile)) {
+        sample = traceSun(p, rayN, dir, v, .00005, receiverW, tanSun, false);
+    } else {
+        sample = traceSun(p, rayN, dir, v, .00125, receiverW, tanSun, false);
+    }
+#else
     float2 sample = traceSun(p, rayN, dir, v);
+#endif
     shadowRawOut[pixel] = packShadowRaw(sample.x, sample.y);
 }

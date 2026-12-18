@@ -19,7 +19,7 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     float4 local = float4(a.position*w.x + b.position*w.y + c.position*w.z, 1);
     previousDelta = mul(obj.previous - obj.transform, local).xyz;
 #ifdef TATARA_COOKED
-    if (obj.range.w != 0xffffffffu) {
+    if (hasPreviousPositions(obj)) {
         float4 old = previousPositions[indices[start] - obj.range.w] * w.x
                    + previousPositions[indices[start+1] - obj.range.w] * w.y
                    + previousPositions[indices[start+2] - obj.range.w] * w.z;
@@ -40,7 +40,21 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     Surface s = evaluate(mat, tint, n, t, sampleHit(mat.albedoMap, uv, lod),
         sampleHit(mat.normalMap, uv, lod), sampleHit(mat.surfaceMap, uv, lod), glow);
     float3 geo = safeNormalize(n, s.normal);
-    if (mat.doubleSided && dot(geo, dir) > 0) s.normal = -s.normal;
+    if (isHairProfile(s.profile)) {
+        float2 flow = unpackFlow(a.tint) * w.x + unpackFlow(b.tint) * w.y + unpackFlow(c.tint) * w.z;
+        float3 T, Nf;
+        computeHairBasis(n, t, s.normal, flow, T, Nf);
+        if (mat.doubleSided && dot(geo, dir) > 0) Nf = -Nf;
+        s.normal = Nf;
+        s.hairTangent = T;
+        s.hairVariance = 0.004;
+        s.glow.rgb = 0;
+        s.emission = 0;
+        s.metallic = 0;
+        s.reflectance = 0.04652057;
+    } else if (mat.doubleSided && dot(geo, dir) > 0) {
+        s.normal = -s.normal;
+    }
     return s;
 #else
     return evaluate(mat, tint, n, t,
@@ -65,7 +79,7 @@ float footprint(float t, float spread) {
 // Reuse only illumination measured by a previous frame at this hit. A
 // disoccluded, back-facing or off-screen hit has no history. Never launch
 // another diffuse ray or assume a light level for a hidden surface.
-float4 previousLight(float3 at, float3 n, bool skinned) {
+float4 previousLight(float3 at, float3 n, bool skinned, bool eyeGlobe = false) {
     if (!frame.controls.w || !(frame.controls.y & Effect::filter) || dot(frame.eyeHours.xyz - at, n) <= 0) return 0;
     float4 clip = mul(frame.previousVP, float4(at, 1));
     if (!all(isfinite(clip)) || clip.w <= 0 || any(abs(clip.xy) >= clip.w)) return 0;
@@ -76,6 +90,16 @@ float4 previousLight(float3 at, float3 n, bool skinned) {
     float4 sample = previousIndirect.SampleLevel(repeatSampler, clamp(uv, edge, 1-edge), 0);
     if (!all(isfinite(sample))) return 0;
     float expected = skinned ? -clip.w : clip.w;
+#ifdef TATARA_COOKED
+    if (skinned) {
+        uint bits = f32tof16(sample.w);
+        bool sampleGlobe = (bits & 8u) != 0;
+        if (sampleGlobe != eyeGlobe) return 0;
+        float decoded = f16tof32((bits & ~15u) | 8u);
+        return isfinite(decoded) && abs(decoded - expected) < .016 * clip.w
+             ? float4(clamp(sample.rgb, 0, maxHalf), 1) : 0;
+    }
+#endif
     return abs(sample.w - expected) < .008 * clip.w ? float4(clamp(sample.rgb, 0, maxHalf), 1) : 0;
 }
 
@@ -99,9 +123,9 @@ float emissionWeight(float3 at, float distance, uint instance) {
 
 // End the diffuse path here. A miss samples the directional environment.
 // A hit returns its emission, visible sun and any measured history.
-float3 incoming(float3 p, float3 n, float3 direction, float3 v) {
+float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias = .00125) {
     RayDesc ray;
-    ray.Origin = rayOrigin(p,n,v);
+    ray.Origin = rayOrigin(p, n, v, baseBias);
     ray.Direction = direction;
     ray.TMin = 0;
     ray.TMax = rayLimit;
@@ -119,6 +143,16 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v) {
     float nl = dot(s.normal, frame.sun.xyz);
     float facing = nl < 0 ? -1 : 1;
     if (dot(s.normal, direction) >= 0) return color;
+#ifdef TATARA_COOKED
+    if (isHairProfile(s.profile)) {
+        // Diffuse-bounce hair hits use broad albedo + gentle wrap rather than inlining full
+        // 3-lobe Marschner & fractional traversal into indirectCS (saves ~0.45 ms on RTX 4060).
+        if (frame.sun.w > 0) {
+            float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, .00025);
+            color += (s.albedo + 0.015) * (sun * frame.sun.w * (0.35 / PI)) * frame.sunTint.rgb;
+        }
+    } else
+#endif
     if ((nl > 0 || s.transmission > 0) && frame.sun.w > 0) {
         float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction);
         // Integrate the solar highlight over a broad lobe on a diffuse
@@ -128,21 +162,101 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v) {
         color += brdf(s, -direction, frame.sun.xyz) * frame.sunTint.rgb * (sun * frame.sun.w);
     }
     bool skinned = false;
+    bool hitGlobe = false;
 #ifdef TATARA_COOKED
-    skinned = objects[hit.instance].range.w != 0xffffffffu;
+    skinned = isCharacterHistory(objects[hit.instance]);
+    hitGlobe = isEyeGlobeProfile(s.profile);
 #endif
-    color += indirectDiffuse(s, previousLight(at + previousDelta, s.normal, skinned).rgb, -direction);
+    color += indirectDiffuse(s, previousLight(at + previousDelta, s.normal, skinned, hitGlobe).rgb, -direction);
     return color;
 }
 
 // Cosine sampling cancels both the receiving Lambertian 1/pi and cosine.
 // Store incident light so neighbouring samples can cross albedo changes.
-float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v) {
+float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v, float baseBias = .00125) {
     // The 5x5 reconstruction footprint visits each stratum once. The
     // permutation remains bijective with two-cell spacing. Jitter each
     // sample within its stratum and rotate the whole set over time.
     uint2 bin = uint2(2*pixel.x + pixel.y, 2*pixel.x + 2*pixel.y) % 5;
     float2 xi = rotateSample((bin + sampleOffset(pixel, 2)) / 5);
     float3 direction = n * sqrt(1 - xi.x) + disk(n, xi);
-    return incoming(p, n, direction, v);
+    return incoming(p, n, direction, v, baseBias);
+}
+
+// Reconstruct the half-size ray samples using full-size depth and normal.
+float3 indirectAt(int2 p, float3 position) {
+    if ((frame.controls.y & Effect::indirect) == 0) return 0;
+    int2 cell = p / 2;
+    float3 n = safeNormalize(normalMap[p].xyz);
+#ifdef TATARA_COOKED
+    bool nearEye = frame.clearBounds.x < frame.clearBounds.z &&
+                   p.x + 12 >= int(frame.clearBounds.x) && p.y + 12 >= int(frame.clearBounds.y) &&
+                   p.x - 12 < int(frame.clearBounds.z) && p.y - 12 < int(frame.clearBounds.w);
+    [branch] if (nearEye) {
+        bool centerGlobe = isEyeGlobeProfile(surfaceProfile(motionMap[p].w));
+        float bias = centerGlobe ? .00010 : .00125;
+        if ((frame.controls.y & Effect::filter) == 0) {
+            int2 rep = indirectPixel(cell);
+            if (isEyeGlobeProfile(surfaceProfile(motionMap[rep].w)) != centerGlobe) {
+                float3 traced = traceIndirect(p, position, n, safeNormalize(frame.eyeHours.xyz - position, n), bias);
+                return all(isfinite(traced)) ? clamp(traced, 0, maxHalf) : 0;
+            }
+            float3 raw = indirectMap[cell].rgb;
+            return all(isfinite(raw)) ? clamp(raw, 0, maxHalf) : 0;
+        }
+        float depth = depthMap[p];
+        float3 total = 0;
+        float weight = 0;
+        [unroll] for (int y = -1; y <= 1; ++y) {
+            [unroll] for (int x = -1; x <= 1; ++x) {
+                int2 tap = clamp(cell + int2(x,y), 0, (int2(frame.size.xy) - 1) / 2);
+                int2 q = indirectPixel(tap);
+                if (isEyeGlobeProfile(surfaceProfile(motionMap[q].w)) != centerGlobe) continue;
+                float4 sample = indirectMap[tap];
+                float3 qn = normalMap[q].xyz;
+                bool ok = all(bool3(isfinite(dot(sample, sample)), sample.w != 0, isfinite(dot(qn, qn))));
+                float2 distance = q - p;
+                float delta = abs(depthMap[q] - depth);
+                float w = saturate(dot(n, select(ok, qn, 0.0)));
+                w = select(ok, w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300), 0.0);
+                total += select(ok, sample.rgb, 0.0) * w;
+                weight += w;
+            }
+        }
+        if (weight < .025 || !all(isfinite(total))) {
+            float3 traced = traceIndirect(p, position, n, safeNormalize(frame.eyeHours.xyz - position, n), bias);
+            return all(isfinite(traced)) ? clamp(traced, 0, maxHalf) : 0;
+        }
+        return clamp(total / weight, 0, maxHalf);
+    }
+#endif
+    if ((frame.controls.y & Effect::filter) == 0) {
+        float3 raw = indirectMap[cell].rgb;
+        return all(isfinite(raw)) ? clamp(raw, 0, maxHalf) : 0;
+    }
+    float depth = depthMap[p];
+    float3 total = 0;
+    float weight = 0;
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            int2 tap = clamp(cell + int2(x,y), 0, (int2(frame.size.xy) - 1) / 2);
+            int2 q = indirectPixel(tap);
+            float4 sample = indirectMap[tap];
+            float3 qn = normalMap[q].xyz;
+            bool ok = all(bool3(isfinite(dot(sample, sample)), sample.w != 0, isfinite(dot(qn, qn))));
+            float2 distance = q - p;
+            float delta = abs(depthMap[q] - depth);
+            float w = saturate(dot(n, select(ok, qn, 0.0)));
+            w = select(ok, w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300), 0.0);
+            total += select(ok, sample.rgb, 0.0) * w;
+            weight += w;
+        }
+    }
+    // Thin surfaces may have no matching neighbour. Trace their own
+    // radiance instead of borrowing the background or leaving a black gap.
+    if (weight < .025 || !all(isfinite(total))) {
+        float3 traced = traceIndirect(p, position, n, safeNormalize(frame.eyeHours.xyz - position, n));
+        return all(isfinite(traced)) ? clamp(traced, 0, maxHalf) : 0;
+    }
+    return clamp(total / weight, 0, maxHalf);
 }

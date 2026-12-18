@@ -183,6 +183,7 @@ void Player::update(tatara::Frame frame) {
     }
     float t = lag / physicsStep;
     auto feet = glm::mix(previous.feet, current.feet, t);
+    if (frame.windFocus) *frame.windFocus = feet;
     float heading = previous.heading + t * wrapped(current.heading - previous.heading);
     display = current.joints;
     tatara::crossFade(previous.joints, display, t);

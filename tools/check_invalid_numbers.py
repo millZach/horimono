@@ -90,7 +90,7 @@ def inject_bad_surfaces(fixtures_dir: Path, work_art: Path):
         raise RuntimeError("Unexpected cooked mesh header")
     off += 8
     tex_n, = struct.unpack_from("<I", raw, off); off += 4 + tex_n * 24
-    mat_n, = struct.unpack_from("<I", raw, off); off += 4 + mat_n * 80
+    mat_n, = struct.unpack_from("<I", raw, off); off += 4 + mat_n * 96
     name_n, = struct.unpack_from("<I", raw, off); off += 4
     for _ in range(name_n):
         slen, = struct.unpack_from("<I", raw, off); off += 4 + slen

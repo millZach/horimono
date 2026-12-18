@@ -9,11 +9,11 @@ struct ShadowState {
 
 struct ShadowCasterBox {
     float4 minPos; // xyz = world AABB min, w = bounding radius
-    float4 maxPos; // xyz = world AABB max, w = unused
+    float4 maxPos; // xyz = world AABB max, w = <=0 fast dirty, >0 slow wind speed bound (m/frame)
 };
 
-[[vk::binding(47)]] ConstantBuffer<ShadowState> shadowState;
-[[vk::binding(48)]] StructuredBuffer<ShadowCasterBox> shadowDirtyBoxes;
+[[vk::binding(58)]] ConstantBuffer<ShadowState> shadowState;
+[[vk::binding(59)]] StructuredBuffer<ShadowCasterBox> shadowDirtyBoxes;
 
 static const float shadowNearZ = 0.045;
 static const float shadowMaxHalf = 60000.0;
@@ -21,14 +21,6 @@ static const float shadowContactMeters = 0.1;
 
 bool isFiniteF(float x) {
     return isfinite(x);
-}
-
-bool isFinite3(float3 v) {
-    return isfinite(dot(v, v));
-}
-
-bool isFinite4(float4 v) {
-    return isfinite(dot(v, v));
 }
 
 float linearViewZ(float depth) {
@@ -56,8 +48,13 @@ float2 unpackShadowRaw(uint packed) {
 }
 
 // Encode a continuous moving-shadow TAA transition strength cut in (0, 1]
-// into shadowHistory.z in (-1, -0.125]. Normal moving history uses z <= -1,
-// and stationary trusted history uses z >= 1.
+// into shadowHistory.z in (-1, -0.125], and a single-frame hard-edge clean flip
+// at z = -0.0625. Normal moving history uses z <= -1, and stationary trusted
+// history uses z >= 1.
+bool isHardShadowCut(float n) {
+    return isFiniteF(n) && n < 0.0 && n > -0.10;
+}
+
 float decodeShadowCut(float n) {
     return (isFiniteF(n) && n < 0.0 && n > -1.0) ? saturate((1.0 + n) * (1.0 / 0.875)) : 0.0;
 }
@@ -71,9 +68,11 @@ float decayShadowCut(float prevCut) {
 }
 
 // Pack filtered sun visibility s in [0, 1] and 16-level cut strength into R32F.
-// cut == 0 stores s directly; cut > 0 stores -(2*k + s) for integer k in 1..16.
-float packShadowOut(float s, float cut) {
+// cut == 0 stores s directly; cut > 0 stores -(2*k + s) for integer k in 1..16;
+// hardCut (single-frame hard-edge clean flip) uses k = 17.
+float packShadowOut(float s, float cut, bool hardCut = false) {
     float vis = isFiniteF(s) ? saturate(s) : 1.0;
+    if (hardCut) return -(34.0 + vis);
     float k = round(saturate(cut) * 16.0);
     return k >= 1.0 ? -(2.0 * k + vis) : vis;
 }
@@ -202,21 +201,31 @@ float geometricEdgeWeight(ShadowGuide a, float3 pa, ShadowGuide b, float3 pb) {
     return geometricEdgeWeightFast(a.z, a.normal, pa, a.unreliable, b.z, b.normal, pb, b.unreliable);
 }
 
-// Returns true if any moving-caster dirty box intersects the sun ray from p
-// and brackets at least one positive blocker distance (dA or dB). Distant
-// static occluders (e.g. trees or roofs behind an idle character) whose
-// blocker distance lies outside [tEnter, tExit] are not falsely invalidated.
-bool receiverDirtyAtDistances(float3 p, float3 l, float tanRho, float dA, float dB) {
+// Returns (dirtyStep, dMatch) for the highest-priority dirty box whose sun-ray
+// interval [tEnter, tExit] brackets dA or dB. Boxes are uploaded sorted with
+// fast casters (maxPos.w <= 0) first and slow wind casters in descending order
+// of speed bound, so the first bracketing hit is guaranteed worst-case and we
+// can exit the loop immediately:
+//   dirtyStep == 0.0   : static / not dirty (eligible to freeze at n = 64)
+//   dirtyStep in (0,1) : slow wind-deformed caster (world-space metres/frame bound)
+//   dirtyStep >= 1.0   : fast skinned or rigidly moving caster (immediate response)
+//   dMatch             : blocker distance of the matching caster (metres)
+float2 receiverDirtyStepAtDistances(float3 p, float3 l, float tanRho, float dA, float dB) {
     uint count = shadowState.flags.x;
-    if (count == 0u || (dA <= 0.0 && dB <= 0.0)) return false;
+    if (count == 0u || (dA <= 0.0 && dB <= 0.0)) return float2(0.0, 0.0);
+    float dMax = max(dA, dB);
+    float dMin = (dA > 0.0 && dB > 0.0) ? min(dA, dB) : dMax;
     float3 invL = rcp(select(abs(l) > 1e-6, l, float3(1e-6, 1e-6, 1e-6)));
     [loop] for (uint i = 0u; i < count; ++i) {
         ShadowCasterBox box = shadowDirtyBoxes[i];
         float3 center = 0.5 * (box.minPos.xyz + box.maxPos.xyz);
         float radius = box.minPos.w;
         float tCenter = dot(center - p, l);
-        if (tCenter + radius < -0.05) continue;
-        float pad = max(0.0, tCenter + radius) * tanRho + 0.05;
+        float tFar = tCenter + radius;
+        if (tFar < -0.05) continue;
+        float pad = max(0.0, tFar) * tanRho + 0.05;
+        float rBound = radius + 1.74 * pad + 0.35;
+        if (tCenter + rBound < dMin || tCenter - rBound > dMax) continue;
         float3 emin = box.minPos.xyz - pad;
         float3 emax = box.maxPos.xyz + pad;
         float3 t0 = (emin - p) * invL;
@@ -228,10 +237,13 @@ bool receiverDirtyAtDistances(float3 p, float3 l, float tanRho, float dA, float 
         if (tEnter <= tExit) {
             float lo = max(0.0, tEnter - 0.35);
             float hi = tExit + 0.35;
-            if ((dA > 0.0 && dA >= lo && dA <= hi) || (dB > 0.0 && dB >= lo && dB <= hi)) {
-                return true;
+            bool hitA = dA > 0.0 && dA >= lo && dA <= hi;
+            bool hitB = dB > 0.0 && dB >= lo && dB <= hi;
+            if (hitA || hitB) {
+                float step = box.maxPos.w;
+                return float2(step <= 0.0 ? 1.0 : step, hitA ? dA : dB);
             }
         }
     }
-    return false;
+    return float2(0.0, 0.0);
 }

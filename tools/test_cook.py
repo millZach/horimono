@@ -263,7 +263,7 @@ class Cooker(unittest.TestCase):
                 return v
             magic, ver = take("<2I")
             self.assertEqual(magic, 0x48534D54)
-            self.assertEqual(ver, 7)
+            self.assertEqual(ver, 8)
             tex_n = take("<I")[0]
             texs = [take("<2Q2I") for _ in range(tex_n)]
             mat_n = take("<I")[0]
@@ -460,6 +460,70 @@ class Cooker(unittest.TestCase):
         self.assertGreater(len(set(self.out.glob("*.mesh")) - quick_mesh), 0)
         # Switching back to --quick hits the original cache with zero rebuilds.
         self.assertIn("Built 0 meshes, 0 textures", self.cook(extra=("--quick",)))
+
+    def test_character_cameras_and_assembled_glb_precedence(self):
+        fig = self.character()
+        export = fig.parent
+        cam_path = export / "figure.cameras.json"
+        # Public test figure now ships with figure.cameras.json; verify it cooks cleanly first.
+        out_default = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes, 11 clips, 4 cameras", out_default)
+
+        # Missing <character>.cameras.json is valid for rigs without reference views.
+        cam_path.unlink()
+        out = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes, 11 clips", out)
+        self.assertNotIn("cameras", out)
+
+        # Stray partial GLB beside <character>.glb is ignored and logged when assembled <character>.glb exists.
+        shutil.copyfile(fig, export / "figure-base.glb")
+        out = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes, 11 clips", out)
+        self.assertIn("figure: ignoring figure-base.glb because figure.glb exists", out)
+
+        # Valid <character>.cameras.json cooks cleanly with zero mesh/texture/clip rebuilds.
+        rig_path = self.out / "figure.rig"
+        before_rig = rig_path.read_bytes()
+        valid = {
+            "poses": {
+                "portrait": {
+                    "head": {"rotation": [0.0, 0.0871557, 0.0, 0.9961947]}
+                }
+            },
+            "cameras": [
+                {
+                    "name": "ref-face",
+                    "position": [0.0, 1.56, 1.0],
+                    "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "vertical_fov_degrees": 24.0,
+                    "pose": "portrait",
+                    "hour": 10.5,
+                    "light_azimuth_degrees": 38.0,
+                },
+                {
+                    "name": "ref-front",
+                    "position": [0.0, 0.87, 9.0],
+                    "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "vertical_fov_degrees": 11.4,
+                },
+            ],
+        }
+        cam_path.write_text(json.dumps(valid))
+        out = self.cook()
+        self.assertIn("2 cameras", out)
+        self.assertIn("Built 0 meshes, 0 textures, 0 clips", out)
+        self.assertNotEqual(before_rig, rig_path.read_bytes())
+
+        # Invalid joint, pose, duplicate name, FOV, or hour fails naming the camera file.
+        for bad_doc, needle in (
+            ({**valid, "poses": {"portrait": {"no_such_joint": {"rotation": [0, 0, 0, 1]}}}}, "no_such_joint"),
+            ({**valid, "cameras": [{**valid["cameras"][0], "pose": "missing"}]}, "Unknown pose"),
+            ({**valid, "cameras": [valid["cameras"][0], valid["cameras"][0]]}, "Duplicate camera"),
+            ({**valid, "cameras": [{**valid["cameras"][0], "vertical_fov_degrees": 0.0}]}, "field of view"),
+            ({**valid, "cameras": [{**valid["cameras"][0], "hour": 25.0}]}, "hour"),
+        ):
+            cam_path.write_text(json.dumps(bad_doc))
+            self.cook("figure.cameras.json", needle)
 
 
 if __name__ == "__main__":

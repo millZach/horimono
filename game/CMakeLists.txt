@@ -1,4 +1,4 @@
-add_library(player STATIC player.cpp script.cpp)
+add_library(player STATIC player.cpp script.cpp rig_view.cpp)
 target_include_directories(player PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(player PUBLIC tatara PRIVATE nlohmann_json::nlohmann_json)
 

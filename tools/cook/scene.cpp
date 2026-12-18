@@ -43,6 +43,93 @@ glm::quat rotation(const Json& q) {
 Pose pose(const Json& p) {
     return {p.at("name").get<std::string>(), vector3(p.at("position")), rotation(p.at("rotation"))};
 }
+} // namespace
+
+std::vector<RigCamera> loadRigCameras(const fs::path& file, const Skeleton& skeleton) {
+    try {
+        auto source = document(file);
+        require(source.is_object(), "Expected a JSON object");
+        std::map<std::string, size_t> jointIndex;
+        for (size_t i = 0; i < skeleton.size(); ++i) jointIndex.emplace(skeleton[i].name, i);
+
+        std::map<std::string, LocalPose> poses;
+        if (source.contains("poses")) {
+            const auto& table = source.at("poses");
+            require(table.is_object(), "Expected poses to be an object");
+            for (const auto& [poseName, joints] : table.items()) {
+                require(!poseName.empty() && joints.is_object(), "Invalid pose " + poseName);
+                LocalPose local;
+                local.reserve(skeleton.size());
+                for (const auto& joint : skeleton) local.push_back(joint.rest);
+                for (const auto& [jointName, tr] : joints.items()) {
+                    auto it = jointIndex.find(jointName);
+                    require(it != jointIndex.end(), "Unknown pose joint " + jointName);
+                    require(tr.is_object(), "Expected transform object for joint " + jointName);
+                    auto& dst = local[it->second];
+                    for (const auto& [field, val] : tr.items()) {
+                        if (field == "translation") {
+                            dst.translation = vector3(val);
+                        } else if (field == "rotation") {
+                            dst.rotation = rotation(val);
+                        } else if (field == "scale") {
+                            dst.scale = vector3(val);
+                            require(dst.scale.x > 1e-6f && dst.scale.y > 1e-6f && dst.scale.z > 1e-6f,
+                                    "Invalid joint scale for " + jointName);
+                        } else {
+                            require(false, "Unknown pose field " + field + " on joint " + jointName);
+                        }
+                    }
+                }
+                poses.emplace(poseName, std::move(local));
+            }
+        }
+
+        const auto& list = source.at("cameras");
+        require(list.is_array(), "Expected cameras array");
+        std::vector<RigCamera> result;
+        std::set<std::string> seen;
+        for (const auto& item : list) {
+            require(item.is_object(), "Expected camera object");
+            for (const auto& [field, _] : item.items()) {
+                require(field == "name" || field == "position" || field == "rotation" ||
+                        field == "vertical_fov_degrees" || field == "pose" || field == "hour" ||
+                        field == "light_azimuth_degrees",
+                        "Unknown camera field " + field);
+            }
+            RigCamera cam;
+            cam.view.pose = pose(item);
+            require(!cam.view.pose.name.empty(), "Empty camera name");
+            require(seen.insert(cam.view.pose.name).second, "Duplicate camera name " + cam.view.pose.name);
+            cam.view.verticalFov = item.at("vertical_fov_degrees").get<float>();
+            require(std::isfinite(cam.view.verticalFov) && cam.view.verticalFov > 0 && cam.view.verticalFov < 180,
+                    "Invalid camera field of view");
+            if (item.contains("pose") && !item.at("pose").is_null()) {
+                auto poseName = item.at("pose").get<std::string>();
+                auto found = poses.find(poseName);
+                require(found != poses.end(), "Unknown pose " + poseName + " on camera " + cam.view.pose.name);
+                cam.pose = found->second;
+            }
+            if (item.contains("hour") && !item.at("hour").is_null()) {
+                cam.hour = item.at("hour").get<float>();
+                require(std::isfinite(cam.hour) && cam.hour >= 0 && cam.hour <= 24,
+                        "Invalid camera hour on " + cam.view.pose.name);
+            }
+            if (item.contains("light_azimuth_degrees") && !item.at("light_azimuth_degrees").is_null()) {
+                float deg = item.at("light_azimuth_degrees").get<float>();
+                require(std::isfinite(deg) && deg >= -180.f && deg <= 180.f,
+                        "Invalid light_azimuth_degrees on " + cam.view.pose.name);
+                cam.alignLight = true;
+                cam.lightAzimuth = glm::radians(deg);
+            }
+            result.push_back(std::move(cam));
+        }
+        return result;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(file.string() + ": " + error.what());
+    }
+}
+
+namespace {
 
 struct Asset {
     std::string id;

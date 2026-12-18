@@ -50,3 +50,16 @@ TEST_CASE("automatic resolution settles, reaches its floor and recovers with hea
     run(30.,32);
     CHECK(resolution.select({2560,1440}, mode).width == 1920);
 }
+
+TEST_CASE("default automatic budget matches the 13.3 ms frame-time target") {
+    RenderScale defaults{};
+    CHECK(defaults.automatic);
+    CHECK(defaults.budgetMs == doctest::Approx(13.3f));
+    Resolution resolution;
+    VkExtent2D output{1920, 1080};
+    for (int i = 0; i < 16; ++i) {
+        resolution.select(output, defaults);
+        resolution.observe(13.6);
+    }
+    CHECK(resolution.select(output, defaults).width < output.width);
+}

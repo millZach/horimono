@@ -38,7 +38,7 @@ At startup the game looks for `horimono-art/cooked/yard.scene` beside the source
 
 ### Render size
 
-The window starts in **Auto**. It keeps the display's shape and renders up to 2,073,600 pixels. When GPU time stays above 14 ms it reduces the scene resolution, down to 60% of that starting width and height. It increases resolution again with sustained headroom. The final image is scaled to the display with a cubic filter. Text stays at native resolution.
+The window starts in **Auto**. It keeps the display's shape and renders up to 2,073,600 pixels. When GPU time stays above 13.3 ms it reduces the scene resolution, down to 60% of that starting width and height. It increases resolution again with sustained headroom. The final image is scaled to the display with a cubic filter. Text stays at native resolution.
 
 Press F1 to see the render size, graphics memory in use, object and triangle counts, and the number and compressed size of cooked textures. Choose **Fixed** to set a percentage of the window from 50% to 100%, or **Auto** to resume tracking GPU time.
 
@@ -138,12 +138,14 @@ Debug builds, `--validate` and frame checks require `VK_LAYER_KHRONOS_validation
 ```sh
 python tools/build.py --frame-check
 python tools/perf.py
+python tools/side_by_side.py --art ../horimono-art
 ```
 
-- **Frame check** renders thirteen views without a desktop. The seven milestone 1 checks cover six views at 960 × 540 and one at 1440 × 810 scaled to 1920 × 1080. Two fixture checks at 960 × 540 show the full scene and a close-up of the cutout, its shadow and its reflection. Four playground checks show the walk with its shadow and reflection, a jump, a wall blocking the camera and a close look. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average.
+- **Frame check** renders eighteen public views without a desktop (seven milestone 1 checks, two fixture checks, four playground checks and five material checks). When cooked private art and `<art>/golden/yard/` are present, it also checks the five reference cameras (`ref-yard`, `ref-face`, `ref-front`, `ref-side`, `ref-back`) and a yard night view (`--time 22`, `--night`) at the same tolerances. Capture new private yard goldens explicitly with `python tools/build.py --write-yard-goldens --art ../horimono-art`. Each frame must match its [reference](tests/golden/) within 2/255 mean absolute RGB error, with at most 0.5% of pixels exceeding 16/255 in any channel. Night must average at least 40/255. Midday frames 60 and 61 must differ by less than 1/255 on average.
 - **Render size change** runs within the frame check. A 0.5 ms budget forces Auto from 1920 × 1080 to 1152 × 648 on frame 17 at night. The first frame at that size must be within 1/255 mean absolute RGB error of a capture with 60 more frames of history. The extra frames run as warm-up so the drum and its reflection reach the same pose. Inspect the captures and render sizes in `build/release/frames/`.
-- **Performance** measures four uncapped camera paths in Auto at 1920 × 1080 and 2560 × 1600, at noon and 22:00. The same two sizes also run the [walk and jump](tests/scripts/walk-jump.json) through the playground at 07:30. Each warms up for 60 frames and measures 600 frames with every effect enabled. Each must meet 13.3 ms mean, 16.6 ms at the 99th percentile and 25 ms maximum.
-- **Budget** is the fifth performance run. It holds the wide camera at 22:00 for 600 frames at 1920 × 1080 with an 8 ms budget. The last 300 frames must average at most 8.8 ms and hold one render size. All seven runs save their raw timings and last frame in separate folders under `build/perf/`.
+- **Performance** measures four uncapped camera paths in Auto at 1920 × 1080 and 2560 × 1600, at noon and 22:00, plus the [walk and jump](tests/scripts/walk-jump.json) through the playground at 07:30. When cooked private art is present it also runs the eight official yard runs ([yard-walk.json](tests/scripts/yard-walk.json) and [yard-close.json](tests/scripts/yard-close.json) at 1920 × 1080 and 2560 × 1600, hours 7.5 and 22; pass `--yard-only` to rerun just those eight). Each warms up for 60 frames with every effect enabled and must meet 13.3 ms mean, 16.6 ms at the 99th percentile, 25 ms maximum and (for the yard) 6 GB peak graphics memory.
+- **Budget** is the fifth performance run. It holds the wide camera at 22:00 for 600 frames at 1920 × 1080 with an 8 ms budget. The last 300 frames must average at most 8.8 ms and hold one render size. All runs save their raw timings and last frame in separate folders under `build/perf/`.
+- **Side-by-side** (`tools/side_by_side.py`) captures the five reference views defined in [reference_views.json](tools/reference_views.json), pairs each beside its reference crop at full and quarter height, and writes one combined sheet. With no art present it exits cleanly.
 
 Run these examples from the package or build output directory. The first needs a desktop. The second works headless.
 

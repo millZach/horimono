@@ -105,16 +105,35 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     Skeleton skeleton;
     largest = 4096;
     std::vector<fs::path> parts;
-    for (const auto& entry : fs::directory_iterator(path)) {
-        if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
-        if (entry.path().filename() == "skeleton.glb") {
-            try {
-                auto source = read(entry.path());
-                skeleton = bindPose(*parseGlb(source)).skeleton;
-            } catch (const std::exception& error) {
-                throw std::runtime_error(entry.path().string() + ": " + error.what());
-            }
-        } else parts.push_back(entry.path());
+    const auto skeletonFile = path / "skeleton.glb";
+    if (fs::is_regular_file(skeletonFile)) {
+        try {
+            auto source = read(skeletonFile);
+            skeleton = bindPose(*parseGlb(source)).skeleton;
+        } catch (const std::exception& error) {
+            throw std::runtime_error(skeletonFile.string() + ": " + error.what());
+        }
+    }
+    // Mirror scene cooking: an assembled <character>.glb takes precedence over
+    // partial exports (such as a stage-1 base body) left in the same folder.
+    const auto assembled = path / (name + ".glb");
+    if (fs::is_regular_file(assembled)) {
+        parts.push_back(assembled);
+        std::vector<fs::path> ignored;
+        for (const auto& entry : fs::directory_iterator(path)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
+            auto file = entry.path().filename();
+            if (file != "skeleton.glb" && file != assembled.filename()) ignored.push_back(entry.path());
+        }
+        std::ranges::sort(ignored);
+        for (const auto& extra : ignored)
+            std::cout << name << ": ignoring " << extra.filename().string()
+                      << " because " << assembled.filename().string() << " exists\n";
+    } else {
+        for (const auto& entry : fs::directory_iterator(path)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
+            if (entry.path().filename() != "skeleton.glb") parts.push_back(entry.path());
+        }
     }
     if (parts.empty()) return;
     std::ranges::sort(parts);
@@ -129,6 +148,10 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
             throw std::runtime_error(part.string() + ": " + error.what());
         }
     }
+
+    const auto camerasFile = path / (name + ".cameras.json");
+    if (fs::is_regular_file(camerasFile))
+        files.cameras = loadRigCameras(camerasFile, skeleton);
 
     std::set<std::string> names;
     fs::create_directories(folder / name);
@@ -168,6 +191,8 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     rig(output, files);
     saveChanged(*this, folder / (name + ".rig"), output);
     std::cout << name << ": " << skeleton.size() << " joints, " << parts.size() << " meshes, "
-              << clips.size() << " clips\n";
+              << clips.size() << " clips";
+    if (!files.cameras.empty()) std::cout << ", " << files.cameras.size() << " cameras";
+    std::cout << '\n';
 }
 } // namespace cook

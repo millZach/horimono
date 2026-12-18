@@ -191,6 +191,7 @@ struct Scene {
     std::function<Camera(float)> camera;
     bool followCamera{};
     std::function<void(Frame)> update;
+    std::function<glm::vec3()> subjectPosition;
 
     void advance(float dt, float seconds, Input input = {}, float hours = 12) {
         wind.time = seconds;
@@ -199,4 +200,7 @@ struct Scene {
         update({dt, seconds, objects, materials, joints, input, hours, &wind.focus});
     }
 };
+
+// Normalized direction to the active directional light (sun or moon) at hours.
+glm::vec3 lightDirection(const Scene& scene, float hours);
 } // namespace tatara

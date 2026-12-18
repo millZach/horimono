@@ -19,6 +19,8 @@ add_test(NAME tatara_tests COMMAND tatara_tests WORKING_DIRECTORY "${CMAKE_RUNTI
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME cooker_tests COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/test_cook.py"
     "$<TARGET_FILE:tatara-cook>" "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+add_test(NAME side_by_side_tests COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/test_side_by_side.py")
+add_test(NAME build_guard_tests COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/test_build.py")
 
 add_executable(compare_frames compare.cpp)
 target_include_directories(compare_frames SYSTEM PRIVATE ${Stb_INCLUDE_DIR})

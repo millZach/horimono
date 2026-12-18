@@ -123,7 +123,10 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
             start = end;
         } else if (i + 1 == options.warmup) start = Clock::now();
     }
-    if (!samples.empty()) saveTimings(options, gpu, samples);
+    if (!samples.empty()) {
+        auto finalPos = scene.subjectPosition ? std::optional(scene.subjectPosition()) : std::nullopt;
+        saveTimings(options, gpu, samples, finalPos);
+    }
     renderer.save(options.capture);
     std::cout << "Captured " << options.frames << " frames at " << options.width << 'x' << options.height
               << " -> " << options.capture << '\n';
@@ -143,10 +146,12 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
     Renderer renderer(gpu, scene, options);
     Flight flight;
     Navigation navigation{scene.camera(0)};
-    require(SDL_SetWindowRelativeMouseMode(window, true));
+    require(SDL_SetWindowRelativeMouseMode(window, !options.script));
     auto start = SDL_GetTicksNS();
     auto last = start;
     WindowTest test;
+    uint32_t scriptedFrame = 0;
+    VkExtent2D lastExtent{};
     bool running = true;
     while (running) {
         SDL_Event e;
@@ -170,18 +175,41 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
             continue;
         }
         if (!target.acquire()) continue;
+        if ((options.script || options.testWindow) &&
+            (target.extent.width != lastExtent.width || target.extent.height != lastExtent.height)) {
+            lastExtent = target.extent;
+            std::cout << "Swapchain extent " << lastExtent.width << 'x' << lastExtent.height << std::endl;
+        }
         auto now = SDL_GetTicksNS();
-        auto seconds = static_cast<float>(now - start) * 1e-9f;
         float dt = static_cast<float>(now - last) * 1e-9f;
         last = now;
-        auto input = flight.read(renderer.settings.hours, dt);
-        auto camera = navigation.advance(scene, input, dt, seconds, true, renderer.settings.hours);
+        float seconds = static_cast<float>(now - start) * 1e-9f;
+        Input input;
+        if (options.script) {
+            dt = 1.f / 60;
+            seconds = static_cast<float>(scriptedFrame) / 60.f;
+            input = options.script(scriptedFrame);
+            if (input.timeChange != 0)
+                renderer.settings.hours = std::fmod(renderer.settings.hours + input.timeChange + 24.f, 24.f);
+        } else {
+            input = flight.read(renderer.settings.hours, dt);
+        }
+        auto camera = navigation.advance(scene, input, dt, seconds, !options.script, renderer.settings.hours);
         renderer.draw(camera, &target, false, dt);
         target.present();
         validation.check();
         if (options.testWindow) test.presented(window, target);
+        if (options.script || options.maxWindowFrames) {
+            ++scriptedFrame;
+            if (scriptedFrame == 1 || scriptedFrame % 20 == 0 ||
+                (options.maxWindowFrames && scriptedFrame == options.maxWindowFrames))
+                std::cout << "Window frame " << scriptedFrame << std::endl;
+            if (options.maxWindowFrames && scriptedFrame >= options.maxWindowFrames) running = false;
+        }
     }
     if (options.testWindow) test.verify();
+    if (options.maxWindowFrames && scriptedFrame >= options.maxWindowFrames)
+        std::cout << "Presented " << scriptedFrame << " frames in window" << std::endl;
 }
 } // namespace
 

@@ -662,7 +662,8 @@ void Renderer::parameters(const Camera& camera, float dt) {
                 const bool fast = skinned || moved;
                 const float boxStep = fast
                     ? -1.f
-                    : std::clamp(windMaxSpeed(data.wind, range.windCloth) * range.windFade * frameStep, 1e-5f, 0.25f);
+                    : std::clamp(windMaxSpeed(data.wind, range.windCloth) * range.windFade * frameStep +
+                                 range.windFadeStep, 1e-5f, 0.25f);
                 const glm::vec3 origin = glm::vec3(draw.transform[3]);
                 const uint8_t kind = skinned ? 1u : (moved ? 3u : 2u);
                 uint32_t mergeIdx = UINT32_MAX;
@@ -963,7 +964,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     }
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
-    world.updateWind(scene_, scene_.wind.focusPoint());
+    world.updateWind(scene_, scene_.wind.focusPoint(), dt);
     if (auto capacity = world.update(scene_)) {
         acceleration.reserve(capacity);
         programs.buffer(Binding::objects, world.instances);

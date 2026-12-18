@@ -23,6 +23,7 @@ struct MeshRange {
     bool windCloth{};
     int32_t windSlot = -1;
     float windFade{};
+    float windFadeStep{};
     bool hasSkin{};
     std::vector<JointBound> clearBounds;
     glm::vec3 minBounds{0}, maxBounds{0};
@@ -42,7 +43,7 @@ public:
     World(const World&) = delete;
     World& operator=(const World&) = delete;
     void load(Scene& scene);
-    void updateWind(const Scene& scene, glm::vec3 focus);
+    void updateWind(const Scene& scene, glm::vec3 focus, float dt = 0.f);
     bool isDynamicActive(size_t rangeIndex) const {
         const int32_t slot = ranges[rangeIndex].windSlot;
         return slot < 0 || windPool.slotActive[static_cast<size_t>(slot)] != 0;

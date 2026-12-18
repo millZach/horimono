@@ -69,6 +69,8 @@ void World::load(Scene& scene) {
     const float windEffectiveRadius =
         (windFadeEnd > windFadeStart) ? std::min(windActiveRadius, windFadeEnd) : windActiveRadius;
     const glm::vec3 initFocus = scene.wind.focusPoint();
+    windPool.focusCurrent = initFocus;
+    windPool.focusInitialized = true;
 
     if (windStrength > 0.f && !scene.meshes.empty()) {
         const size_t origMeshes = scene.meshes.size();
@@ -312,7 +314,7 @@ void World::load(Scene& scene) {
                 scene.meshes.push_back(std::move(dyn));
                 windPool.placementsCpu.push_back({glm::mat4(1.f), glm::mat4(1.f), glm::vec4(0.f), {}});
                 windPool.slots.push_back({tmplIdx, static_cast<uint32_t>(dynMeshIdx),
-                                          static_cast<uint32_t>(dynVerts.size()), restBase, 0u, 0u, -1, 0.f});
+                                          static_cast<uint32_t>(dynVerts.size()), restBase, 0u, 0u, -1, 0.f, 0.f});
                 windBindings[dynMeshIdx] = {restBase, slotIdx, meshHasCloth[m]};
                 windDynTriangles += triCount;
                 ++windSlotTotal;
@@ -479,14 +481,15 @@ void World::load(Scene& scene) {
     sky.upload(gpu_, scene.sky, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 }
 
-void World::updateWind(const Scene& scene, glm::vec3 focus) {
+void World::updateWind(const Scene& scene, glm::vec3 focus, float dt) {
     if (windPool.slots.empty()) return;
-    const bool anyWrite = windPool.update(scene, focus);
+    const bool anyWrite = windPool.update(scene, focus, dt);
     for (size_t si = 0; si < windPool.slots.size(); ++si) {
         const auto& slot = windPool.slots[si];
         const auto& tmpl = windPool.templates[slot.templateIndex];
-        ranges[slot.dynMeshIndex].windFade = (slot.candidate >= 0 && windPool.slotActive[si])
-            ? (slot.lastFade * tmpl.maxWeight) : 0.f;
+        const bool active = slot.candidate >= 0 && windPool.slotActive[si];
+        ranges[slot.dynMeshIndex].windFade = active ? (slot.lastFade * tmpl.maxWeight) : 0.f;
+        ranges[slot.dynMeshIndex].windFadeStep = active ? (slot.fadeStep * tmpl.maxWeight * 0.17f) : 0.f;
     }
     if (anyWrite) {
         windPlacements.write(windPool.placementsCpu.data(),

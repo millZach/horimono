@@ -40,6 +40,7 @@ struct WindSlot {
     uint32_t prevBase{};
     int32_t candidate = -1;
     float lastFade = 0.f;
+    float fadeStep = 0.f;
 };
 
 // Bounded per-template moving wind slot pool. Candidates are tied to Scene::objects
@@ -52,6 +53,8 @@ struct WindPool {
     std::vector<uint8_t> slotActive;
     std::vector<WindPlacement> placementsCpu;
     uint32_t maxActiveRanges{}, maxActiveTris{};
+    glm::vec3 focusCurrent{0.f};
+    bool focusInitialized = false;
 
     void clear() {
         templates.clear();
@@ -60,6 +63,27 @@ struct WindPool {
         slotActive.clear();
         placementsCpu.clear();
         maxActiveRanges = maxActiveTris = 0;
+        focusCurrent = glm::vec3(0.f);
+        focusInitialized = false;
+    }
+
+    // Ease the wind focus smoothly toward target so a camera-mode switch (e.g. F2
+    // jumping ~3.5 m from feet to eye) never pops fade-band trees in a single frame,
+    // while keeping pace with fast flight (up to 14 m/s).
+    glm::vec3 stepFocus(glm::vec3 target, float dt) {
+        if (!focusInitialized || dt <= 0.f || !std::isfinite(dt)) {
+            focusCurrent = target;
+            focusInitialized = true;
+            return focusCurrent;
+        }
+        const float stepDt = std::clamp(dt, 0.f, 0.05f);
+        const glm::vec3 delta = target - focusCurrent;
+        const float dist = glm::length(delta);
+        if (dist <= 1e-5f) return focusCurrent;
+        const float frac = 1.f - std::exp(-2.5f * stepDt);
+        const float move = std::min(dist * frac, 14.f * stepDt);
+        focusCurrent += delta * (move / dist);
+        return focusCurrent;
     }
 
     uint32_t resolvedMesh(const Object& object) const {
@@ -74,9 +98,11 @@ struct WindPool {
     }
 
     // Updates slot assignments around focus without mutating scene.objects.
+    // Pass dt > 0 to ease the focus smoothly across sudden focus jumps (e.g. F2).
     // Returns true when placementsCpu changed and should be uploaded to the GPU.
-    bool update(const Scene& scene, glm::vec3 focus) {
+    bool update(const Scene& scene, glm::vec3 targetFocus, float dt = 0.f) {
         if (slots.empty()) return false;
+        const glm::vec3 focus = stepFocus(targetFocus, dt);
         std::fill(slotActive.begin(), slotActive.end(), 0u);
         const size_t candCount = candidates.size();
         std::vector<uint8_t> candAlive(candCount, 0u);
@@ -170,6 +196,7 @@ struct WindPool {
         // Erased placements release immediately without touching any scene object.
         for (size_t si = 0; si < slots.size(); ++si) {
             auto& slot = slots[si];
+            slot.fadeStep = 0.f;
             if (slot.candidate < 0) continue;
             const uint32_t ci = static_cast<uint32_t>(slot.candidate);
             if (!candAlive[ci]) {
@@ -183,6 +210,7 @@ struct WindPool {
                 placementsCpu[si].anchorFade.w = 0.f;
                 placementsCpu[si].layout.w = slot.prevBase;
                 slotActive[si] = 1u;
+                slot.fadeStep = slot.lastFade;
                 slot.lastFade = 0.f;
                 anyWrite = true;
             } else {
@@ -201,6 +229,7 @@ struct WindPool {
             placementsCpu[si].anchorFade.w = fade;
             placementsCpu[si].layout.w = slot.prevBase;
             slotActive[si] = 1u;
+            slot.fadeStep = std::abs(fade - slot.lastFade);
             slot.lastFade = fade;
             anyWrite = true;
         }
@@ -250,6 +279,7 @@ struct WindPool {
                 {slot.vertexCount, slot.restBase, slot.outputBase, slot.prevBase | 0x80000000u}
             };
             slotActive[si] = 1u;
+            slot.fadeStep = fade;
             slot.lastFade = fade;
             anyWrite = true;
         }

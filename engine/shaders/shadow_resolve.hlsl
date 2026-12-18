@@ -293,6 +293,7 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     float sumH = 0.0, sumH2 = 0.0, sumN = 0.0, totalW = 0.0;
     float sumD = 0.0, totalWD = 0.0;
     float maxPrevCut = 0.0;
+    float sumPrevCut = 0.0;
     float zTol = max(0.03 * expectedPrevZ, dzSlope + 0.015);
 
     [unroll] for (int oy = 0; oy <= 1; ++oy) {
@@ -314,7 +315,9 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
             sumH2 += w * phH2;
             sumN += w * phConf;
             totalW += w;
-            if (w > 0.15) maxPrevCut = max(maxPrevCut, decodeShadowCut(ph.z));
+            float tapCut = decodeShadowCut(ph.z);
+            sumPrevCut += w * tapCut;
+            if (w > 0.15) maxPrevCut = max(maxPrevCut, tapCut);
             // Never bilinearly interpolate zero-valued misses with valid blocker distances.
             if (ph.w > 0.0) {
                 sumD += w * clamp(ph.w, 0.0, shadowMaxHalf);
@@ -347,9 +350,13 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
              + varH / max(confPrev, 1.0)
              + 0.0004;
     float e = sqrt(e2);
+    float prevCutAvg = sumPrevCut / totalW;
+    bool cleanFlip = fastDirty && prevCutAvg < 0.35 && surfaceCut > 0.95 &&
+                     ((HPrev > 0.80 && v < 0.05) || (HPrev < 0.20 && v > 0.95));
     if (fastDirty && abs(HPrev - meanM) > max(0.22, 1.8 * eDirty)) {
         float cutNow = abs(HPrev - meanM) > 0.30 ? max(decayedCut, surfaceCut) : decayedCut;
-        shadowHistoryOut[pixel] = float4(v, v * v, encodeShadowCutN(cutNow), clamp(dProp, 0.0, shadowMaxHalf));
+        float nOut = cleanFlip ? -0.0625 : encodeShadowCutN(cutNow);
+        shadowHistoryOut[pixel] = float4(v, v * v, nOut, clamp(dProp, 0.0, shadowMaxHalf));
         return;
     }
     if (nEff >= 3.5 && abs(HPrev - meanM) > 3.0 * e) {
@@ -366,8 +373,6 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
         hiH = min(hiH, maxV);
     }
     float cutOut = decayedCut;
-    if (fastDirty && abs(HPrev - v) > 0.5 && abs(HPrev - meanM) > 0.15)
-        cutOut = max(cutOut, surfaceCut);
     HPrev = clamp(HPrev, loH, hiH);
 
     float baseMaxConf = scaleChanged ? 8.0 : 6.0;

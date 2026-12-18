@@ -48,8 +48,13 @@ float2 unpackShadowRaw(uint packed) {
 }
 
 // Encode a continuous moving-shadow TAA transition strength cut in (0, 1]
-// into shadowHistory.z in (-1, -0.125]. Normal moving history uses z <= -1,
-// and stationary trusted history uses z >= 1.
+// into shadowHistory.z in (-1, -0.125], and a single-frame hard-edge clean flip
+// at z = -0.0625. Normal moving history uses z <= -1, and stationary trusted
+// history uses z >= 1.
+bool isHardShadowCut(float n) {
+    return isFiniteF(n) && n < 0.0 && n > -0.10;
+}
+
 float decodeShadowCut(float n) {
     return (isFiniteF(n) && n < 0.0 && n > -1.0) ? saturate((1.0 + n) * (1.0 / 0.875)) : 0.0;
 }
@@ -63,9 +68,11 @@ float decayShadowCut(float prevCut) {
 }
 
 // Pack filtered sun visibility s in [0, 1] and 16-level cut strength into R32F.
-// cut == 0 stores s directly; cut > 0 stores -(2*k + s) for integer k in 1..16.
-float packShadowOut(float s, float cut) {
+// cut == 0 stores s directly; cut > 0 stores -(2*k + s) for integer k in 1..16;
+// hardCut (single-frame hard-edge clean flip) uses k = 17.
+float packShadowOut(float s, float cut, bool hardCut = false) {
     float vis = isFiniteF(s) ? saturate(s) : 1.0;
+    if (hardCut) return -(34.0 + vis);
     float k = round(saturate(cut) * 16.0);
     return k >= 1.0 ? -(2.0 * k + vis) : vis;
 }

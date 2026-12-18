@@ -74,6 +74,7 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     float4 centerHist = shadowHistoryMap[pixel];
     float centerH = center.H >= 0.0 ? center.H : 1.0;
     float outCut = tileCut(center.flags);
+    bool centerHard = isHardShadowCut(centerHist.z);
     bool centerValid = (center.flags & 1u) != 0u;
 
     if (!centerValid || (frame.controls.y & Effect::filter) == 0 || center.H < 0.0 || !isFinite4(centerHist)) {
@@ -111,7 +112,7 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     // Contact shadows stay crisp; disable wide filtering when blocker is within 0.1 m.
     if (D < shadowContactMeters || rPx < 0.25) {
         outCut = max(outCut, neighborCut(tc, skinMask, center.z, center.normal) * 0.875);
-        shadowOut[pixel] = packShadowOut(centerH, outCut);
+        shadowOut[pixel] = packShadowOut(centerH, outCut, centerHard && (centerH < 0.02 || centerH > 0.98));
         return;
     }
 
@@ -125,7 +126,7 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     float sigmaPx = min(rPx * sigmaFrac, sigmaPxCap);
     if (sigmaPx < 0.18) {
         outCut = max(outCut, neighborCut(tc, skinMask, center.z, center.normal) * 0.875);
-        shadowOut[pixel] = packShadowOut(centerH, outCut);
+        shadowOut[pixel] = packShadowOut(centerH, outCut, centerHard && (centerH < 0.02 || centerH > 0.98));
         return;
     }
 
@@ -179,5 +180,5 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     }
 
     float outS = saturate(sum / total);
-    shadowOut[pixel] = packShadowOut(outS, outCut);
+    shadowOut[pixel] = packShadowOut(outS, outCut, centerHard && (outS < 0.02 || outS > 0.98));
 }

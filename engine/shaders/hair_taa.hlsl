@@ -1,5 +1,6 @@
 // Cropped premultiplied hair temporal anti-aliasing and pre-bloom composite over opaque Resolved HDR.
 // Hair never writes into opaque depth or opaque TAA history (ADR 0014).
+#define TATARA_HAIR 1
 #include "ray.hlsli"
 
 [[vk::binding(12, 1)]] Texture2D<float4> hairRawTex;
@@ -11,6 +12,8 @@
 [[vk::binding(19, 1)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> hairTagCurrOut;
 [[vk::binding(20, 1)]] Texture2D<float4> opaqueResolvedTex;
 [[vk::binding(21, 1)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> compositedOut;
+[[vk::binding(23, 1)]] Texture2D<float4> opticsGlintIn;
+[[vk::binding(24, 1)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> opticsGlintOut;
 
 uint packHairTag(float linZ, uint age) {
     uint zHalf = (isfinite(linZ) && linZ > 0.0) ? (f32tof16(clamp(linZ, 0.05, maxHalf)) & 0xffffu) : 0u;
@@ -88,22 +91,27 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
     float2 prevCropMin = float2(hairParams.prevCropRect.xy);
     float2 prevCropSize = float2(hairParams.prevCropRect.zw);
     float2 prevAllocInv = 1.0 / max(float2(1.0, 1.0), float2(hairParams.allocExtents.zw));
+    float2 prevRenderDim = float2(max(1u, hairParams.prevRenderSize.x), max(1u, hairParams.prevRenderSize.y));
+    float2 currUv = (float2(fullPix) + 0.5) * frame.size.zw;
     int2 prevCropMax = int2(hairParams.prevCropRect.zw) - 1;
     int2 cropMax = int2(cropSize) - 1;
 
-    // Empty current pixel: zero immediately on moving hair or departed lock bulk so fast head turns
-    // and wind gusts never leave a ghost trail; gently average tiny jitter-only wisp fringes at rest.
+    // Empty current pixel: zero immediately on moving hair or clear background so fast head turns
+    // and wind gusts never leave a ghost trail; when one jitter phase misses a still silhouette,
+    // bang tip or loose wisp, preserve history bounded by the 3x3 neighborhood like temporal.hlsl.
     if (curr.a <= 1e-4) {
         float maxNeighA = 0.0;
+        float3 maxNeighRgb = 0.0;
         float2 neighMot = float2(0.0, 0.0);
         float minTravel = 1e9;
         [unroll] for (int dy = -1; dy <= 1; ++dy) {
             [unroll] for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
                 int2 q = clamp(localPix + int2(dx, dy), int2(0, 0), cropMax);
-                float4 nr = hairRawTex.Load(int3(q, 0));
-                if (isFinite4(nr) && nr.a > 1e-4) {
+                float4 nr = safePremul(hairRawTex.Load(int3(q, 0)));
+                if (nr.a > 1e-4) {
                     maxNeighA = max(maxNeighA, nr.a);
+                    maxNeighRgb = max(maxNeighRgb, nr.rgb);
                     float4 nm = hairMotionTex.Load(int3(q, 0));
                     if (isFinite4(nm)) {
                         float tr = length(nm.xy * frame.size.xy);
@@ -120,7 +128,7 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
             hairTagCurrOut[localPix] = 0u;
             return;
         }
-        float2 prevLocal = (float2(fullPix) + 0.5 + neighMot * frame.size.xy) - prevCropMin;
+        float2 prevLocal = (currUv + neighMot) * prevRenderDim - prevCropMin;
         if (any(prevLocal < 0.0) || any(prevLocal >= prevCropSize)) {
             hairHistCurrOut[localPix] = float4(0.0, 0.0, 0.0, 0.0);
             hairTagCurrOut[localPix] = 0u;
@@ -128,35 +136,42 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
         }
         float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - 0.5)) * prevAllocInv;
         float4 prevH = safePremul(hairHistPrevTex.SampleLevel(repeatSampler, prevUv, 0));
-        // Only hold a quiet jitter fringe (prev alpha < 0.25); bulk lock departures drop cleanly to zero.
-        if (prevH.a >= 0.25 || prevH.a <= 1e-4) {
+        if (prevH.a <= 1e-4) {
             hairHistCurrOut[localPix] = float4(0.0, 0.0, 0.0, 0.0);
             hairTagCurrOut[localPix] = 0u;
             return;
         }
-        float wDrop = max(0.18, hairParams.domInfo.z * 2.0);
-        float4 outFringe = safePremul(prevH * (1.0 - wDrop));
+        // Bound history by the 3x3 neighborhood and blend gently toward 0 on a missed jitter phase
+        // while keeping the previous depth tag so the next covered jitter phase does not reset age.
+        float clampedA = min(prevH.a, maxNeighA);
+        float3 clampedRgb = min(prevH.rgb * (clampedA / max(prevH.a, 1e-4)), maxNeighRgb);
+        float blendMin = clamp(hairParams.domInfo.z, 0.04, 0.5);
+        float wMiss = max(blendMin, frame.jitter.z);
+        float4 outFringe = safePremul(float4(clampedRgb, clampedA) * (1.0 - wMiss));
+        int2 pNearMiss = clamp(int2(floor(prevLocal)), int2(0, 0), prevCropMax);
+        uint prevTag = hairTagPrevTex.Load(int3(pNearMiss, 0));
         hairHistCurrOut[localPix] = outFringe;
-        hairTagCurrOut[localPix] = 0u;
+        hairTagCurrOut[localPix] = outFringe.a > 1e-4 ? prevTag : 0u;
         return;
     }
 
-    // Covered pixel: reproject into previous cropped hair history.
+    // Covered pixel: reproject in normalized screen UVs into previous cropped hair history
+    // (preserves history seamlessly across render-scale steps, matching temporal.hlsl).
     float2 motionPx = motionXY * frame.size.xy;
     float travel = length(motionPx);
-    float2 prevLocal = (float2(fullPix) + 0.5 + motionPx) - prevCropMin;
+    float2 prevLocal = (currUv + motionXY) * prevRenderDim - prevCropMin;
     if (any(prevLocal < 0.0) || any(prevLocal >= prevCropSize)) {
         hairHistCurrOut[localPix] = curr;
         hairTagCurrOut[localPix] = packHairTag(currZ, 1u);
         return;
     }
 
-    // Check previous cropped hair tag depth/age: when nearly stationary, require the exact nearest
-    // previous pixel to match depth so a 1-px foreground wisp departing a dark lock never leaks
-    // through a neighboring lock pixel's depth match.
+    // Check previous cropped hair tag depth/age using temporal.hlsl's depth tolerance (0.025 * max(1, z)).
+    // When nearly stationary, require the nearest previous pixel to match so a departing foreground
+    // wisp does not leak through a neighboring dark lock pixel.
     int2 pNear = clamp(int2(floor(prevLocal)), int2(0, 0), prevCropMax);
     int2 pBase = clamp(int2(floor(prevLocal - 0.5)), int2(0, 0), prevCropMax);
-    float depthTol = max(0.012 * expectedPrevZ, 0.008);
+    float depthTol = 0.025 * max(1.0, expectedPrevZ);
     bool depthMatch = false;
     uint bestAge = 0u;
     if (travel < 0.25) {
@@ -186,8 +201,10 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    // Gather 3x3 premultiplied neighborhood stats for tight variance clipping.
+    // Gather 3x3 premultiplied neighborhood stats (RGB and alpha) following temporal.hlsl's
+    // neighborhood variance clamp so subpixel jitter averages cleanly instead of snapping to 1 frame.
     float3 meanRgb = 0, sqRgb = 0;
+    float meanA = 0, sqA = 0;
     float3 minRgb = curr.rgb, maxRgb = curr.rgb;
     float minA = curr.a, maxA = curr.a;
     float3 recenteredRgb = 0;
@@ -206,6 +223,8 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
             maxA = max(maxA, s.a);
             meanRgb += s.rgb;
             sqRgb += s.rgb * s.rgb;
+            meanA += s.a;
+            sqA += s.a * s.a;
             ++validN;
             float2 off = float2(dx, dy) - jitterPx;
             float w = saturate(1.0 - dot(off, off));
@@ -221,33 +240,35 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
     float invN = 1.0 / float(max(1u, validN));
     meanRgb *= invN;
     sqRgb *= invN;
+    meanA *= invN;
+    sqA *= invN;
     float3 sigmaRgb = sqrt(max(0.0, sqRgb - meanRgb * meanRgb));
+    float sigmaA = sqrt(max(0.0, sqA - meanA * meanA));
 
-    // Gently recenter subpixel sample on dense interior, preserve crisp center alpha on thin wisps.
-    float3 currCenteredRgb = totalW > 0.0 ? lerp(curr.rgb, recenteredRgb / totalW, 0.5) : curr.rgb;
-    float currCenteredA = totalW > 0.0 ? lerp(curr.a, recenteredA / totalW, 0.35) : curr.a;
+    float3 currCenteredRgb = totalW > 0.0 ? recenteredRgb / totalW : meanRgb;
+    float currCenteredA = totalW > 0.0 ? recenteredA / totalW : meanA;
     float4 currFiltered = safePremul(float4(currCenteredRgb, currCenteredA));
 
+    bool scaleChanged = any(hairParams.prevRenderSize.xy != uint2(frame.size.xy));
     float4 hist;
-    if (travel > 0.035) {
+    if (travel > 0.035 || scaleChanged) {
         hist = samplePrevHairCatmullRom(prevLocal, prevCropSize, prevAllocInv);
     } else {
         float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - 0.5)) * prevAllocInv;
         hist = safePremul(hairHistPrevTex.SampleLevel(repeatSampler, prevUv, 0));
     }
 
-    float moving = saturate(travel * (1.0 / 2.5));
-    // Clamp alpha tightly to current coverage envelope (prevents trails while smoothing +/-12% tent phase),
-    // scaling premultiplied RGB proportionally before color clipping so hues stay pure.
-    float loA = max(minA, curr.a * lerp(0.75, 0.85, moving) - 0.015 * (1.0 - moving));
-    float hiA = min(maxA, curr.a * lerp(1.25, 1.15, moving) + 0.015 * (1.0 - moving));
+    float moving = saturate(travel * 2.0);
+    float gamma = lerp(3.0, 1.4, moving);
+    float marginA = (meanA + 0.04) * lerp(0.12, 0.02, moving);
+    float loA = saturate(max(minA, meanA - gamma * sigmaA) - marginA);
+    float hiA = saturate(min(maxA, meanA + gamma * sigmaA) + marginA);
     float clampedA = clamp(hist.a, loA, hiA);
     float3 histRgb = hist.a > 1e-4 ? hist.rgb * (clampedA / hist.a) : hist.rgb;
 
-    float gamma = lerp(1.8, 0.9, moving);
-    float3 margin = (meanRgb + 0.002) * lerp(0.10, 0.02, moving);
-    float3 loRgb = max(minRgb, meanRgb - gamma * sigmaRgb) - margin;
-    float3 hiRgb = min(maxRgb, meanRgb + gamma * sigmaRgb) + margin;
+    float3 marginRgb = (meanRgb + 0.004) * lerp(0.15, 0.02, moving);
+    float3 loRgb = max(minRgb, meanRgb - gamma * sigmaRgb) - marginRgb;
+    float3 hiRgb = min(maxRgb, meanRgb + gamma * sigmaRgb) + marginRgb;
     histRgb = clamp(histRgb, max(0.0, loRgb), max(0.0, hiRgb));
 
     uint nextAge = min(bestAge + 1u, 32u);
@@ -261,7 +282,8 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
     hairTagCurrOut[localPix] = packHairTag(currZ, nextAge);
 }
 
-// Composite temporally resolved premultiplied hair over linear opaque Resolved HDR before Bloom.
+// Composite temporally resolved premultiplied hair over linear opaque Resolved HDR before Bloom,
+// and write hair-attenuated clear-layer eye glints into Composited glint inside clearBounds.
 [numthreads(8, 8, 1)]
 void hairCompositeCS(uint3 id : SV_DispatchThreadID) {
     int2 pix = int2(id.xy);
@@ -271,6 +293,8 @@ void hairCompositeCS(uint3 id : SV_DispatchThreadID) {
     float3 bgRgb = isFinite3(bg.rgb) ? clamp(bg.rgb, -maxHalf, maxHalf) : 0.0;
     float bgA = isfinite(bg.a) ? clamp(bg.a, -maxHalf, maxHalf) : 0.0;
 
+    float hairAlpha = 0.0;
+    float3 outRgb = bgRgb;
     bool active = (hairParams.proxyCounts.w & 1u) != 0u &&
                   (frame.controls.z == View::lit || frame.controls.z == View::indirect);
     if (active) {
@@ -279,11 +303,22 @@ void hairCompositeCS(uint3 id : SV_DispatchThreadID) {
             localPix.x < int(hairParams.cropRect.z) && localPix.y < int(hairParams.cropRect.w)) {
             float4 h = safePremul(hairHistCurrTex.Load(int3(localPix, 0)));
             if (h.a > 1e-5) {
-                float3 comp = h.rgb + (1.0 - h.a) * max(0.0, bgRgb);
-                compositedOut[pix] = float4(clampHalfPos3(comp), bgA);
-                return;
+                hairAlpha = h.a;
+                outRgb = clampHalfPos3(h.rgb + (1.0 - h.a) * max(0.0, bgRgb));
             }
         }
     }
-    compositedOut[pix] = float4(bgRgb, bgA);
+    compositedOut[pix] = float4(outRgb, bgA);
+
+#ifdef TATARA_COOKED
+    if ((hairParams.proxyCounts.w & 8u) != 0u && inClearBounds(pix)) {
+        float4 gl = opticsGlintIn.Load(int3(pix, 0));
+        if (isFinite4(gl)) {
+            float atten = saturate(1.0 - hairAlpha);
+            opticsGlintOut[pix] = float4(clampHalfPos3(gl.rgb * atten), saturate(gl.a * atten));
+        } else {
+            opticsGlintOut[pix] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+#endif
 }

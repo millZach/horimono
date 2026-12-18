@@ -1,6 +1,7 @@
 // 8x8 coherent indirect tile cache (tracing Tatara's incoming() with ray mask 0x01 and zero
 // constant ambient) and coverage-weighted 4-front + bulk-residual resolve calling ADR 0020's
 // hairDirect() and hairIndirect() from engine/shaders/hair.hlsli.
+#define TATARA_HAIR 1
 #include "indirect.hlsli"
 
 static const uint GROOM_HERO_WISP = 4u;
@@ -234,16 +235,19 @@ void hairIndirectTileCS(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    // Fallback scan inside the 8x8 tile so thin isolated wisps crossing a corner are never missed.
+    // Fallback scan every column, row and MSAA sample inside the 8x8 tile so 1-px isolated wisps
+    // on odd columns/rows or samples 1/3 are never missed.
     if (foundSeg == 0u) {
-        [loop] for (int dy = 0; dy < 8 && foundSeg == 0u; dy += 2) {
-            [loop] for (int dx = 0; dx < 8 && foundSeg == 0u; dx += 2) {
+        [loop] for (int dy = 0; dy < 8 && foundSeg == 0u; ++dy) {
+            [loop] for (int dx = 0; dx < 8 && foundSeg == 0u; ++dx) {
                 int2 q = min(tileBase + int2(dx, dy), cropMax);
-                uint sid = msaaIdTex.Load(q, 0);
-                if (sid == 0u) sid = msaaIdTex.Load(q, 2);
-                if (sid != 0u) {
-                    foundSeg = sid;
-                    foundLocal = q;
+                [unroll] for (uint s = 0u; s < 4u; ++s) {
+                    uint sid = msaaIdTex.Load(q, s);
+                    if (sid != 0u) {
+                        foundSeg = sid;
+                        foundLocal = q;
+                        break;
+                    }
                 }
             }
         }
@@ -297,11 +301,13 @@ void hairIndirectTileCS(uint3 id : SV_DispatchThreadID) {
         float4 currUnj = mul(hairParams.currUnjitteredVP, float4(seg.wPos, 1.0));
         float4 prevUnj = mul(frame.previousVP, float4(seg.wPrevPos, 1.0));
         if (isFinite4(currUnj) && isFinite4(prevUnj) && currUnj.w > 0.05 && prevUnj.w > 0.05) {
-            float2 dPx = (0.5 * prevUnj.xy / prevUnj.w - 0.5 * currUnj.xy / currUnj.w) * frame.size.xy;
-            if (all(isfinite(dPx))) {
-                float2 tileCenterFull = float2(hairParams.cropRect.xy) + (float2(id.xy) + 0.5) * 8.0;
-                float2 prevLocalPx = tileCenterFull + dPx - float2(hairParams.prevCropRect.xy);
+            float2 dUv = (0.5 * prevUnj.xy / prevUnj.w) - (0.5 * currUnj.xy / currUnj.w);
+            if (all(isfinite(dUv))) {
+                float2 tileCenterUv = (float2(hairParams.cropRect.xy) + (float2(id.xy) + 0.5) * 8.0) * frame.size.zw;
+                float2 prevRenderDim = float2(max(1u, hairParams.prevRenderSize.x), max(1u, hairParams.prevRenderSize.y));
+                float2 prevLocalPx = (tileCenterUv + dUv) * prevRenderDim - float2(hairParams.prevCropRect.xy);
                 float2 prevCropSize = float2(hairParams.prevCropRect.zw);
+                float2 dPx = dUv * frame.size.xy;
                 if (all(prevLocalPx >= 0.0) && all(prevLocalPx < prevCropSize)) {
                     uint2 prevTileDims = (hairParams.prevCropRect.zw + 7u) / 8u;
                     int2 prevTileMax = max(int2(0, 0), int2(prevTileDims) - 1);
@@ -488,8 +494,10 @@ void hairResolveCS(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    // One scene-only sun occlusion ray (mask 0x01, skipping hair proxy 0x02) from the front-most strand
-    // catches eaves, walls, trees, and the character's own head/shoulders while DOM handles hair self-shadowing.
+    // When DOM is active, trace a scene-only sun occlusion ray (mask 0x01, skipping hair proxy 0x02)
+    // while DOM handles hair self-shadowing. When DOM is off (ADR 0014), trace mask 0x03 (scene +
+    // hair proxy) with a safe sunward start offset so outer sunlit strands don't self-hit the proxy
+    // shell while deeper and shaded-side strands still receive hair self-shadowing.
     float sceneSunVis = 1.0;
     if (frame.controls.z == View::lit && frame.sun.w > 0.0 && (frame.controls.y & Effect::shadows) != 0u) {
         float3 wFront = segs[firstValid].wPos;
@@ -499,8 +507,23 @@ void hairResolveCS(uint3 id : SV_DispatchThreadID) {
                       ? safeNormalize(L + frame.skyLight.w * disk(L, sample2D(uint2(fullPix), 1u)), L)
                       : L;
         float3 nBias = safeNormalize(vFront - segs[firstValid].T * dot(vFront, segs[firstValid].T), vFront);
-        float3 origin = wFront + (nBias + 0.5 * sunDir) * offsetFor(wFront, 0.0012);
-        if (occluded(origin, sunDir, rayLimit, 0x01)) sceneSunVis = 0.0;
+        if (hairDomActive()) {
+            float3 origin = wFront + (nBias + 0.5 * sunDir) * offsetFor(wFront, 0.0012);
+            if (occluded(origin, sunDir, rayLimit, 0x01u)) sceneSunVis = 0.0;
+        } else {
+            float3 origin = wFront + sunDir * offsetFor(wFront, 0.012) + nBias * offsetFor(wFront, 0.004);
+#ifdef TATARA_COOKED
+            RayDesc sRay;
+            sRay.Origin = origin;
+            sRay.Direction = sunDir;
+            sRay.TMin = 0.0;
+            sRay.TMax = rayLimit;
+            float rw = 2.0 * segs[firstValid].linZ / max(1.0, frame.projInfo.x);
+            sceneSunVis = shadowTransmittanceDist(sRay, rw, frame.skyLight.w, 0x03u).x;
+#else
+            if (occluded(origin, sunDir, rayLimit, 0x03u)) sceneSunVis = 0.0;
+#endif
+        }
     }
 
     float3 indirectIrr = gatherHairIndirect(localPix, segs[firstValid].linZ);

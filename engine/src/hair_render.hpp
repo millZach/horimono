@@ -54,10 +54,14 @@ struct HairParamsGpu {
     glm::uvec4 cropRect{};
     glm::uvec4 prevCropRect{};
     glm::uvec4 allocExtents{};
+    glm::uvec4 prevRenderSize{};
 };
-static_assert(sizeof(HairParamsGpu) == 400);
+static_assert(sizeof(HairParamsGpu) == 416);
 
-// --- Pure CPU helpers tested in CI without a GPU (exact parity with hair shaders) ---
+// --- Pure CPU reference and policy helpers unit-tested in CI without a GPU ---
+// Note: resolveHairCoverage / hairDomBinIndex / hairDomStrandOpticalDepth / hairDomTransmittance
+// are C++ reference implementations of the ADR 0014 math, not the compiled HLSL shaders themselves;
+// GPU readback checks in sim_bench validate the live shaders directly.
 
 struct HairCoverageSample {
     glm::vec3 color{};
@@ -114,6 +118,10 @@ struct ProxyRebuildTracker {
     bool shouldRebuild(float currentSurfaceArea, uint32_t currentTopologyKey);
 };
 
+// Quantize DOM ortho radius to fixed 4 cm steps with shrink hysteresis so small wind or bounds
+// fluctuations do not continuously change DOM texel size and swim light-space texels.
+float quantizeHairDomRadius(float rawRadius, float prevQuantizedRadius);
+
 // Compute an 8x8-aligned conservative screen crop rect (minX, minY, width, height) for the groom.
 glm::uvec4 computeHairScreenCrop(const glm::mat4& vp, const glm::mat4& headTransform,
                                  glm::vec3 localMin, glm::vec3 localMax, uint32_t width, uint32_t height);
@@ -121,6 +129,9 @@ glm::uvec4 computeHairScreenCrop(const glm::mat4& vp, const glm::mat4& headTrans
 // GPU renderer for simulated strand hair (ADR 0014 + ADR 0020):
 // 1x additive R16F optical depth, 4x MSAA visibility, 4-interval DOM, 8x8 indirect tile cache,
 // coverage-weighted compute resolve calling hair.hlsli, cropped premultiplied TAA, and 8k RT proxy BLAS.
+//
+// Lifetime: the referenced HairSimGpu must remain alive for the entire lifetime of HairRenderer
+// (call Renderer::detachHair() before destroying HairSimGpu).
 class HairRenderer {
 public:
     static constexpr uint32_t kProxyInstanceId = 0x00ffffffu;
@@ -135,6 +146,9 @@ public:
 
     void setConfig(const HairFrameConfig& config);
     const HairFrameConfig& config() const;
+
+    // Test-only one-shot hook invoked inside recordDeform() between HairSimGpu::recordSolve() and
+    // HairSimGpu::recordDisplay() (used by sim_bench to inject a poisoned guide vertex mid-frame).
     void setPreDisplayHook(std::function<void(VkCommandBuffer)> hook);
 
     struct FrameView {
@@ -148,6 +162,8 @@ public:
         bool historyValid = false;
         VkImageView opaqueResolved{};
         VkImageView compositedTarget{};
+        VkImageView opticsGlintSource{};
+        VkImageView opticsGlintTarget{};
     };
     void prepare(const FrameView& view);
 
@@ -171,6 +187,17 @@ public:
     uint32_t proxyRebuildCount() const;
     uint32_t proxyRefitCount() const;
     glm::uvec4 lastCropRect() const;
+    float lastDomTexelSizeMeters() const;
+    float lastDomRadiusMeters() const;
+
+    // Diagnostic/test-only helpers for proving non-finite detection and recovery before composite.
+    struct TargetNonFiniteCounts {
+        uint32_t rawPixels{};
+        uint32_t historyPixels{};
+        uint32_t indirectTilePixels{};
+    };
+    TargetNonFiniteCounts countNonFiniteTargets();
+    void poisonHistoryTargets();
 
 private:
     struct Impl;

@@ -1,5 +1,6 @@
 // Hardware 1x additive R16F optical-depth pass, 4x MSAA depth seed from opaque scene depth,
 // and 4x MSAA cropped visibility-buffer pass for simulated strand hair (ADR 0014).
+#define TATARA_HAIR 1
 #include "ray.hlsli"
 
 static const uint GROOM_HERO_WISP = 4u;

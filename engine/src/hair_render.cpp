@@ -20,7 +20,7 @@
 namespace tatara {
 namespace {
 constexpr uint32_t kMaxDomSize = 512u;
-constexpr uint32_t kSet1BindingCount = 23u;
+constexpr uint32_t kSet1BindingCount = 25u;
 
 VkDeviceSize alignUp(VkDeviceSize v, VkDeviceSize align) {
     return (v + align - 1) & ~(align - 1);
@@ -380,6 +380,21 @@ bool ProxyRebuildTracker::shouldRebuild(float currentSurfaceArea, uint32_t curre
     return false;
 }
 
+float quantizeHairDomRadius(float rawRadius, float prevQuantizedRadius) {
+    constexpr float kMinRadius = 0.26f;
+    constexpr float kMaxRadius = 0.85f;
+    constexpr float kStep = 0.04f;
+    constexpr float kShrinkHysteresis = 0.015f;
+    const float clamped = std::isfinite(rawRadius) ? std::clamp(rawRadius, kMinRadius, kMaxRadius) : kMinRadius;
+    auto quantizeUp = [](float r) {
+        return std::clamp(std::ceil((r - 1e-4f) / kStep) * kStep, 0.28f, 0.88f);
+    };
+    if (!std::isfinite(prevQuantizedRadius) || prevQuantizedRadius <= 0.0f) return quantizeUp(clamped);
+    if (clamped > prevQuantizedRadius) return quantizeUp(clamped);
+    if (clamped < prevQuantizedRadius - (kStep + kShrinkHysteresis)) return quantizeUp(clamped);
+    return prevQuantizedRadius;
+}
+
 glm::uvec4 computeHairScreenCrop(const glm::mat4& vp, const glm::mat4& headTransform,
                                  glm::vec3 localMin, glm::vec3 localMax, uint32_t width, uint32_t height) {
     if (width == 0u || height == 0u || !isFiniteVec3(localMin) || !isFiniteVec3(localMax)) return {0u, 0u, 0u, 0u};
@@ -452,6 +467,7 @@ struct HairRenderer::Impl {
     bool proxyInstActive = false;
 
     VkExtent2D renderSize{};
+    VkExtent2D prevRenderSize{};
     VkExtent2D cropAlloc{};
     HairImage optDepth;
     HairImage msaaId;
@@ -461,11 +477,13 @@ struct HairRenderer::Impl {
     HairImage hairMotion;
     std::array<HairImage, 2> hairHistory;
     std::array<HairImage, 2> hairTag;
-    HairImage retiredHist;
-    HairImage retiredTag;
+    HairImage dummyGlintRead;
+    HairImage dummyGlintWrite;
     uint32_t histSlot = 0u;
     glm::uvec4 prevCropRect{0u, 0u, 0u, 0u};
     glm::uvec4 currCropRect{0u, 0u, 0u, 0u};
+    float quantizedDomRadius = 0.0f;
+    float lastDomTexelSizeM = 0.001f;
     bool forceResetHistory = true;
     uint32_t activeRenderSlot = 0u;
     HairParamsGpu activeParams{};
@@ -482,6 +500,7 @@ struct HairRenderer::Impl {
     VkPipeline domFrontPipe{};
     VkPipeline domAccumPipe{};
     VkPipeline proxyBoundsPipe{};
+    VkPipeline strandBoundsPipe{};
     VkPipeline optDepthPipe{};
     VkPipeline seedDepthPipe{};
     VkPipeline visPipe{};
@@ -514,11 +533,29 @@ struct HairRenderer::Impl {
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 20: opaqueResolvedTex
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 21: compositedOut
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 22: indirectTilePrevTex
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 23: opticsGlintIn
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 24: opticsGlintOut
     };
 
     Impl(Gpu& g, Programs& p, HairSimGpu& s, bool cooked, glm::vec3 bMin, glm::vec3 bMax)
         : gpu(g), programs(p), sim(s), cookedShaders(cooked),
           restLocalMin(bMin), restLocalMax(bMax), liveLocalMin(bMin), liveLocalMax(bMax) {
+        // Verify 4x MSAA support on integer visibility ID and depth formats up front (Finding 17).
+        auto require4xFormat = [&](VkFormat fmt, VkImageUsageFlags usage, const char* label) {
+            VkImageFormatProperties fp{};
+            const VkResult res = vkGetPhysicalDeviceImageFormatProperties(
+                gpu.physical, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &fp);
+            if (res != VK_SUCCESS || (fp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0u) {
+                throw std::runtime_error(std::string("HairRenderer requires 4x MSAA support on ") + label);
+            }
+        };
+        require4xFormat(VK_FORMAT_R32_UINT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        "VK_FORMAT_R32_UINT");
+        require4xFormat(VK_FORMAT_D32_SFLOAT,
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        "VK_FORMAT_D32_SFLOAT");
+
         renderPosBuf[0] = &sim.renderPositions();
         renderPosBuf[1] = &sim.previousRenderPositions();
 
@@ -528,19 +565,31 @@ struct HairRenderer::Impl {
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         domBinsBuf.create(gpu, VkDeviceSize(kMaxDomSize) * kMaxDomSize * 4u * sizeof(uint32_t),
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        proxyBoundsBuf.create(gpu, 8u * sizeof(uint32_t),
+        proxyBoundsBuf.create(gpu, 16u * sizeof(uint32_t),
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        proxyBoundsReadback.create(gpu, 8u * sizeof(uint32_t),
+        proxyBoundsReadback.create(gpu, 16u * sizeof(uint32_t),
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        dummyGlintRead.create(gpu, {1u, 1u}, VK_FORMAT_R16G16B16A16_SFLOAT,
+                              VK_IMAGE_USAGE_SAMPLED_BIT);
+        dummyGlintWrite.create(gpu, {1u, 1u}, VK_FORMAT_R16G16B16A16_SFLOAT,
+                               VK_IMAGE_USAGE_STORAGE_BIT);
 
-        // Zero-initialize paramsBuf and DOM buffers so frame 0 descriptors hold finite/empty state.
+        // Zero-initialize paramsBuf, DOM buffers, and dummy glint layouts so frame 0 descriptors are valid.
         {
             HairParamsGpu zeroParams{};
             auto cmd = gpu.begin();
             vkCmdUpdateBuffer(cmd, paramsBuf.handle, 0, sizeof(zeroParams), &zeroParams);
             vkCmdFillBuffer(cmd, domFrontBuf.handle, 0, domFrontBuf.bytes, 0xffffffffu);
             vkCmdFillBuffer(cmd, domBinsBuf.handle, 0, domBinsBuf.bytes, 0u);
+            dummyGlintRead.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+            dummyGlintWrite.transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                                       VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
             gpu.finish();
         }
 
@@ -560,6 +609,7 @@ struct HairRenderer::Impl {
         destroyPipe(domFrontPipe);
         destroyPipe(domAccumPipe);
         destroyPipe(proxyBoundsPipe);
+        destroyPipe(strandBoundsPipe);
         destroyPipe(optDepthPipe);
         destroyPipe(seedDepthPipe);
         destroyPipe(visPipe);
@@ -707,6 +757,7 @@ struct HairRenderer::Impl {
         domFrontPipe = makeCompute("hairDomFrontCS");
         domAccumPipe = makeCompute("hairDomAccumCS");
         proxyBoundsPipe = makeCompute("hairProxyBoundsCS");
+        strandBoundsPipe = makeCompute("hairStrandBoundsCS");
         optDepthPipe = makeGraphics("hairOptDepthVS", "hairOptDepthPS",
                                     VK_FORMAT_R16_SFLOAT, VK_FORMAT_D32_SFLOAT,
                                     VK_SAMPLE_COUNT_1_BIT, false, VK_COMPARE_OP_GREATER, true);
@@ -723,19 +774,14 @@ struct HairRenderer::Impl {
     }
 
     void ensureTargets(const FrameView& fv) {
-        retiredHist.reset();
-        retiredTag.reset();
-
         const bool sizeChanged = renderSize.width != fv.renderWidth || renderSize.height != fv.renderHeight;
         if (sizeChanged) {
             renderSize = {fv.renderWidth, fv.renderHeight};
             optDepth.create(gpu, renderSize, VK_FORMAT_R16_SFLOAT,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            forceResetHistory = true;
-            prevCropRect = {0u, 0u, 0u, 0u};
         }
 
-        // Predict conservative crop size from live head bounds + 0.08 m motion slack so cropAlloc stays tight.
+        // Predict conservative crop size from live strand+proxy bounds + motion slack so cropAlloc stays tight.
         const glm::vec3 padMin = liveLocalMin - glm::vec3(0.08f);
         const glm::vec3 padMax = liveLocalMax + glm::vec3(0.08f);
         const glm::uvec4 pred = computeHairScreenCrop(fv.vp, sim.headTransform(), padMin, padMax,
@@ -764,39 +810,45 @@ struct HairRenderer::Impl {
                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                              VK_SAMPLE_COUNT_4_BIT);
             hairRaw.create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
-                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
             hairMotion.create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         }
 
-        // Ensure current write history & indirect tile slots match cropAlloc (retaining prev slot extents).
+        // Preserve previous history slot across render-scale changes (Finding 6) so hairTaaCS and
+        // hairIndirectTileCS reproject seamlessly in normalized UVs like temporal.hlsl. Only allocate
+        // or resize the current write slot (and initialize prevH on frame 0).
         const uint32_t currH = histSlot;
         const uint32_t prevH = 1u - histSlot;
         const VkExtent2D tileExt{(cropAlloc.width + 7u) / 8u, (cropAlloc.height + 7u) / 8u};
-        if (sizeChanged || !hairHistory[currH].image ||
+        const VkImageUsageFlags histUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkImageUsageFlags tileUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (!hairHistory[currH].image ||
             hairHistory[currH].extent.width != cropAlloc.width ||
             hairHistory[currH].extent.height != cropAlloc.height) {
-            hairHistory[currH].create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            hairHistory[currH].create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT, histUsage);
             hairTag[currH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            indirectTile[currH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            indirectTile[currH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT, tileUsage);
         }
-        if (sizeChanged || !hairHistory[prevH].image) {
-            hairHistory[prevH].create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!hairHistory[prevH].image) {
+            hairHistory[prevH].create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT, histUsage);
             hairTag[prevH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            indirectTile[prevH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            indirectTile[prevH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT, tileUsage);
             forceResetHistory = true;
         }
     }
 
-    void updateSet1Descriptors(VkImageView opaqueResolved, VkImageView compositedTarget) {
+    void updateSet1Descriptors(VkImageView opaqueResolved, VkImageView compositedTarget,
+                               VkImageView opticsGlintIn, VkImageView opticsGlintOut) {
         const uint32_t currH = histSlot;
         const uint32_t prevH = 1u - histSlot;
+        const VkImageView glintInView = opticsGlintIn ? opticsGlintIn : dummyGlintRead.view;
+        const VkImageView glintOutView = opticsGlintOut ? opticsGlintOut : dummyGlintWrite.view;
 
         for (uint32_t rs = 0u; rs < 2u; ++rs) {
             const uint32_t prevRs = 1u - rs;
@@ -808,7 +860,7 @@ struct HairRenderer::Impl {
                 {domBinsBuf.handle, 0, domBinsBuf.bytes},
                 {proxyBoundsBuf.handle, 0, proxyBoundsBuf.bytes},
             }};
-            std::array<VkDescriptorImageInfo, 17> iInfos{{
+            std::array<VkDescriptorImageInfo, 19> iInfos{{
                 {{}, optDepth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},              // 6
                 {{}, msaaId.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},                // 7
                 {{}, msaaDepth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},             // 8
@@ -826,6 +878,8 @@ struct HairRenderer::Impl {
                 {{}, opaqueResolved, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},             // 20
                 {{}, compositedTarget, VK_IMAGE_LAYOUT_GENERAL},                            // 21
                 {{}, indirectTile[prevH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},   // 22
+                {{}, glintInView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},                // 23
+                {{}, glintOutView, VK_IMAGE_LAYOUT_GENERAL},                                // 24
             }};
             std::array<VkWriteDescriptorSet, kSet1BindingCount> writes{};
             for (uint32_t i = 0; i < kSet1BindingCount; ++i) {
@@ -844,24 +898,43 @@ struct HairRenderer::Impl {
     void readBackLiveBounds() {
         if (!proxyBoundsValid) return;
         const auto* data = static_cast<const uint32_t*>(proxyBoundsReadback.read());
-        const uint32_t validTris = data[7];
-        if (validTris == 0u) return;
-
         auto decodeCoord = [](uint32_t q) {
             return (static_cast<float>(q) - 1000000.0f) * 1e-4f;
         };
-        const glm::vec3 lo{decodeCoord(data[0]), decodeCoord(data[1]), decodeCoord(data[2])};
-        const glm::vec3 hi{decodeCoord(data[3]), decodeCoord(data[4]), decodeCoord(data[5])};
-        if (isFiniteVec3(lo) && isFiniteVec3(hi) && lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) {
-            // Track live deformed proxy bounds dynamically (padded for wisps, clamped against runaway outliers)
-            // so real grooms of any length/shape need no test-groom bounds assumptions.
-            const glm::vec3 clampedLo = glm::max(glm::vec3(-2.5f), lo - glm::vec3(0.04f));
-            const glm::vec3 clampedHi = glm::min(glm::vec3(2.5f), hi + glm::vec3(0.04f));
-            liveLocalMin = clampedLo;
-            liveLocalMax = clampedHi;
+
+        glm::vec3 lo(std::numeric_limits<float>::infinity());
+        glm::vec3 hi(-std::numeric_limits<float>::infinity());
+        bool haveBounds = false;
+
+        if (data[7] > 0u) {
+            const glm::vec3 pLo{decodeCoord(data[0]), decodeCoord(data[1]), decodeCoord(data[2])};
+            const glm::vec3 pHi{decodeCoord(data[3]), decodeCoord(data[4]), decodeCoord(data[5])};
+            if (isFiniteVec3(pLo) && isFiniteVec3(pHi) && pLo.x <= pHi.x && pLo.y <= pHi.y && pLo.z <= pHi.z) {
+                lo = glm::min(lo, pLo);
+                hi = glm::max(hi, pHi);
+                haveBounds = true;
+            }
+            const float sa = static_cast<float>(data[6]) * (1.0f / 1048576.0f);
+            if (std::isfinite(sa) && sa > 0.0f) lastMeasuredSurfaceArea = sa;
         }
-        const float sa = static_cast<float>(data[6]) * (1.0f / 1048576.0f);
-        if (std::isfinite(sa) && sa > 0.0f) lastMeasuredSurfaceArea = sa;
+
+        // Union with actual live active strand bounds (Finding 13) so loose flyaway wisps reaching
+        // further than 4 cm outside the proxy are never cropped straight off.
+        if (data[14] > 0u) {
+            const glm::vec3 sLo{decodeCoord(data[8]), decodeCoord(data[9]), decodeCoord(data[10])};
+            const glm::vec3 sHi{decodeCoord(data[11]), decodeCoord(data[12]), decodeCoord(data[13])};
+            if (isFiniteVec3(sLo) && isFiniteVec3(sHi) && sLo.x <= sHi.x && sLo.y <= sHi.y && sLo.z <= sHi.z) {
+                lo = glm::min(lo, sLo);
+                hi = glm::max(hi, sHi);
+                haveBounds = true;
+            }
+        }
+
+        if (haveBounds) {
+            // Small 2 cm frame-to-frame motion slack on top of true live strand + proxy reach.
+            liveLocalMin = glm::max(glm::vec3(-4.0f), lo - glm::vec3(0.02f));
+            liveLocalMax = glm::min(glm::vec3(4.0f), hi + glm::vec3(0.02f));
+        }
     }
 
     void bindSets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipe) const {
@@ -872,13 +945,18 @@ struct HairRenderer::Impl {
 
     void computeDomMatrix(const glm::mat4& headXform, uint32_t domSize,
                           glm::mat4& outLightVP, float& outDepthSpan, float& outTexelSizeM,
-                          glm::vec3& outWorldCenter, float& outRadius) const {
+                          glm::vec3& outWorldCenter, float& outRadius) {
         const glm::vec3 localCenter = 0.5f * (liveLocalMin + liveLocalMax);
         outWorldCenter = glm::vec3(headXform * glm::vec4(localCenter, 1.0f));
         const float halfDiag = 0.5f * glm::length(liveLocalMax - liveLocalMin);
-        outRadius = std::clamp(halfDiag + 0.06f, 0.26f, 0.85f);
+        const float rawRadius = std::clamp(halfDiag + 0.06f, 0.26f, 0.85f);
+        // Quantize DOM radius to fixed steps with shrink hysteresis (Finding 7) so texel size
+        // stays constant during wind and normal head motion.
+        quantizedDomRadius = quantizeHairDomRadius(rawRadius, quantizedDomRadius);
+        outRadius = quantizedDomRadius;
         outDepthSpan = 2.0f * outRadius + 0.30f;
         outTexelSizeM = domSize > 0u ? (2.0f * outRadius) / static_cast<float>(domSize) : 0.001f;
+        lastDomTexelSizeM = outTexelSizeM;
 
         glm::vec3 lightL = view.sunDir;
         const float l2 = glm::dot(lightL, lightL);
@@ -926,7 +1004,8 @@ void HairRenderer::prepare(const FrameView& view) {
     impl_->readBackLiveBounds();
     impl_->histSlot = 1u - impl_->histSlot;
     impl_->ensureTargets(view);
-    impl_->updateSet1Descriptors(view.opaqueResolved, view.compositedTarget);
+    impl_->updateSet1Descriptors(view.opaqueResolved, view.compositedTarget,
+                                 view.opticsGlintSource, view.opticsGlintTarget);
 }
 
 bool HairRenderer::worldBounds(glm::vec3& outMin, glm::vec3& outMax) const {
@@ -962,6 +1041,9 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
     if (d.cfg.visible && d.activeLod.activeStrands > 0u) {
         d.sim.recordDisplay(cmd, d.cfg.displayAlpha, d.activeLod.activeStrands);
     } else if (d.cfg.visible) {
+        // Still advance HairSimGpu::displayHead / prevDisplayHead when zero strands are drawn (Finding 15)
+        // so the RT proxy instance transform tracks head motion without dispatching strand expansion.
+        d.sim.recordExpand(cmd, d.cfg.displayAlpha, 0u);
         d.sim.recordProxyDeform(cmd, d.cfg.displayAlpha);
     }
 
@@ -992,8 +1074,12 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
     float worldRadius = 0.30f;
     d.computeDomMatrix(head, d.activeLod.domSize, lightVP, domDepthSpan, domTexelSizeM, worldCenter, worldRadius);
 
-    const bool resetHist = d.forceResetHistory || d.cfg.resetHistory || !d.view.historyValid;
-    const uint32_t flags = (d.frameActive ? 1u : 0u) | (resetHist ? 2u : 0u) | (d.frameDomActive ? 4u : 0u);
+    const bool hasPrevDim = d.prevRenderSize.width > 0u && d.prevRenderSize.height > 0u;
+    const bool resetHist = d.forceResetHistory || d.cfg.resetHistory || !d.view.historyValid || !hasPrevDim;
+    const uint32_t flags = (d.frameActive ? 1u : 0u) |
+                           (resetHist ? 2u : 0u) |
+                           (d.frameDomActive ? 4u : 0u) |
+                           (d.view.opticsGlintSource && d.view.opticsGlintTarget ? 8u : 0u);
     const uint32_t prevH = 1u - d.histSlot;
 
     HairParamsGpu hp{};
@@ -1017,6 +1103,8 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
     hp.prevCropRect = d.prevCropRect;
     hp.allocExtents = {d.cropAlloc.width, d.cropAlloc.height,
                        d.hairHistory[prevH].extent.width, d.hairHistory[prevH].extent.height};
+    hp.prevRenderSize = {hasPrevDim ? d.prevRenderSize.width : d.renderSize.width,
+                         hasPrevDim ? d.prevRenderSize.height : d.renderSize.height, 0u, 0u};
     d.activeParams = hp;
 
     vkCmdUpdateBuffer(cmd, d.paramsBuf.handle, 0, sizeof(hp), &hp);
@@ -1026,17 +1114,28 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                   VK_ACCESS_2_UNIFORM_READ_BIT);
 
-    // 4. Compute deformed proxy AABB & surface area (read back cleanly next frame with zero stall).
+    // 4. Compute live deformed proxy AABB/surface-area and active render-strand AABB (read back next frame).
     const uint32_t totalProxyTris = (d.sim.proxyOpaqueIndexCount() + d.sim.proxyMaskedIndexCount()) / 3u;
-    if (d.cfg.visible && totalProxyTris > 0u) {
-        const std::array<uint32_t, 8> initBounds{0xffffffffu, 0xffffffffu, 0xffffffffu, 0u, 0u, 0u, 0u, 0u};
+    const bool runProxyBounds = d.cfg.visible && totalProxyTris > 0u;
+    const bool runStrandBounds = d.cfg.visible && d.activeLod.activeStrands > 0u && d.sim.pointsPerStrand() > 0u;
+    if (runProxyBounds || runStrandBounds) {
+        const std::array<uint32_t, 16> initBounds{
+            0xffffffffu, 0xffffffffu, 0xffffffffu, 0u, 0u, 0u, 0u, 0u,
+            0xffffffffu, 0xffffffffu, 0xffffffffu, 0u, 0u, 0u, 0u, 0u
+        };
         vkCmdUpdateBuffer(cmd, d.proxyBoundsBuf.handle, 0, sizeof(initBounds), initBounds.data());
         memoryBarrier(cmd,
                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.proxyBoundsPipe);
-        vkCmdDispatch(cmd, (totalProxyTris + 63u) / 64u, 1u, 1u);
+        if (runProxyBounds) {
+            d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.proxyBoundsPipe);
+            vkCmdDispatch(cmd, (totalProxyTris + 63u) / 64u, 1u, 1u);
+        }
+        if (runStrandBounds) {
+            d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.strandBoundsPipe);
+            vkCmdDispatch(cmd, (d.activeLod.activeStrands + 63u) / 64u, 1u, 1u);
+        }
         memoryBarrier(cmd,
                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -1050,6 +1149,7 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
 
     d.forceResetHistory = false;
     d.prevCropRect = d.frameActive ? crop : glm::uvec4{0u, 0u, 0u, 0u};
+    d.prevRenderSize = d.renderSize;
 }
 
 void HairRenderer::recordProxyBlas(VkCommandBuffer cmd) {
@@ -1364,7 +1464,8 @@ void HairRenderer::recordTaaAndComposite(VkCommandBuffer cmd) {
                                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
     }
 
-    // Composite resolved premultiplied hair over linear opaque Resolved HDR into Composited before Bloom.
+    // Composite resolved premultiplied hair over linear opaque Resolved HDR into Composited before Bloom
+    // (and copy/attenuate clear-layer eye glints into Composited glint when present).
     d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.compositePipe);
     vkCmdDispatch(cmd, (d.renderSize.width + 7u) / 8u, (d.renderSize.height + 7u) / 8u, 1u);
 }
@@ -1372,4 +1473,101 @@ void HairRenderer::recordTaaAndComposite(VkCommandBuffer cmd) {
 uint32_t HairRenderer::proxyRebuildCount() const { return impl_->rebuildCount; }
 uint32_t HairRenderer::proxyRefitCount() const { return impl_->refitCount; }
 glm::uvec4 HairRenderer::lastCropRect() const { return impl_->currCropRect; }
+float HairRenderer::lastDomTexelSizeMeters() const { return impl_->lastDomTexelSizeM; }
+float HairRenderer::lastDomRadiusMeters() const { return impl_->quantizedDomRadius; }
+
+HairRenderer::TargetNonFiniteCounts HairRenderer::countNonFiniteTargets() {
+    auto& d = *impl_;
+    TargetNonFiniteCounts out{};
+    const uint32_t currH = d.histSlot;
+
+    auto countImage = [&](HairImage& img, VkExtent2D roi) -> uint32_t {
+        if (!img.image || img.layout == VK_IMAGE_LAYOUT_UNDEFINED || roi.width == 0u || roi.height == 0u) return 0u;
+        const uint32_t w = std::min(roi.width, img.extent.width);
+        const uint32_t h = std::min(roi.height, img.extent.height);
+        if (w == 0u || h == 0u) return 0u;
+        const VkDeviceSize bytes = VkDeviceSize(w) * h * 8u;
+        Buffer rb;
+        rb.create(d.gpu, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+
+        const VkImageLayout saved = img.layout;
+        VkCommandBuffer cmd = d.gpu.begin();
+        img.transition(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy cp{};
+        cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.imageExtent = {w, h, 1u};
+        vkCmdCopyImageToBuffer(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.handle, 1, &cp);
+        img.transition(cmd, saved,
+                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        memoryBarrier(cmd,
+                      VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        d.gpu.finish();
+
+        const auto* px = static_cast<const uint16_t*>(rb.read());
+        uint32_t bad = 0u;
+        const size_t n = size_t(w) * h;
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t r = px[i * 4 + 0], g = px[i * 4 + 1], b = px[i * 4 + 2], a = px[i * 4 + 3];
+            if ((r & 0x7c00u) == 0x7c00u || (g & 0x7c00u) == 0x7c00u ||
+                (b & 0x7c00u) == 0x7c00u || (a & 0x7c00u) == 0x7c00u) {
+                ++bad;
+            }
+        }
+        return bad;
+    };
+
+    const VkExtent2D cropExt{d.currCropRect.z, d.currCropRect.w};
+    const VkExtent2D tileExt{(cropExt.width + 7u) / 8u, (cropExt.height + 7u) / 8u};
+    out.rawPixels = countImage(d.hairRaw, cropExt);
+    out.historyPixels = countImage(d.hairHistory[currH], cropExt);
+    out.indirectTilePixels = countImage(d.indirectTile[currH], tileExt);
+    return out;
+}
+
+void HairRenderer::poisonHistoryTargets() {
+    auto& d = *impl_;
+    const uint32_t currH = d.histSlot;
+    auto& img = d.hairHistory[currH];
+    if (!img.image || d.currCropRect.z == 0u || d.currCropRect.w == 0u) return;
+
+    const uint32_t w = std::min(d.currCropRect.z, img.extent.width);
+    const uint32_t h = std::min(d.currCropRect.w, img.extent.height);
+    const uint32_t px = w / 4u, py = h / 4u;
+    const uint32_t pw = std::max(1u, w / 2u), ph = std::max(1u, h / 2u);
+
+    std::vector<uint16_t> bad(size_t(pw) * ph * 4u);
+    for (size_t i = 0; i < size_t(pw) * ph; ++i) {
+        bad[i * 4 + 0] = 0x7e00u; // qNaN
+        bad[i * 4 + 1] = 0x7c00u; // +Inf
+        bad[i * 4 + 2] = 0xfc00u; // -Inf
+        bad[i * 4 + 3] = 0x7e01u; // qNaN alpha
+    }
+    Buffer staging;
+    staging.create(d.gpu, bad.size() * sizeof(uint16_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    staging.write(bad.data(), bad.size() * sizeof(uint16_t));
+
+    const VkImageLayout saved = img.layout == VK_IMAGE_LAYOUT_UNDEFINED
+                              ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : img.layout;
+    VkCommandBuffer cmd = d.gpu.begin();
+    img.transition(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferImageCopy cp{};
+    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    cp.imageOffset = {static_cast<int32_t>(px), static_cast<int32_t>(py), 0};
+    cp.imageExtent = {pw, ph, 1u};
+    vkCmdCopyBufferToImage(cmd, staging.handle, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    img.transition(cmd, saved,
+                   VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    d.gpu.finish();
+}
 } // namespace tatara

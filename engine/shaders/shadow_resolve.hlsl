@@ -93,8 +93,11 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
 
     // Single stationary history fetch: frozen n=64 pixels exit before touching 3x3 math
     // unless a moving caster's dirty box brackets either current or previous blocker distance.
+    // Slow wind-deformed casters reuse the exact integer fetch and skip bilinear reprojection.
     bool statMatch = false;
     bool stationary = stillMotion;
+    bool statSlowDirty = false;
+    float2 statDirty = float2(0.0, 0.0);
     float4 statHist = 0.0;
     if (stillMotion) {
         ShadowGuide pg = unpackShadowGuide(previousShadowGuideMap[pixel]);
@@ -103,14 +106,16 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
                     dot(pg.normal, centerNormal) > 0.86603 && // cos(30 deg)
                     abs(pg.z - expectedPrevZ) <= max(0.015 * expectedPrevZ, dzSlope + 0.005);
         float statDPrev = statMatch ? clamp(ph.w, 0.0, shadowMaxHalf) : 0.0;
-        bool statDirty = receiverDirtyAtDistances(worldP, sunDir, tanRho, dCenter, statDPrev);
-        stationary = !statDirty;
-        if (stationary && statMatch) {
+        statDirty = receiverDirtyStepAtDistances(worldP, sunDir, tanRho, dCenter, statDPrev);
+        bool statFastDirty = statDirty.x >= 1.0;
+        statSlowDirty = statDirty.x > 0.0 && !statFastDirty;
+        stationary = !statFastDirty && !statSlowDirty;
+        if (statMatch && !statFastDirty) {
             float H = saturate(ph.x);
             float H2 = clamp(ph.y, H * H, 1.0);
             float nPrev = clamp(ph.z, -64.0, 64.0);
             float D = statDPrev;
-            if (nPrev >= 64.0) {
+            if (stationary && nPrev >= 64.0) {
                 shadowHistoryOut[pixel] = float4(H, H2, 64.0, D);
                 return;
             }
@@ -177,6 +182,36 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
         meanM = saturate(sumV * invW);
         varS = max(0.0, sumV2 * invW - meanM * meanM);
         nEff = sumW * sumW / sumW2;
+    }
+
+    if (statSlowDirty) {
+        if (statMatch) {
+            float H = statHist.x;
+            float H2 = statHist.y;
+            float nPrev = statHist.z;
+            float D = statHist.w;
+            float decayedCut = nPrev < 0.0 ? decayShadowCut(decodeShadowCut(nPrev)) : 0.0;
+            float dWind = statDirty.y > 0.0 ? statDirty.y : (dCenter > 0.0 ? dCenter : (dProp > 0.0 ? dProp : D));
+            float nMax = windHistoryLimit(dWind, tanRho, statDirty.x);
+            float confPrev = clamp(abs(nPrev), 1.0, 64.0);
+            float confNext = min(confPrev + 1.0, nMax);
+            float alpha = 1.0 / confNext;
+            float HNext = lerp(H, v, alpha);
+            float H2Next = lerp(H2, v * v, alpha);
+            float DNext = D;
+            if (contactVeto) {
+                DNext = dProp > 0.0 ? min(dProp, shadowContactMeters * 0.9) : shadowContactMeters * 0.5;
+            } else if (dProp > 0.0) {
+                DNext = D > 0.0 ? lerp(D, dProp, max(alpha, 0.1)) : dProp;
+            } else if (HNext > 0.99 && meanM > 0.99) {
+                DNext = 0.0;
+            }
+            float nOut = decayedCut > 0.01 ? encodeShadowCutN(decayedCut) : -confNext;
+            shadowHistoryOut[pixel] = float4(saturate(HNext), saturate(H2Next), nOut, clamp(DNext, 0.0, shadowMaxHalf));
+            return;
+        }
+        shadowHistoryOut[pixel] = float4(v, v * v, -1.0, clamp(dProp, 0.0, shadowMaxHalf));
+        return;
     }
 
     if (stationary) {
@@ -299,16 +334,20 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     if (scaleChanged) confPrev = min(confPrev, 8.0);
     float DPrev = totalWD > 0.01 ? (sumD / totalWD) : 0.0;
     float dTest = dCenter > 0.0 ? dCenter : dProp;
-    bool dirty = receiverDirtyAtDistances(worldP, sunDir, tanRho, dTest, DPrev);
+    float2 dirtyInfo = receiverDirtyStepAtDistances(worldP, sunDir, tanRho, dTest, DPrev);
+    bool fastDirty = dirtyInfo.x >= 1.0;
+    bool slowDirty = dirtyInfo.x > 0.0 && !fastDirty;
     float decayedCut = decayShadowCut(maxPrevCut);
     float surfaceCut = smoothstep(5.5, 7.8, nEff);
 
+    float varH = max(H2Prev - HPrev * HPrev, 0.0);
     float eDirty = sqrt(max(varS, 0.01) / max(nEff - 1.0, 1.0) + 0.0004);
-    float e2 = max(varS, 0.01) / max(nEff - 1.0, 1.0)
-             + max(H2Prev - HPrev * HPrev, 0.0) / max(confPrev, 1.0)
+    float varSample = slowDirty ? max(varS, max(varH, 0.01)) : max(varS, 0.01);
+    float e2 = varSample / max(nEff - 1.0, 1.0)
+             + varH / max(confPrev, 1.0)
              + 0.0004;
     float e = sqrt(e2);
-    if (dirty && abs(HPrev - meanM) > max(0.22, 1.8 * eDirty)) {
+    if (fastDirty && abs(HPrev - meanM) > max(0.22, 1.8 * eDirty)) {
         float cutNow = abs(HPrev - meanM) > 0.30 ? max(decayedCut, surfaceCut) : decayedCut;
         shadowHistoryOut[pixel] = float4(v, v * v, encodeShadowCutN(cutNow), clamp(dProp, 0.0, shadowMaxHalf));
         return;
@@ -318,18 +357,25 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
         return;
     }
 
-    float clampK = dirty ? 1.25 : 2.0;
-    float clampE = dirty ? eDirty : e;
+    float clampK = fastDirty ? 1.25 : 2.0;
+    float clampE = fastDirty ? eDirty : e;
     float loH = saturate(meanM - clampK * clampE);
     float hiH = saturate(meanM + clampK * clampE);
-    if (dirty && (maxV - minV) < 0.01) {
+    if (fastDirty && (maxV - minV) < 0.01) {
         loH = max(loH, minV);
         hiH = min(hiH, maxV);
     }
     HPrev = clamp(HPrev, loH, hiH);
     float cutOut = decayedCut;
 
-    float maxConf = dirty ? 2.0 : (scaleChanged ? 8.0 : 6.0);
+    float baseMaxConf = scaleChanged ? 8.0 : 6.0;
+    float maxConf = baseMaxConf;
+    if (fastDirty) {
+        maxConf = 2.0;
+    } else if (slowDirty) {
+        float dWindMove = dirtyInfo.y > 0.0 ? dirtyInfo.y : (dTest > 0.0 ? dTest : DPrev);
+        maxConf = min(windHistoryLimit(dWindMove, tanRho, dirtyInfo.x), baseMaxConf);
+    }
     float confNext = min(confPrev + 1.0, maxConf);
     float alpha = 1.0 / confNext;
     float HNext = lerp(HPrev, v, alpha);

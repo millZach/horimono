@@ -136,6 +136,17 @@ inline float3 windClothDisplacement(WindField w, float3 worldRest, float weight,
     return sway * (weight * attenuation);
 }
 
+// Analytical upper bound on world-space vertex sway speed (metres/second) at unit
+// weight and fade, derived from the amplitudes and angular frequencies above:
+//   |dA/dt| <= 2*pi*(0.24*0.10 + 0.11*0.16)*S = 0.2614*S, |dH/dt| <= 2*pi*0.12*0.16*S = 0.1206*S.
+//   Tree sway peak:  |v| <= sqrt(0.151^2 + 0.053^2)*S = 0.160*S m/s (needle flutter stays <= +-5 mm).
+//   Cloth sway peak: |v| <= sqrt(0.102^2 + 0.118^2 + 0.025^2)*S = 0.158*S m/s.
+inline float windMaxSpeed(WindField w, bool isCloth) {
+    const float S = w.directionStrength.w;
+    if (S <= 0.f) return 0.f;
+    return (isCloth ? 0.158f : 0.160f) * S;
+}
+
 #ifdef __cplusplus
 } // namespace tatara
 #endif

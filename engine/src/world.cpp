@@ -38,6 +38,8 @@ namespace {
 struct WindBinding {
     uint32_t restBase{};
     uint32_t placementIndex{};
+    float fadeScale{};
+    bool isCloth{};
 };
 
 float wrapUnit(float v) {
@@ -219,6 +221,7 @@ void World::load(Scene& scene) {
             std::vector<Vertex> dynVerts;
             std::vector<WindRest> dynRest;
             std::vector<uint32_t> dynIndices;
+            float maxWeight = 0.f;
             for (size_t t = 0; t + 2 < src.indices.size(); t += 3) {
                 const uint32_t i0 = src.indices[t], i1 = src.indices[t + 1], i2 = src.indices[t + 2];
                 const bool moving = w[i0] > 0.f || w[i1] > 0.f || w[i2] > 0.f;
@@ -229,6 +232,7 @@ void World::load(Scene& scene) {
                             Vertex v = src.vertices[idx];
                             v.wind.x = w[idx];
                             v.wind.y = wrapUnit(v.wind.y);
+                            maxWeight = std::max(maxWeight, v.wind.x);
                             dynVerts.push_back(v);
                             const bool isCloth = k[idx] == 2u;
                             const bool hasFlutter = !isCloth && src.masked && w[idx] > 0.f;
@@ -284,7 +288,7 @@ void World::load(Scene& scene) {
                 dyn.objectCount = srcObjectCount;
                 const size_t dynMeshIdx = scene.meshes.size();
                 scene.meshes.push_back(std::move(dyn));
-                windBindings[dynMeshIdx] = {restBase, pIdx};
+                windBindings[dynMeshIdx] = {restBase, pIdx, act.fade * maxWeight, meshHasCloth[m]};
                 windDynTriangles += static_cast<uint32_t>(scene.meshes[dynMeshIdx].indices.size() / 3);
                 ++windPlacementCount;
                 scene.objects[act.objIdx].mesh = static_cast<uint32_t>(dynMeshIdx);
@@ -375,6 +379,8 @@ void World::load(Scene& scene) {
                 throw std::logic_error("Wind dynamic slice precedes previous-position base");
             part.staticBefore = part.firstVertex - prevBase;
             const auto& wb = it->second;
+            part.windFade = wb.fadeScale;
+            part.windCloth = wb.isCloth;
             windPlacementsCpu[wb.placementIndex].layout = {part.vertexCount, wb.restBase, part.firstVertex, prevBase};
             windVertTotal += part.vertexCount;
         }

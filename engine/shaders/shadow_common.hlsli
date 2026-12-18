@@ -9,7 +9,7 @@ struct ShadowState {
 
 struct ShadowCasterBox {
     float4 minPos; // xyz = world AABB min, w = bounding radius
-    float4 maxPos; // xyz = world AABB max, w = unused
+    float4 maxPos; // xyz = world AABB max, w = <=0 fast dirty, >0 slow wind speed bound (m/frame)
 };
 
 [[vk::binding(58)]] ConstantBuffer<ShadowState> shadowState;
@@ -194,21 +194,31 @@ float geometricEdgeWeight(ShadowGuide a, float3 pa, ShadowGuide b, float3 pb) {
     return geometricEdgeWeightFast(a.z, a.normal, pa, a.unreliable, b.z, b.normal, pb, b.unreliable);
 }
 
-// Returns true if any moving-caster dirty box intersects the sun ray from p
-// and brackets at least one positive blocker distance (dA or dB). Distant
-// static occluders (e.g. trees or roofs behind an idle character) whose
-// blocker distance lies outside [tEnter, tExit] are not falsely invalidated.
-bool receiverDirtyAtDistances(float3 p, float3 l, float tanRho, float dA, float dB) {
+// Returns (dirtyStep, dMatch) for the highest-priority dirty box whose sun-ray
+// interval [tEnter, tExit] brackets dA or dB. Boxes are uploaded sorted with
+// fast casters (maxPos.w <= 0) first and slow wind casters in descending order
+// of speed bound, so the first bracketing hit is guaranteed worst-case and we
+// can exit the loop immediately:
+//   dirtyStep == 0.0   : static / not dirty (eligible to freeze at n = 64)
+//   dirtyStep in (0,1) : slow wind-deformed caster (world-space metres/frame bound)
+//   dirtyStep >= 1.0   : fast skinned or rigidly moving caster (immediate response)
+//   dMatch             : blocker distance of the matching caster (metres)
+float2 receiverDirtyStepAtDistances(float3 p, float3 l, float tanRho, float dA, float dB) {
     uint count = shadowState.flags.x;
-    if (count == 0u || (dA <= 0.0 && dB <= 0.0)) return false;
+    if (count == 0u || (dA <= 0.0 && dB <= 0.0)) return float2(0.0, 0.0);
+    float dMax = max(dA, dB);
+    float dMin = (dA > 0.0 && dB > 0.0) ? min(dA, dB) : dMax;
     float3 invL = rcp(select(abs(l) > 1e-6, l, float3(1e-6, 1e-6, 1e-6)));
     [loop] for (uint i = 0u; i < count; ++i) {
         ShadowCasterBox box = shadowDirtyBoxes[i];
         float3 center = 0.5 * (box.minPos.xyz + box.maxPos.xyz);
         float radius = box.minPos.w;
         float tCenter = dot(center - p, l);
-        if (tCenter + radius < -0.05) continue;
-        float pad = max(0.0, tCenter + radius) * tanRho + 0.05;
+        float tFar = tCenter + radius;
+        if (tFar < -0.05) continue;
+        float pad = max(0.0, tFar) * tanRho + 0.05;
+        float rBound = radius + 1.74 * pad + 0.35;
+        if (tCenter + rBound < dMin || tCenter - rBound > dMax) continue;
         float3 emin = box.minPos.xyz - pad;
         float3 emax = box.maxPos.xyz + pad;
         float3 t0 = (emin - p) * invL;
@@ -220,10 +230,23 @@ bool receiverDirtyAtDistances(float3 p, float3 l, float tanRho, float dA, float 
         if (tEnter <= tExit) {
             float lo = max(0.0, tEnter - 0.35);
             float hi = tExit + 0.35;
-            if ((dA > 0.0 && dA >= lo && dA <= hi) || (dB > 0.0 && dB >= lo && dB <= hi)) {
-                return true;
+            bool hitA = dA > 0.0 && dA >= lo && dA <= hi;
+            bool hitB = dB > 0.0 && dB >= lo && dB <= hi;
+            if (hitA || hitB) {
+                float step = box.maxPos.w;
+                return float2(step <= 0.0 ? 1.0 : step, hitA ? dA : dB);
             }
         }
     }
-    return false;
+    return float2(0.0, 0.0);
+}
+
+// Effective EMA length N for a slow wind-deformed caster so the EMA lag
+// (N - 1) * step stays within ~35% of the physical penumbra width 2 * d * tan(sunRadius).
+// Capped at 16 (one complete 4x4 stratified sun-disk cycle; ~31 effective EMA samples)
+// so wide foliage penumbras average cleanly without lagging behind gust cycles.
+float windHistoryLimit(float dWind, float tanRho, float dirtyStep) {
+    float penumbra = 2.0 * max(dWind, 0.0) * tanRho;
+    float lagFrames = 0.35 * penumbra / max(dirtyStep, 1e-5);
+    return clamp(1.0 + lagFrames, 4.0, 16.0);
 }

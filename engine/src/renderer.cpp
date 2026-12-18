@@ -539,6 +539,46 @@ void Renderer::parameters(const Camera& camera, float dt) {
         std::array<ShadowCasterBoxData, maxShadowDirtyBoxes> boxes{};
         uint32_t boxCount = 0;
         if (daylight.irradiance > 0.f) {
+            // Project the camera frustum [0.045, 90 m] into the light basis so casters that
+            // cannot cast a shadow into the visible frustum are culled conservatively.
+            const glm::vec3 lightL = glm::normalize(daylight.direction);
+            const glm::vec3 lightRef = std::abs(lightL.y) > 0.99f ? glm::vec3(0.f, 0.f, 1.f) : glm::vec3(0.f, 1.f, 0.f);
+            const glm::vec3 lightU = glm::normalize(glm::cross(lightRef, lightL));
+            const glm::vec3 lightV = glm::cross(lightL, lightU);
+            const glm::mat4 invProj = glm::inverse(projection);
+            const float tanSunRadius = std::tan(daylight.radius);
+            float frustUMin = std::numeric_limits<float>::infinity(), frustUMax = -std::numeric_limits<float>::infinity();
+            float frustVMin = std::numeric_limits<float>::infinity(), frustVMax = -std::numeric_limits<float>::infinity();
+            float frustLMin = std::numeric_limits<float>::infinity();
+            for (int ci = 0; ci < 8; ++ci) {
+                const glm::vec4 clip{ci & 1 ? 1.f : -1.f, ci & 2 ? 1.f : -1.f, ci & 4 ? (0.045f / 90.f) : 1.f, 1.f};
+                const glm::vec4 wp = invProj * clip;
+                const glm::vec3 corner = glm::vec3(wp) / wp.w;
+                frustUMin = std::min(frustUMin, glm::dot(corner, lightU));
+                frustUMax = std::max(frustUMax, glm::dot(corner, lightU));
+                frustVMin = std::min(frustVMin, glm::dot(corner, lightV));
+                frustVMax = std::max(frustVMax, glm::dot(corner, lightV));
+                frustLMin = std::min(frustLMin, glm::dot(corner, lightL));
+            }
+            const bool frustValid = std::isfinite(frustUMin) && std::isfinite(frustUMax) &&
+                                    std::isfinite(frustVMin) && std::isfinite(frustVMax) && std::isfinite(frustLMin);
+            auto inSunCorridor = [&](const glm::vec3& bLo, const glm::vec3& bHi) {
+                if (!frustValid) return true;
+                float uLo = std::numeric_limits<float>::infinity(), uHi = -std::numeric_limits<float>::infinity();
+                float vLo = std::numeric_limits<float>::infinity(), vHi = -std::numeric_limits<float>::infinity();
+                float lHi = -std::numeric_limits<float>::infinity();
+                for (int ci = 0; ci < 8; ++ci) {
+                    const glm::vec3 pt{ci & 1 ? bHi.x : bLo.x, ci & 2 ? bHi.y : bLo.y, ci & 4 ? bHi.z : bLo.z};
+                    uLo = std::min(uLo, glm::dot(pt, lightU));
+                    uHi = std::max(uHi, glm::dot(pt, lightU));
+                    vLo = std::min(vLo, glm::dot(pt, lightV));
+                    vHi = std::max(vHi, glm::dot(pt, lightV));
+                    lHi = std::max(lHi, glm::dot(pt, lightL));
+                }
+                const float conePad = std::max(0.f, lHi - frustLMin) * tanSunRadius + 0.35f;
+                return !(lHi < frustLMin - 0.1f || uHi + conePad < frustUMin || uLo - conePad > frustUMax ||
+                         vHi + conePad < frustVMin || vLo - conePad > frustVMax);
+            };
             // Coalesce multi-range draws (e.g. solid + masked ranges of one tree or character)
             // sharing a placement origin so every active moving/windy caster stays within budget.
             std::array<glm::vec3, maxShadowDirtyBoxes> boxOrigins{};
@@ -565,6 +605,7 @@ void Renderer::parameters(const Camera& camera, float dt) {
                     lo -= glm::vec3(pad);
                     hi += glm::vec3(pad);
                 }
+                if (!inSunCorridor(lo, hi)) continue;
                 const glm::vec3 origin = glm::vec3(draw.transform[3]);
                 const uint8_t kind = skinned ? 1u : (windy ? 2u : 3u);
                 uint32_t mergeIdx = UINT32_MAX;

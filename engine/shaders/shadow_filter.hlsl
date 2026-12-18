@@ -10,11 +10,33 @@ struct FilterTile {
     float H;        // saturated finite visibility, or -1 if non-finite
     float D;        // clamped blocker distance
     float z;        // linear view depth (0 if invalid/sky)
-    uint flags;     // bit 0: valid, bit 1: skinned, bit 2: unreliable
+    uint flags;     // bit 0: valid, bit 1: skinned, bit 2: unreliable, bits 4..8: cutQ (0..16)
     float3 normal;
     float3 relPos;
 };
 groupshared FilterTile filterTile[12][12];
+
+float tileCut(uint flags) {
+    return float((flags >> 4u) & 31u) * (1.0 / 16.0);
+}
+
+float neighborCut(int2 tc, uint skinMask, float centerZ, float3 centerNormal) {
+    float zTol = 0.05 * centerZ + 0.02;
+    float best = 0.0;
+    uint fL = filterTile[tc.y][tc.x - 1].flags;
+    if ((fL & 3u) == skinMask && abs(filterTile[tc.y][tc.x - 1].z - centerZ) <= zTol &&
+        dot(filterTile[tc.y][tc.x - 1].normal, centerNormal) > 0.9) best = max(best, tileCut(fL));
+    uint fR = filterTile[tc.y][tc.x + 1].flags;
+    if ((fR & 3u) == skinMask && abs(filterTile[tc.y][tc.x + 1].z - centerZ) <= zTol &&
+        dot(filterTile[tc.y][tc.x + 1].normal, centerNormal) > 0.9) best = max(best, tileCut(fR));
+    uint fU = filterTile[tc.y - 1][tc.x].flags;
+    if ((fU & 3u) == skinMask && abs(filterTile[tc.y - 1][tc.x].z - centerZ) <= zTol &&
+        dot(filterTile[tc.y - 1][tc.x].normal, centerNormal) > 0.9) best = max(best, tileCut(fU));
+    uint fD = filterTile[tc.y + 1][tc.x].flags;
+    if ((fD & 3u) == skinMask && abs(filterTile[tc.y + 1][tc.x].z - centerZ) <= zTol &&
+        dot(filterTile[tc.y + 1][tc.x].normal, centerNormal) > 0.9) best = max(best, tileCut(fD));
+    return best;
+}
 
 // Penumbra-adaptive edge-stopping spatial reconstruction driven by blocker
 // distance, receiver-plane incidence foreshortening, and residual uncertainty
@@ -36,7 +58,8 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
         t.H = hOk ? saturate(h.x) : -1.0;
         t.D = hOk ? clamp(h.w, 0.0, shadowMaxHalf) : 0.0;
         t.z = g.z;
-        t.flags = (g.valid ? 1u : 0u) | (g.skinned ? 2u : 0u) | (g.unreliable ? 4u : 0u);
+        uint cutQ = hOk ? uint(round(decodeShadowCut(h.z) * 16.0)) : 0u;
+        t.flags = (g.valid ? 1u : 0u) | (g.skinned ? 2u : 0u) | (g.unreliable ? 4u : 0u) | ((cutQ & 31u) << 4u);
         t.normal = g.normal;
         t.relPos = g.valid ? relWorldPointFromZ(q, g.z) : float3(0, 0, 0);
         filterTile[ty][tx] = t;
@@ -50,11 +73,11 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     FilterTile center = filterTile[tc.y][tc.x];
     float4 centerHist = shadowHistoryMap[pixel];
     float centerH = center.H >= 0.0 ? center.H : 1.0;
-    bool shadowCut = isFiniteF(centerHist.z) && centerHist.z < -0.25 && centerHist.z > -0.75;
+    float outCut = tileCut(center.flags);
     bool centerValid = (center.flags & 1u) != 0u;
 
     if (!centerValid || (frame.controls.y & Effect::filter) == 0 || center.H < 0.0 || !isFinite4(centerHist)) {
-        shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
+        shadowOut[pixel] = packShadowOut(centerH, outCut);
         return;
     }
 
@@ -74,11 +97,12 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
                         (hL >= 0.0 && hL < 0.005) && (hR >= 0.0 && hR < 0.005) &&
                         (hU >= 0.0 && hU < 0.005) && (hD >= 0.0 && hD < 0.005);
         if (flatLit || flatDark) {
-            shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
+            shadowOut[pixel] = packShadowOut(centerH, outCut);
             return;
         }
     }
 
+    uint skinMask = center.flags & 3u;
     float tanRho = shadowState.projInfo.z;
     float pxPerMeter = max(1.0, shadowState.projInfo.y) / max(center.z, shadowNearZ);
     float rWorld = D * tanRho;
@@ -86,7 +110,8 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
 
     // Contact shadows stay crisp; disable wide filtering when blocker is within 0.1 m.
     if (D < shadowContactMeters || rPx < 0.25) {
-        shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
+        outCut = max(outCut, neighborCut(tc, skinMask, center.z, center.normal) * 0.875);
+        shadowOut[pixel] = packShadowOut(centerH, outCut);
         return;
     }
 
@@ -99,7 +124,8 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     float sigmaPxCap = lerp(2.20, 1.75, fresh);
     float sigmaPx = min(rPx * sigmaFrac, sigmaPxCap);
     if (sigmaPx < 0.18) {
-        shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
+        outCut = max(outCut, neighborCut(tc, skinMask, center.z, center.normal) * 0.875);
+        shadowOut[pixel] = packShadowOut(centerH, outCut);
         return;
     }
 
@@ -115,7 +141,6 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     float sigmaCapWorld = sigmaPxCap / pxPerMeter;
     float tapScale = tanRho * max(sigmaFrac, 0.15);
     int radius = sigmaPx > 0.85 ? 2 : 1;
-    uint skinMask = center.flags & 3u;
     bool centerUnreliable = (center.flags & 4u) != 0u;
 
     float sum = centerH;
@@ -147,10 +172,12 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
             if (w > 1e-4) {
                 sum += tap.H * w;
                 total += w;
+                float tapCut = tileCut(tap.flags);
+                if (tapCut > 0.0 && w > 0.05) outCut = max(outCut, tapCut * saturate(w * 2.0));
             }
         }
     }
 
     float outS = saturate(sum / total);
-    shadowOut[pixel] = shadowCut ? -(1.0 + outS) : outS;
+    shadowOut[pixel] = packShadowOut(outS, outCut);
 }

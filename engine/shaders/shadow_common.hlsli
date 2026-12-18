@@ -47,6 +47,29 @@ float2 unpackShadowRaw(uint packed) {
     return float2(saturate(v), clamp(d, 0.0, shadowMaxHalf));
 }
 
+// Encode a continuous moving-shadow TAA transition strength cut in (0, 1]
+// into shadowHistory.z in (-1, -0.125]. Normal moving history uses z <= -1,
+// and stationary trusted history uses z >= 1.
+float decodeShadowCut(float n) {
+    return (isFiniteF(n) && n < 0.0 && n > -1.0) ? saturate((1.0 + n) * (1.0 / 0.875)) : 0.0;
+}
+
+float encodeShadowCutN(float cut) {
+    return cut > 0.01 ? (-1.0 + 0.875 * saturate(cut)) : -1.0;
+}
+
+float decayShadowCut(float prevCut) {
+    return prevCut > 0.93 ? 0.875 : (prevCut > 0.60 ? 0.4375 : 0.0);
+}
+
+// Pack filtered sun visibility s in [0, 1] and 16-level cut strength into R32F.
+// cut == 0 stores s directly; cut > 0 stores -(2*k + s) for integer k in 1..16.
+float packShadowOut(float s, float cut) {
+    float vis = isFiniteF(s) ? saturate(s) : 1.0;
+    float k = round(saturate(cut) * 16.0);
+    return k >= 1.0 ? -(2.0 * k + vis) : vis;
+}
+
 struct ShadowGuide {
     bool valid;
     float z;
@@ -171,9 +194,13 @@ float geometricEdgeWeight(ShadowGuide a, float3 pa, ShadowGuide b, float3 pb) {
     return geometricEdgeWeightFast(a.z, a.normal, pa, a.unreliable, b.z, b.normal, pb, b.unreliable);
 }
 
-bool receiverInDirtyCasterShadow(float3 p, float3 l, float tanRho) {
+// Returns true if any moving-caster dirty box intersects the sun ray from p
+// and brackets at least one positive blocker distance (dA or dB). Distant
+// static occluders (e.g. trees or roofs behind an idle character) whose
+// blocker distance lies outside [tEnter, tExit] are not falsely invalidated.
+bool receiverDirtyAtDistances(float3 p, float3 l, float tanRho, float dA, float dB) {
     uint count = shadowState.flags.x;
-    if (count == 0u) return false;
+    if (count == 0u || (dA <= 0.0 && dB <= 0.0)) return false;
     float3 invL = rcp(select(abs(l) > 1e-6, l, float3(1e-6, 1e-6, 1e-6)));
     [loop] for (uint i = 0u; i < count; ++i) {
         ShadowCasterBox box = shadowDirtyBoxes[i];
@@ -190,7 +217,13 @@ bool receiverInDirtyCasterShadow(float3 p, float3 l, float tanRho) {
         float3 tmax = max(t0, t1);
         float tEnter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
         float tExit = min(min(tmax.x, tmax.y), tmax.z);
-        if (tEnter <= tExit) return true;
+        if (tEnter <= tExit) {
+            float lo = max(0.0, tEnter - 0.35);
+            float hi = tExit + 0.35;
+            if ((dA > 0.0 && dA >= lo && dA <= hi) || (dB > 0.0 && dB >= lo && dB <= hi)) {
+                return true;
+            }
+        }
     }
     return false;
 }

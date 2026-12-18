@@ -65,7 +65,8 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     if (view == View::roughness) c = normalMap[p].www;
     if (view == View::shadow) {
         float s = shadowMap[p];
-        c = isfinite(s) ? saturate(s < 0 ? -(s + 1) : s) : 1;
+        float decoded = -s - 2.0 * floor(-s * 0.5);
+        c = select(isfinite(s), saturate(s < 0 ? decoded : s), 1.0);
     }
     if (view == View::indirect) c = tonemap(resolved[p].rgb);
     if (view == View::reflection) c = tonemap(filteredReflection(p, normalMap[p]));

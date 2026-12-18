@@ -60,8 +60,9 @@ float3 filteredReflection(int2 p, float4 n) {
 }
 
 // Sun visibility is temporally accumulated and filtered in its own passes
-// before lighting (ADR 0021). Negative values encode a shadow transition as -(1 + s).
+// before lighting (ADR 0021). Negative values pack a shadow transition as -(2*k + vis).
 float filteredSun(int2 p) {
     float s = shadowMap[p];
-    return select(isfinite(s), saturate(s < 0 ? -(s + 1) : s), 1.0);
+    float decoded = -s - 2.0 * floor(-s * 0.5);
+    return select(isfinite(s), saturate(s < 0 ? decoded : s), 1.0);
 }

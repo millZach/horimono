@@ -1,6 +1,7 @@
 #include "scene.hlsli"
 [[vk::binding(13)]] RaytracingAccelerationStructure scene;
 
+#ifdef TATARA_HAIR
 struct HairParamsData {
     float4x4 headTransform;
     float4x4 prevHeadTransform;
@@ -15,6 +16,7 @@ struct HairParamsData {
     uint4 cropRect;
     uint4 prevCropRect;
     uint4 allocExtents;
+    uint4 prevRenderSize;
 };
 [[vk::binding(60)]] ConstantBuffer<HairParamsData> hairParams;
 [[vk::binding(61)]] StructuredBuffer<uint> hairDomFront;
@@ -106,6 +108,7 @@ float hairProxyAlpha(uint primitive, float2 bary) {
     float tip = saturate((1.0 - uv.y) * 4.5);
     return saturate(edge * 1.35 * tip);
 }
+#endif
 
 // A per-pixel rotation of a low-discrepancy sequence distributes directions
 // across both a neighbourhood and the temporal history of a surface.
@@ -149,7 +152,10 @@ float3 rayOrigin(float3 p, float3 n, float3 toSource, float baseBias = .00125) {
 struct Hit {
     bool found;
     float distance;
-    uint instance, primitive, geometry;
+    uint instance, primitive;
+#ifdef TATARA_HAIR
+    uint geometry;
+#endif
     float2 bary;
 };
 
@@ -176,7 +182,11 @@ bool covered(uint instance, uint primitive, float2 bary) {
 // Fractional visibility query: accumulates footprint-filtered hair transmittance through
 // non-duplicate hair candidates while committing ordinary MASK and opaque blockers,
 // returning (transmittance in [0, 1], nearest attenuating blocker distance in metres).
+#ifdef TATARA_HAIR
 float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngularRadius, uint rayMask = 0x03) {
+#else
+float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngularRadius) {
+#endif
     float d2 = dot(ray.Direction, ray.Direction);
     bool valid = all(bool4(isfinite(dot(ray.Origin, ray.Origin)), d2 > 1e-12, isfinite(d2),
                            all(bool3(ray.TMin >= 0, ray.TMax >= ray.TMin, isfinite(ray.TMax)))));
@@ -184,12 +194,17 @@ float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngula
     float vis = 1.0;
     float minDist = 1e30;
     RayQuery<RAY_FLAG_NONE> q;
+#ifdef TATARA_HAIR
     q.TraceRayInline(scene, RAY_FLAG_NONE, rayMask, ray);
+#else
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+#endif
     while (q.Proceed()) {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         uint inst = q.CandidateInstanceID();
         uint prim = q.CandidatePrimitiveIndex();
         float2 bary = q.CandidateTriangleBarycentrics();
+#ifdef TATARA_HAIR
         if (inst == HAIR_PROXY_INSTANCE_ID) {
             float P = hairProxyAlpha(prim, bary);
             float atten = P * 0.92;
@@ -197,6 +212,7 @@ float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngula
             vis *= 1.0 - atten;
             continue;
         }
+#endif
         Object obj = objects[inst];
         uint first = obj.range.x + prim * 3u;
         Vertex a = vertices[indices[first]];
@@ -242,18 +258,27 @@ float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngula
 }
 #endif
 
+#ifdef TATARA_HAIR
 Hit trace(RayDesc ray, uint flags, uint rayMask = 0x03) {
+#else
+Hit trace(RayDesc ray, uint flags) {
+#endif
     float d2 = dot(ray.Direction, ray.Direction);
     bool valid = all(bool4(isfinite(dot(ray.Origin, ray.Origin)), d2 > 1e-12, isfinite(d2),
                            all(bool3(ray.TMin >= 0, ray.TMax >= ray.TMin, isfinite(ray.TMax)))));
     if (!valid) return (Hit)0;
 #ifdef TATARA_COOKED
     RayQuery<RAY_FLAG_NONE> q;
+#ifdef TATARA_HAIR
     q.TraceRayInline(scene, flags, rayMask, ray);
+#else
+    q.TraceRayInline(scene, flags, 0xff, ray);
+#endif
     // Opaque BLAS geometry commits in hardware. Only MASK triangles
     // become candidates, so transparent samples continue to the next hit.
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+#ifdef TATARA_HAIR
             uint inst = q.CandidateInstanceID();
             uint prim = q.CandidatePrimitiveIndex();
             float2 bary = q.CandidateTriangleBarycentrics();
@@ -261,11 +286,19 @@ Hit trace(RayDesc ray, uint flags, uint rayMask = 0x03) {
                          ? (hairProxyAlpha(prim, bary) >= 0.5)
                          : covered(inst, prim, bary);
             if (hitMask) q.CommitNonOpaqueTriangleHit();
+#else
+            if (covered(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+                q.CommitNonOpaqueTriangleHit();
+#endif
         }
     }
 #else
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+#ifdef TATARA_HAIR
     q.TraceRayInline(scene, flags, rayMask, ray);
+#else
+    q.TraceRayInline(scene, flags, 0xff, ray);
+#endif
     while (q.Proceed()) {}
 #endif
     Hit hit = (Hit)0;
@@ -274,12 +307,15 @@ Hit trace(RayDesc ray, uint flags, uint rayMask = 0x03) {
         hit.distance = q.CommittedRayT();
         hit.instance = q.CommittedInstanceID();
         hit.primitive = q.CommittedPrimitiveIndex();
+#ifdef TATARA_HAIR
         hit.geometry = q.CommittedGeometryIndex();
+#endif
         hit.bary = q.CommittedTriangleBarycentrics();
     }
     return hit;
 }
 
+#ifdef TATARA_HAIR
 bool occluded(float3 origin, float3 direction, float distance, uint rayMask = 0x03) {
     RayDesc ray;
     ray.Origin = origin;
@@ -288,15 +324,33 @@ bool occluded(float3 origin, float3 direction, float distance, uint rayMask = 0x
     ray.TMax = distance;
     return trace(ray, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, rayMask).found;
 }
+#else
+bool occluded(float3 origin, float3 direction, float distance) {
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = 0;
+    ray.TMax = distance;
+    return trace(ray, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).found;
+}
+#endif
 
 static const float rayLimit = 65504;
 
 // Fast binary sun visibility for secondary bounces (keeps indirect/reflection VGPRs lean).
+#ifdef TATARA_HAIR
 float visibility(float3 p, float3 n, float3 l, float3 toSource, float baseBias = .00125, uint rayMask = 0x03) {
     if ((frame.controls.y & Effect::shadows) == 0) return 1;
     if (dot(n, l) <= 0) return 0;
     return occluded(rayOrigin(p, n, toSource, baseBias), l, rayLimit, rayMask) ? 0 : 1;
 }
+#else
+float visibility(float3 p, float3 n, float3 l, float3 toSource, float baseBias = .00125) {
+    if ((frame.controls.y & Effect::shadows) == 0) return 1;
+    if (dot(n, l) <= 0) return 0;
+    return occluded(rayOrigin(p, n, toSource, baseBias), l, rayLimit) ? 0 : 1;
+}
+#endif
 
 // Rotate the representative surface in each 2x2 cell. Reconstruction uses
 // the exact same sample coordinates, including the last odd row and column.

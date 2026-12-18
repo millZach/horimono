@@ -17,6 +17,7 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
 
     float t = result.distance;
     distance = t;
+#ifdef TATARA_HAIR
     bool hitHairProxy = result.instance == HAIR_PROXY_INSTANCE_ID;
     bool skinned = isHitCharacter(result.instance);
     if (skinned) distance = -t;
@@ -33,15 +34,41 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
 #endif
     float2 domUv;
     float domZ;
-    bool useDom = hitHairProxy || inHairDomBox(hit, domUv, domZ);
-    float sun = visibility(hit, toward, frame.sun.xyz, -dir, hitHair ? .00025 : .00125, useDom ? 0x01 : 0x03);
+    bool useDom = hairDomActive() && (hitHairProxy || inHairDomBox(hit, domUv, domZ));
+    float sunBias = (hitHairProxy && !useDom) ? 0.012 : (hitHair ? .00025 : .00125);
+    float sun = visibility(hit, toward, frame.sun.xyz, -dir, sunBias, useDom ? 0x01 : 0x03);
     if (useDom) sun *= sampleHairDomFull(hit + toward * (hitHairProxy ? 0.0 : 0.0003), hitHairProxy ? 0.0004 : 0.0002).x;
     float3 diffuse = 0;
     if ((frame.controls.y & Effect::indirect) && (s.metallic < 1 || s.roughness > .32)) {
         float4 measured = previousLight(hit + previousDelta, s.normal, skinned);
         if (measured.a != 0) diffuse = measured.rgb;
-        else diffuse = traceIndirect(pixel, hit, s.normal, -dir, hitHair ? .00025 : .00125, hitHairProxy ? 0x01 : 0x03);
+        else diffuse = traceIndirect(pixel, hit, s.normal, -dir, hitHairProxy ? .00025 : .00125, hitHairProxy ? 0x01 : 0x03);
     }
+#else
+    bool skinned = false;
+#ifdef TATARA_COOKED
+    skinned = isCharacterHistory(objects[result.instance]);
+    if (skinned) distance = -t;
+#endif
+    float3 hit = ray.Origin + t * dir;
+    float lod = footprint(t, .002 + roughness*roughness*.18);
+    Surface s = hitSurface(result.instance, result.primitive, result.bary, lod, dir, previousDelta);
+    float3 toward = s.normal;
+    bool hitHair = false;
+#ifdef TATARA_COOKED
+    hitHair = isHairProfile(s.profile);
+    if ((s.transmission > 0 || hitHair) && dot(toward,frame.sun.xyz) < 0) toward = -toward;
+#else
+    if (s.transmission > 0 && dot(toward,frame.sun.xyz) < 0) toward = -toward;
+#endif
+    float sun = visibility(hit, toward, frame.sun.xyz, -dir, hitHair ? .00025 : .00125);
+    float3 diffuse = 0;
+    if ((frame.controls.y & Effect::indirect) && (s.metallic < 1 || s.roughness > .32)) {
+        float4 measured = previousLight(hit + previousDelta, s.normal, skinned);
+        if (measured.a != 0) diffuse = measured.rgb;
+        else diffuse = traceIndirect(pixel, hit, s.normal, -dir);
+    }
+#endif
     // For a mirror, separate incident radiance from the material response.
     // We can then denoise the reflected bounce without blurring a texture,
     // the direct light, a moving silhouette or the reflection of the sky.

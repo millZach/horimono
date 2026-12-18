@@ -9,6 +9,7 @@ float3 sampleHit(uint index, float2 uv, float footprint) {
 }
 #endif
 
+#ifdef TATARA_HAIR
 bool isHitCharacter(uint instance) {
 #ifdef TATARA_COOKED
     return instance == HAIR_PROXY_INSTANCE_ID || isCharacterHistory(objects[instance]);
@@ -57,6 +58,9 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
 #endif
         return s;
     }
+#else
+Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3 dir, out float3 previousDelta) {
+#endif
     Object obj = objects[instance];
     uint start = obj.range.x + 3 * primitive;
     Vertex a = vertices[indices[start]];
@@ -170,17 +174,30 @@ float emissionWeight(float3 at, float distance, uint instance) {
 
 // End the diffuse path here. A miss samples the directional environment.
 // A hit returns its emission, visible sun and any measured history.
+#ifdef TATARA_HAIR
 float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias = .00125, uint rayMask = 0x03) {
+#else
+float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias = .00125) {
+#endif
     RayDesc ray;
     ray.Origin = rayOrigin(p, n, v, baseBias);
     ray.Direction = direction;
     ray.TMin = 0;
     ray.TMax = rayLimit;
+#ifdef TATARA_HAIR
     Hit hit = trace(ray, RAY_FLAG_NONE, rayMask);
+#else
+    Hit hit = trace(ray, RAY_FLAG_NONE);
+#endif
     if (!hit.found) return skyRadiance(direction);
     float3 previousDelta;
+#ifdef TATARA_HAIR
     Surface s = hitSurface(hit.instance, hit.primitive, hit.bary,
                            footprint(hit.distance, .035), direction, previousDelta, hit.geometry);
+#else
+    Surface s = hitSurface(hit.instance, hit.primitive, hit.bary,
+                           footprint(hit.distance, .035), direction, previousDelta);
+#endif
     float3 color = s.albedo * s.emission;
 #ifdef TATARA_COOKED
     color += s.glow.rgb;
@@ -190,21 +207,25 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
     float nl = dot(s.normal, frame.sun.xyz);
     float facing = nl < 0 ? -1 : 1;
     if (dot(s.normal, direction) >= 0) return color;
+#ifdef TATARA_HAIR
     bool hitHairProxy = hit.instance == HAIR_PROXY_INSTANCE_ID;
+    bool useHairDom = hitHairProxy && hairDomActive();
 #ifdef TATARA_COOKED
     if (isHairProfile(s.profile)) {
         // Diffuse-bounce hair hits use broad albedo + gentle wrap rather than inlining full
         // 3-lobe Marschner & fractional traversal into indirectCS (saves ~0.45 ms on RTX 4060).
         if (frame.sun.w > 0) {
-            float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, .00025, hitHairProxy ? 0x01 : 0x03);
-            if (hitHairProxy) sun *= sampleHairDomFull(at, 0.0004).x;
+            float sunBias = (hitHairProxy && !useHairDom) ? 0.012 : .00025;
+            float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, sunBias, useHairDom ? 0x01 : 0x03);
+            if (useHairDom) sun *= sampleHairDomFull(at, 0.0004).x;
             color += (s.albedo + 0.015) * (sun * frame.sun.w * (0.35 / PI)) * frame.sunTint.rgb;
         }
     } else
 #endif
     if ((nl > 0 || s.transmission > 0) && frame.sun.w > 0) {
-        float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, .00125, hitHairProxy ? 0x01 : 0x03);
-        if (hitHairProxy) sun *= sampleHairDomFull(at, 0.0004).x;
+        float sunBias = (hitHairProxy && !useHairDom) ? 0.012 : .00125;
+        float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, sunBias, useHairDom ? 0x01 : 0x03);
+        if (useHairDom) sun *= sampleHairDomFull(at, 0.0004).x;
         // Integrate the solar highlight over a broad lobe on a diffuse
         // path. A point sample of polished metal can otherwise dominate
         // thousands of diffuse samples. The mirror path remains sharp.
@@ -212,6 +233,30 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
         color += brdf(s, -direction, frame.sun.xyz) * frame.sunTint.rgb * (sun * frame.sun.w);
     }
     bool skinned = isHitCharacter(hit.instance);
+#else
+#ifdef TATARA_COOKED
+    if (isHairProfile(s.profile)) {
+        // Diffuse-bounce hair hits use broad albedo + gentle wrap rather than inlining full
+        // 3-lobe Marschner & fractional traversal into indirectCS (saves ~0.45 ms on RTX 4060).
+        if (frame.sun.w > 0) {
+            float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, .00025);
+            color += (s.albedo + 0.015) * (sun * frame.sun.w * (0.35 / PI)) * frame.sunTint.rgb;
+        }
+    } else
+#endif
+    if ((nl > 0 || s.transmission > 0) && frame.sun.w > 0) {
+        float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction);
+        // Integrate the solar highlight over a broad lobe on a diffuse
+        // path. A point sample of polished metal can otherwise dominate
+        // thousands of diffuse samples. The mirror path remains sharp.
+        s.roughness = max(.5, s.roughness);
+        color += brdf(s, -direction, frame.sun.xyz) * frame.sunTint.rgb * (sun * frame.sun.w);
+    }
+    bool skinned = false;
+#ifdef TATARA_COOKED
+    skinned = isCharacterHistory(objects[hit.instance]);
+#endif
+#endif
     bool hitGlobe = false;
 #ifdef TATARA_COOKED
     hitGlobe = isEyeGlobeProfile(s.profile);
@@ -222,14 +267,22 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
 
 // Cosine sampling cancels both the receiving Lambertian 1/pi and cosine.
 // Store incident light so neighbouring samples can cross albedo changes.
+#ifdef TATARA_HAIR
 float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v, float baseBias = .00125, uint rayMask = 0x03) {
+#else
+float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v, float baseBias = .00125) {
+#endif
     // The 5x5 reconstruction footprint visits each stratum once. The
     // permutation remains bijective with two-cell spacing. Jitter each
     // sample within its stratum and rotate the whole set over time.
     uint2 bin = uint2(2*pixel.x + pixel.y, 2*pixel.x + 2*pixel.y) % 5;
     float2 xi = rotateSample((bin + sampleOffset(pixel, 2)) / 5);
     float3 direction = n * sqrt(1 - xi.x) + disk(n, xi);
+#ifdef TATARA_HAIR
     return incoming(p, n, direction, v, baseBias, rayMask);
+#else
+    return incoming(p, n, direction, v, baseBias);
+#endif
 }
 
 // Reconstruct the half-size ray samples using full-size depth and normal.

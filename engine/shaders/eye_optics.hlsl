@@ -86,12 +86,15 @@ float3 shadeEyeReflectedHit(Hit hit, float3 origin, float3 dir, uint2 pixel) {
     float t = hit.distance;
     float3 pHit = origin + t * dir;
     float3 prevDelta;
+#ifdef TATARA_HAIR
     Surface s = hitSurface(hit.instance, hit.primitive, hit.bary, footprint(t, 0.004), dir, prevDelta, hit.geometry);
     float3 toward = s.normal;
     if (s.transmission > 0 && dot(toward, frame.sun.xyz) < 0) toward = -toward;
     bool hitHairProxy = hit.instance == HAIR_PROXY_INSTANCE_ID;
-    float sun = visibility(pHit, toward, frame.sun.xyz, -dir, hitHairProxy ? .00025 : .00125, hitHairProxy ? 0x01 : 0x03);
-    if (hitHairProxy) sun *= sampleHairDomFull(pHit, 0.0004).x;
+    bool useHairDom = hitHairProxy && hairDomActive();
+    float sunBias = (hitHairProxy && !useHairDom) ? 0.012 : (hitHairProxy ? .00025 : .00125);
+    float sun = visibility(pHit, toward, frame.sun.xyz, -dir, sunBias, useHairDom ? 0x01 : 0x03);
+    if (useHairDom) sun *= sampleHairDomFull(pHit, 0.0004).x;
     bool skinned = isHitCharacter(hit.instance);
     float3 diffuse = 0;
     if (frame.controls.y & Effect::indirect) {
@@ -99,6 +102,19 @@ float3 shadeEyeReflectedHit(Hit hit, float3 origin, float3 dir, uint2 pixel) {
         if (measured.a != 0) diffuse = measured.rgb;
         else diffuse = traceIndirect(pixel, pHit, s.normal, -dir, hitHairProxy ? .00025 : .00125, hitHairProxy ? 0x01 : 0x03);
     }
+#else
+    Surface s = hitSurface(hit.instance, hit.primitive, hit.bary, footprint(t, 0.004), dir, prevDelta);
+    float3 toward = s.normal;
+    if (s.transmission > 0 && dot(toward, frame.sun.xyz) < 0) toward = -toward;
+    float sun = visibility(pHit, toward, frame.sun.xyz, -dir);
+    bool skinned = isCharacterHistory(objects[hit.instance]);
+    float3 diffuse = 0;
+    if (frame.controls.y & Effect::indirect) {
+        float4 measured = previousLight(pHit + prevDelta, s.normal, skinned, isEyeGlobeProfile(s.profile));
+        if (measured.a != 0) diffuse = measured.rgb;
+        else diffuse = traceIndirect(pixel, pHit, s.normal, -dir);
+    }
+#endif
     float3 color = frame.sunTint.rgb * frame.sun.w * sun * directResponse(s, -dir, frame.sun.xyz)
                  + s.glow.rgb + s.albedo * s.emission + indirectDiffuse(s, diffuse, -dir);
     return aerial(min(color, 12.0), dir, t);
@@ -170,7 +186,11 @@ EyeOut eyePS(EyeVaryings v) {
                 rRay.Direction = Tdir;
                 rRay.TMin = 0.0;
                 rRay.TMax = mat.aux; // 10 mm
+#ifdef TATARA_HAIR
                 Hit rHit = trace(rRay, RAY_FLAG_NONE, 0x01);
+#else
+                Hit rHit = trace(rRay, RAY_FLAG_NONE);
+#endif
                 if (rHit.found) {
                     Object obj = objects[rHit.instance];
                     uint first = obj.range.x + rHit.primitive * 3u;

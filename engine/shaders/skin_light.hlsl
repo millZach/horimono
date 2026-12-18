@@ -30,7 +30,11 @@ float3 skinBacklight(float3 P, float3 Gp, float3 Up, float roughness, float f0,
     chord.Direction = L;
     chord.TMin = tSkip;
     chord.TMax = 0.022;
+#ifdef TATARA_HAIR
     Hit hit = trace(chord, RAY_FLAG_NONE, 0x01);
+#else
+    Hit hit = trace(chord, RAY_FLAG_NONE);
+#endif
     if (!hit.found || hit.distance < 0.0002) return 0;
 
     Object obj = objects[hit.instance];
@@ -66,7 +70,11 @@ float3 skinBacklight(float3 P, float3 Gp, float3 Up, float roughness, float f0,
     probe.Direction = -Up;
     probe.TMin = 0.00005;
     probe.TMax = isHead ? 0.004 : 0.020;
+#ifdef TATARA_HAIR
     Hit hProbe = trace(probe, RAY_FLAG_NONE, 0x01);
+#else
+    Hit hProbe = trace(probe, RAY_FLAG_NONE);
+#endif
     if (!hProbe.found || hProbe.instance != hit.instance) return 0;
     uint pFirst = obj.range.x + hProbe.primitive * 3u;
     Vertex pa = vertices[indices[pFirst]];

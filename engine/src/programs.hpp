@@ -32,10 +32,10 @@ public:
     void image(Binding slot, ImageView image, uint32_t element = 0);
     void sampler(Binding slot, VkSampler sampler);
     void acceleration(VkAccelerationStructureKHR handle);
-    VkPipeline compute(const char* name);
+    VkPipeline compute(const char* name, bool hairVariant = false);
     VkPipeline graphics(const char* vs, const char* ps, std::span<const VkFormat> colors,
                         VkFormat depth = VK_FORMAT_UNDEFINED, bool overlay = false,
-                        bool depthWrite = true, bool premultiplied = false);
+                        bool depthWrite = true, bool premultiplied = false, bool hairPs = false);
     void bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) const;
     VkDescriptorSetLayout setLayout() const { return bindings; }
 

@@ -28,9 +28,12 @@ struct Module {
     VkPipelineShaderStageCreateInfo stage = vkInfo<VkPipelineShaderStageCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
 
-    Module(Gpu& gpu, VkShaderStageFlagBits kind, const char* entry, bool cooked) : device(gpu.device) {
-        auto path = executableDirectory() / "shaders" /
-                    (cooked ? "cooked" : "") / (std::string(entry) + ".spv");
+    Module(Gpu& gpu, VkShaderStageFlagBits kind, const char* entry, bool cooked, bool hair = false)
+        : device(gpu.device) {
+        auto dir = executableDirectory() / "shaders";
+        if (cooked) dir /= "cooked";
+        if (hair) dir /= "hair";
+        auto path = dir / (std::string(entry) + ".spv");
         std::ifstream file(path, std::ios::binary | std::ios::ate);
         auto length = static_cast<std::streamoff>(file.tellg());
         if (length <= 0 || length % 4 != 0) throw std::runtime_error("Missing or invalid " + path.string());
@@ -139,8 +142,8 @@ void Programs::acceleration(VkAccelerationStructureKHR handle) {
     vkUpdateDescriptorSets(gpu_.device, 1, &descriptor, 0, nullptr);
 }
 
-VkPipeline Programs::compute(const char* name) {
-    Module module(gpu_, VK_SHADER_STAGE_COMPUTE_BIT, name, cooked);
+VkPipeline Programs::compute(const char* name, bool hairVariant) {
+    Module module(gpu_, VK_SHADER_STAGE_COMPUTE_BIT, name, cooked, hairVariant);
     auto info = vkInfo<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
     info.stage = module.stage;
     info.layout = layout;
@@ -151,8 +154,9 @@ VkPipeline Programs::compute(const char* name) {
 }
 
 VkPipeline Programs::graphics(const char* vs, const char* ps, std::span<const VkFormat> colors,
-                              VkFormat depth, bool overlay, bool depthWrite, bool premultiplied) {
-    Module vertex(gpu_, VK_SHADER_STAGE_VERTEX_BIT, vs, cooked), pixel(gpu_, VK_SHADER_STAGE_FRAGMENT_BIT, ps, cooked);
+                              VkFormat depth, bool overlay, bool depthWrite, bool premultiplied, bool hairPs) {
+    Module vertex(gpu_, VK_SHADER_STAGE_VERTEX_BIT, vs, cooked),
+           pixel(gpu_, VK_SHADER_STAGE_FRAGMENT_BIT, ps, cooked, hairPs);
     VkPipelineShaderStageCreateInfo stages[]{vertex.stage, pixel.stage};
     auto input = vkInfo<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     VkVertexInputBindingDescription binding{0, sizeof(ImDrawVert), VK_VERTEX_INPUT_RATE_VERTEX};

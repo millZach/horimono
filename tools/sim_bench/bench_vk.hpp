@@ -478,6 +478,9 @@ struct BenchOptions {
     fs::path rigPath;
     uint32_t warmup = 40;
     uint32_t frames = 200;
+    uint32_t restTicks = 600;
+    float nudgeMm = 0.0f;
+    bool restOnly = false;
     std::string only = "all"; // all, strand, draw, rt, cloth, strip-hair, check-groom
 };
 

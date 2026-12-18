@@ -76,3 +76,20 @@ function(tatara_shaders target)
     add_custom_target(shaders DEPENDS ${shader_outputs})
     add_dependencies(${target} shaders)
 endfunction()
+
+target_sources(tatara PRIVATE src/cloth_sim.cpp)
+set(CLOTH_SIM_SHADERS)
+foreach(entry clothTickSetupCS clothPredictCS clothPdTriCS clothPdRhsCS clothPdFwdCS clothPdBackCS clothStrainCS clothStrainFusedCS clothHingeCS clothHingeFusedCS clothCollideCS clothProxyCS clothIntegrateCS clothTransferPosCS clothNormalTangentCS)
+    set(out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders/${entry}.spv")
+    add_custom_command(OUTPUT "${out}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/shaders"
+        COMMAND "${DIRECTX_DXC_TOOL}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout
+                -T cs_6_6 -E "${entry}" -O3 -Ges -WX -Fo "${out}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cloth_sim.hlsl"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cloth_sim.hlsl" "${DIRECTX_DXC_TOOL}"
+        VERBATIM)
+    list(APPEND CLOTH_SIM_SHADERS "${out}")
+endforeach()
+add_custom_target(cloth_sim_shaders DEPENDS ${CLOTH_SIM_SHADERS})
+add_dependencies(tatara cloth_sim_shaders)
+install(FILES ${CLOTH_SIM_SHADERS} DESTINATION shaders)

@@ -801,11 +801,11 @@ def build_outfit_body_capsules():
         dict(name="shoulder_l", a=(0.265, 1.410, -0.010), rA=0.044, b=(0.290, 1.150, -0.015), rB=0.038, joint=6, layers=COLLIDER_ALL, friction=0.35),
         dict(name="shoulder_r", a=(-0.265, 1.410, -0.010), rA=0.044, b=(-0.290, 1.150, -0.015), rB=0.038, joint=7, layers=COLLIDER_ALL, friction=0.35),
         dict(name="waist", a=(0.0, 1.045, 0.000), rA=0.122, b=(0.0, 1.220, 0.000), rB=0.130, joint=2, layers=COLLIDER_CLOTH, friction=0.38),
-        dict(name="pelvis", a=(0.0, 0.945, 0.000), rA=0.110, b=(0.0, 1.045, 0.000), rB=0.120, joint=1, layers=COLLIDER_CLOTH, friction=0.38),
-        dict(name="thigh_l", a=(0.098, 0.900, 0.000), rA=0.078, b=(0.100, 0.500, 0.005), rB=0.058, joint=8, layers=COLLIDER_CLOTH, friction=0.35),
-        dict(name="shin_l", a=(0.100, 0.500, 0.005), rA=0.056, b=(0.100, 0.140, -0.010), rB=0.042, joint=9, layers=COLLIDER_CLOTH, friction=0.35),
-        dict(name="thigh_r", a=(-0.098, 0.900, 0.000), rA=0.078, b=(-0.100, 0.500, 0.005), rB=0.058, joint=10, layers=COLLIDER_CLOTH, friction=0.35),
-        dict(name="shin_r", a=(-0.100, 0.500, 0.005), rA=0.056, b=(-0.100, 0.140, -0.010), rB=0.042, joint=11, layers=COLLIDER_CLOTH, friction=0.35),
+        dict(name="pelvis", a=(0.0, 0.945, 0.000), rA=0.108, b=(0.0, 1.045, 0.000), rB=0.118, joint=1, layers=COLLIDER_CLOTH, friction=0.38),
+        dict(name="thigh_l", a=(0.098, 0.900, 0.000), rA=0.068, b=(0.100, 0.500, 0.005), rB=0.054, joint=8, layers=COLLIDER_CLOTH, friction=0.35),
+        dict(name="shin_l", a=(0.100, 0.500, 0.005), rA=0.052, b=(0.100, 0.140, -0.010), rB=0.040, joint=9, layers=COLLIDER_CLOTH, friction=0.35),
+        dict(name="thigh_r", a=(-0.098, 0.900, 0.000), rA=0.068, b=(-0.100, 0.500, 0.005), rB=0.054, joint=10, layers=COLLIDER_CLOTH, friction=0.35),
+        dict(name="shin_r", a=(-0.100, 0.500, 0.005), rA=0.052, b=(-0.100, 0.140, -0.010), rB=0.040, joint=11, layers=COLLIDER_CLOTH, friction=0.35),
     ]
 
 
@@ -901,8 +901,8 @@ def generate_outfit_cloth():
     # Waist/hip ring: 56 columns (0=front center, 1..27=left half, 28=back center, 29..55=right half)
     # Knife pleats: 10 pleats on left (5 front cols 2..12, 5 back cols 16..26) + 10 mirrored on right (30..40, 44..54).
     waist_cols = 56
-    waist_rows = 7       # r = 0..6: y = 1.03 down to 0.81
-    leg_rows = 33        # 33 rows below crotch: y = 0.79 down to 0.28
+    waist_rows = 10      # r = 0..9: y = 1.050 down to 0.745 (authentic hakama dropped crotch for full 90-deg squat & +-50-deg stride)
+    leg_rows = 30        # 30 rows below crotch: y = 0.73 down to 0.28 (total 40 rows!)
     crotch_mid = 5       # 5 interior vertices bridging front center (0) to back center (28)
 
     def waist_pleat_offset(c):
@@ -910,7 +910,7 @@ def generate_outfit_cloth():
         # 5 back-right (30..40), 5 front-right (44..54). Odd/even alternates mountain/valley.
         for lo, hi in ((2, 12), (16, 26), (30, 40), (44, 54)):
             if lo <= c <= hi:
-                return 0.013 if ((c - lo) % 2 == 1) else -0.011
+                return 0.015 if ((c - lo) % 2 == 1) else -0.013
         return 0.0
 
     def is_waist_crease_col(c):
@@ -921,10 +921,10 @@ def generate_outfit_cloth():
 
     waist_grid = []
     for r in range(waist_rows):
-        v = r / (waist_rows - 1)  # 0 at y=1.03, 1 at y=0.81
-        y = 1.03 - 0.22 * v
-        rx = 0.188 + 0.022 * v
-        rz = 0.156 + 0.014 * v
+        v = r / (waist_rows - 1)  # 0 at y=1.050, 1 at y=0.745
+        y = 1.050 - 0.305 * v
+        rx = 0.196 + 0.036 * v
+        rz = 0.168 + 0.052 * v
         row_ids = []
         for c in range(waist_cols):
             theta = (c / waist_cols) * 2.0 * math.pi  # 0=+Z, pi/2=+X, pi=-Z, 3pi/2=-X
@@ -938,8 +938,8 @@ def generate_outfit_cloth():
                 j_l, w_l = [1, 10], [1.0 - 0.4 * v, 0.4 * v]
             else:
                 j_l, w_l = [1], [1.0]
-            max_d = 0.05 + 0.07 * v
-            idx = add_particle((px, y, pz), pinned, max_d, 0.0, 0.0, 0.0018, 0, j_l, w_l, (c / waist_cols, v * 0.29))
+            max_d = 0.30 + 0.20 * v
+            idx = add_particle((px, y, pz), pinned, max_d, 0.0, 0.0, 0.0018, 0, j_l, w_l, (c / waist_cols, v * 0.33))
             row_ids.append(idx)
         waist_grid.append(row_ids)
 
@@ -953,19 +953,19 @@ def generate_outfit_cloth():
             if is_waist_crease_col(c):
                 crease_edges.add((min(i00, i01), max(i00, i01)))
 
-    # Crotch gusset bridge at y = 0.805 (safely 30 mm below pelvis bottom 0.835 and between thighs)
+    # Crotch gusset bridge at y = 0.745 (dropped hakama crotch giving >= 30 mm back-rise slack in full 90-deg squat)
     p_front = particles[waist_grid[waist_rows - 1][0]]["pos"]
     p_back = particles[waist_grid[waist_rows - 1][28]]["pos"]
     crotch_ids = []
     for k in range(1, crotch_mid + 1):
         t = k / (crotch_mid + 1)
         pz = p_front[2] * (1.0 - t) + p_back[2] * t
-        py = 0.805 - 0.006 * math.sin(math.pi * t)
-        idx = add_particle((0.0, py, pz), False, 0.14, 0.0, 0.0, 0.0018, 0, [1], [1.0], (0.5, 0.30 + 0.02 * t))
+        py = 0.745 - 0.002 * math.sin(math.pi * t)
+        idx = add_particle((0.0, py, pz), False, 0.48, 0.0, 0.0, 0.0018, 0, [1], [1.0], (0.5, 0.33 + 0.02 * t))
         crotch_ids.append(idx)
 
-    # Left leg top ring (34 verts: ring(6, 0..28) then crotch reversed back->front)
-    # Right leg top ring (34 verts: ring(6, 28..55, 0) then crotch front->back)
+    # Left leg top ring (34 verts: ring(9, 0..28) then crotch reversed back->front)
+    # Right leg top ring (34 verts: ring(9, 28..55, 0) then crotch front->back)
     left_top = [waist_grid[waist_rows - 1][c] for c in range(0, 29)] + list(reversed(crotch_ids))
     right_top = [waist_grid[waist_rows - 1][c % waist_cols] for c in range(28, 57)] + list(crotch_ids)
     leg_cols = len(left_top)  # 34
@@ -976,19 +976,15 @@ def generate_outfit_cloth():
     ):
         leg_grid = [top_ring]
         top_pos = [particles[vi]["pos"] for vi in top_ring]
-        leg_cx = side_sign * 0.102
+        leg_cx = side_sign * 0.106
         for lr in range(1, leg_rows + 1):
-            lv = lr / leg_rows  # 0 at crotch (0.81), 1 at hem (0.28)
-            y = 0.81 - 0.53 * lv
-            blend = min(1.0, lv / 0.20)  # Smoothly settle from crotch silhouette into wide leg cylinder
+            lv = lr / leg_rows  # 0 at crotch (0.745), 1 at hem (0.280)
+            y = 0.745 - 0.465 * lv
+            blend = min(1.0, lv / 0.22)  # Smoothly settle from crotch silhouette into wide hakama leg
             row_ids = []
             for lc in range(leg_cols):
-                # Target leg cylinder position preserving continuous knife pleat ridges
                 tp = top_pos[lc]
                 if lc <= 28:
-                    # Outer/front/back arc: map lc in [0..28] smoothly around outer side of leg
-                    # Left leg: lc=0 is front (+Z), lc=14 is outer (+X), lc=28 is back (-Z).
-                    # Right leg: lc=0 is back (-Z), lc=14 is outer (-X), lc=28 is front (+Z).
                     if side_sign > 0:
                         local_ang = (lc / 28.0) * math.pi  # 0 (+Z) -> pi/2 (+X) -> pi (-Z)
                         orig_c = lc
@@ -996,17 +992,15 @@ def generate_outfit_cloth():
                         local_ang = math.pi + (lc / 28.0) * math.pi  # pi (-Z) -> 3pi/2 (-X) -> 2pi (+Z)
                         orig_c = (28 + lc) % waist_cols
                     pleat = waist_pleat_offset(orig_c) * (1.0 - 0.15 * lv)
-                    rad_x = 0.106 - 0.012 * lv + pleat
-                    rad_z = 0.140 - 0.022 * lv + pleat
-                    tx = leg_cx + rad_x * math.sin(local_ang)
+                    x_in = side_sign * (0.018 + 0.010 * lv)
+                    x_out = side_sign * (0.232 - 0.014 * lv + pleat)
+                    rad_z = 0.182 - 0.026 * lv + pleat
+                    s_ang = abs(math.sin(local_ang))
+                    tx = x_in + (x_out - x_in) * s_ang
                     tz = rad_z * math.cos(local_ang)
-                    # Keep front/back center edge clear of x=0 so left/right legs don't collide at rest
-                    if lc == 0 or lc == 28:
-                        tx = side_sign * (0.014 + 0.012 * lv)
                     px = tp[0] * (1.0 - blend) + tx * blend
                     pz = tp[2] * (1.0 - blend) + tz * blend
                 else:
-                    # Inner-thigh wall (lc = 29..33): smoothly step to inner clearance x = ±(0.014..0.028)
                     t_in = (lc - 28) / (crotch_mid + 1)
                     if side_sign > 0:
                         tz = p_back[2] * (1.0 - t_in) + p_front[2] * t_in
@@ -1016,13 +1010,20 @@ def generate_outfit_cloth():
                     tx = side_sign * (0.014 + 0.014 * lv)
                     px = tp[0] * (1.0 - blend) + tx * blend
                     pz = tp[2] * (1.0 - blend) + tz * blend
-                w_shin = max(0.0, min(1.0, (lv - 0.35) / 0.40))
-                w_hip = 1.0 - w_shin
-                max_d = 0.14 + 0.24 * lv
+                if lv < 0.30:
+                    t_blend = lv / 0.30
+                    w_pelvis = 0.60 * (1.0 - t_blend)
+                    w_hip = 1.0 - w_pelvis
+                    j_list, w_list = [1, j_hip], [w_pelvis, w_hip]
+                else:
+                    w_shin = max(0.0, min(1.0, (lv - 0.35) / 0.40))
+                    w_hip = 1.0 - w_shin
+                    j_list, w_list = [j_hip, j_shin], [w_hip, w_shin]
+                max_d = 0.44 + 0.24 * lv
                 idx = add_particle(
                     (px, y, pz), False, max_d, 0.0, 0.0, 0.0018, 0,
-                    [j_hip, j_shin], [w_hip, w_shin],
-                    (lc / leg_cols, 0.30 + 0.70 * lv),
+                    j_list, w_list,
+                    (lc / leg_cols, 0.33 + 0.67 * lv),
                 )
                 row_ids.append(idx)
             leg_grid.append(row_ids)
@@ -1046,10 +1047,10 @@ def generate_outfit_cloth():
 
     gi_upper = []
     for r in range(gi_upper_rows):
-        v = r / (gi_upper_rows - 1)  # 0 = shoulder (1.46), 1 = sash waist (1.035)
-        y = 1.46 - 0.425 * v
-        rx = 0.195 + 0.025 * v
-        rz = 0.172 + 0.022 * v
+        v = r / (gi_upper_rows - 1)  # 0 = shoulder (1.46), 1 = sash waist (1.055)
+        y = 1.46 - 0.405 * v
+        rx = 0.200 + 0.032 * v
+        rz = 0.178 + 0.030 * v
         row_ids = []
         for c in range(gi_cols):
             theta = (c / gi_cols) * 2.0 * math.pi  # 0=+Z, pi/2=+X, pi=-Z, 3pi/2=-X
@@ -1057,7 +1058,7 @@ def generate_outfit_cloth():
             pz = rz * math.cos(theta)
             pinned = (r <= 1) or (r >= gi_upper_rows - 2)
             j_idx = 3 if v < 0.45 else (2 if v < 0.85 else 1)
-            max_d = 0.035
+            max_d = 0.045
             idx = add_particle((px, y, pz), pinned, max_d, 0.0, 0.0, 0.0022, 1, [j_idx], [1.0], (c / gi_cols, v * 0.55))
             row_ids.append(idx)
         gi_upper.append(row_ids)
@@ -1077,16 +1078,16 @@ def generate_outfit_cloth():
     for panel_cols in (front_cols, back_cols):
         panel_grid = [[gi_upper[gi_upper_rows - 1][c] for c in panel_cols]]
         for lr in range(1, gi_lower_rows + 1):
-            lv = lr / gi_lower_rows  # 0 at 1.035, 1 at 0.75
-            y = 1.035 - 0.285 * lv
-            rx = 0.220 + 0.028 * lv
-            rz = 0.194 + 0.030 * lv
+            lv = lr / gi_lower_rows  # 0 at 1.055, 1 at 0.760
+            y = 1.055 - 0.295 * lv
+            rx = 0.232 + 0.048 * lv
+            rz = 0.208 + 0.062 * lv
             row_ids = []
             for ci, c in enumerate(panel_cols):
                 theta = (c / gi_cols) * 2.0 * math.pi
                 px = rx * math.sin(theta)
                 pz = rz * math.cos(theta)
-                max_d = 0.06 + 0.24 * lv
+                max_d = 0.22 + 0.35 * lv
                 idx = add_particle(
                     (px, y, pz), False, max_d, 0.0, 0.0, 0.0022, 1,
                     [1], [1.0], (ci / (len(panel_cols) - 1), 0.55 + 0.45 * lv),
@@ -1105,15 +1106,15 @@ def generate_outfit_cloth():
     sash_cols, sash_rows = 6, 18
     sash_grid = []
     for r in range(sash_rows):
-        v = r / (sash_rows - 1)  # 0 at waist knot (1.02), 1 at sash tip (0.74)
-        y = 1.02 - 0.28 * v
+        v = r / (sash_rows - 1)  # 0 at waist knot (1.045), 1 at sash tip (0.765)
+        y = 1.045 - 0.280 * v
         row_ids = []
         for c in range(sash_cols):
             u = c / (sash_cols - 1)
             px = -0.020 + (u - 0.5) * 0.068
-            pz = 0.236 + 0.014 * v + 0.004 * math.sin(2.5 * v)
+            pz = 0.246 + 0.058 * v + 0.004 * math.sin(2.5 * v)
             pinned = (r == 0)
-            max_d = 0.36 * v
+            max_d = 0.45 * v
             idx = add_particle((px, y, pz), pinned, max_d, 0.0, 0.0, 0.0024, 2, [1], [1.0], (u, v))
             row_ids.append(idx)
         sash_grid.append(row_ids)

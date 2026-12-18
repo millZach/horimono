@@ -17,7 +17,7 @@ Skinned hair cards sit as a rigid helmet when a character runs, jumps or turns q
   1. **Attachment-frame prediction and gravity precompensation:** Computes relative inertial acceleration from consecutive head transforms (`beta * R_{n+1}^T D_i / h^2`), rotates velocity by `Q = R_{n+1}^T R_{n-1}`, applies exponential damping (`zeta = 0.30`), wind drag from `WindField` (sampled once per tick at the head, subtracting world velocity), race-free sparse clump volume repulsion reading an immutable previous-tick guide position buffer (`prevSimPos`), and acceleration/velocity caps (`A = 90 m/s²`, `V = 1.0 m/s`). Gravity is applied as `R_{n+1}^T g - g_bind`, so at upright bind pose net gravity is zero and the artist-sculpted hairstyle holds equilibrium without sag while head tilt, acceleration and wind drive natural swing.
   2. **Global shape pull:** One compliant XPBD projection `p_i <- r_i + (p_i - r_i)/(1 + h^2 omega_i^2)` with region-tuned frequencies (loose crown `7–12 Hz`, brush `9 -> 3 Hz`, cheek/brow curls `4–7 Hz`, fine wisps `3–5 Hz`).
   3. **Signed local rest curvature:** Reconstructs predicted Bishop frames in shared memory and runs one 3-color Gauss-Seidel XPBD sweep (`i mod 3`) preserving `b*_i`, holding sculpted waves and S-curls without rotational rod inertia.
-  4. **Inextensible Dynamic Follow-the-Leader (DFTL), tie reach annulus & contact:** Sweeps root to tip restoring exact rest edge lengths (`max edge strain = 5 × 10^-6` measured under 720°/s oscillation) while projecting edge directions against the 6 head/neck/shoulder separating planes without breaking length, followed by DFTL velocity history correction (`s_d = 0.8`). For doubly-pinned crown guides (`groomPinnedAtTie`), every interior DFTL step clamps the next vertex inside the exact polygon-inequality reach annulus `[remMin, remMax]` of the remaining edges toward the tie pin so the chain reaches the tie cleanly without breaking the final edge length; brush/tail roots keep their authored cross-sectional offsets inside the tie with an exit-tangent constraint.
+  4. **Inextensible Dynamic Follow-the-Leader (DFTL), tie reach annulus & contact:** Sweeps root to tip restoring exact rest edge lengths (`max edge strain = 5 × 10^-6` measured under 720°/s oscillation) while projecting edge directions against the 6 head/neck/shoulder separating planes without breaking length, followed by DFTL velocity history correction (`s_d = 0.8`). Doubly-pinned crown guides (`groomPinnedAtTie`) do not take this sweep: they use the bounded-strain rest-frame solve described under "Changed on 2026-12-17" below, which replaced the reach annulus first written here. Brush/tail roots keep their authored cross-sectional offsets inside the tie with an exit-tangent constraint.
 - **Volume preservation:** Sparse 4-neighbor clump repulsion evaluated once per 60 Hz tick from immutable `prevSimPos` (`eta = 0.90`, `f_v = 6 Hz`, zero rest force, zero data races, zero global atomics).
 - **Follower reconstruction:** A separate compute dispatch (`strandExpandCS`) reconstructs render-strand points from deformed guide positions (interpolated by display `alpha` on zero-tick frames) and final Bishop frames (`0.138 ms` for 50k × 16, `0.056 ms` for 20k × 16).
 - **Teleport and CPU reference:** Teleports, animation cuts and LOD reactivations reset positions, velocities and attachment transforms through `FixedStepDriver`. A deterministic CPU reference implementation of the same substep runs in CI unit tests to verify rest drift `< 0.5 mm`, edge strain `< 0.1%`, finite state, two-ended tie preservation, and replay stability without a GPU.
@@ -79,6 +79,31 @@ Tatara's `--render-scale auto` caps internal render pixels at `2.07 Mpx` (`1920 
 - **TressFX alternating distance projection without DFTL:** Finite iterative distance constraints permit visible stretching under 1200°/s head turns, whereas one DFTL sweep with tie reach annulus holds edge strain under `10^-5`.
 - **Uncompensated gravity:** A 3–8 Hz shape spring sags `3.9–27.6 mm` at rest (verified numerically at `6.6–7.1 mm` on 120 mm locks), destroying the matched hairstyle silhouette.
 - **Writing hair into Tatara's opaque depth/TAA history:** Corrupts opaque signed-depth disocclusion and smears face silhouettes behind loose wisps.
+
+## Changed on 2026-12-17: strands pinned at both ends
+
+The reach annulus first chosen for crown guides pinned at root and tie is withdrawn. Building the production solver showed it is unstable at rest and cannot respect the skull:
+
+- At the second-to-last vertex the two-edge reach circle has gain `1 / sqrt(1 - (u . v)^2)` (`41.5` and `45.4` on two benchmark guides). With the bend sweep and velocity memory the linearized substep had spectral radius `3.4` to `8.5` at rest on 23 of 24 crown guides. The quiet seen in the stage 0 benchmark came from 32-bit rounding staying inside a `1e-6` cosine dead zone.
+- On the jump's descent the forward-only sweep spent the arc-length slack upstream before reaching the skull, which collapsed the reach circle onto the straight chord through the head (`7.5 mm` inside).
+
+Guides with a pinned last point (`invMass[n-1] <= 0`) now take one closed-form step per substep in place of the follow-the-leader sweep. Free-tip strands (brush tail, wisps) are unchanged.
+
+1. Predict each vertex as an offset from its authored rest position: `u_i = g_i ((x_i - r_i) + h exp(-2 zeta (0.75 omega_0) h) Q v_i + h^2 a_i)`.
+2. One simultaneous, one-third relaxed Jacobi sweep of the signed rest-frame bend term, with the cooked compliance unchanged.
+3. Project along the rest tangents with a factorization of `M = J J^T + 1e-5 I` computed once per guide in 64-bit at load.
+4. Scale the whole guide's offset by one scalar `s <= 1`, chosen so that every edge, the tie edge included, keeps strain within `0.085%` and every free vertex stays outside every live collider's support plane.
+5. Publish `v_i = (x'_i - x_i) / h` with one speed cap for the guide.
+
+Measured on the generated benchmark groom: worst spectral radius `0.943` over all 1,800 crown guides, rest drift `0.002 mm` over 600 ticks, no vertex inside a collider in any of the four named motions, CPU and GPU agreeing to `0.0014 mm`, and a strand solve of `0.295 ms` mean and `0.319 ms` at the 99th percentile on a clean RTX 4060, against `0.319 ms` before.
+
+What this costs and assumes:
+
+- **Tied crown hair barely moves.** Its excursion in the head frame is about `1.4` to `2.2 mm`. That suits hair pulled to a tie. A style whose crown hair is gathered loosely would need a different method, because one tight edge or one close collider holds the whole guide back.
+- **The tie is rigid in the head frame.** The solve assumes the tie pin does not move against the head joint. A rig that moves `tieJoint` on its own needs a moving pin and a reference curve that is feasible for that pose. The exporter and cooker should refuse such a groom until that exists.
+- **Contact is certified at guide vertices, not along edges.** A long edge can graze a collider between two clear vertices. Guides are resampled to even arc length; the real groom's 10 to 12 mm segments must be checked the same way.
+
+The speed and acceleration caps stay at `V = 1.0 m/s` and `A = 90 m/s^2`. Beside each other, the fast head turn at these caps trails the tail `137 mm` (`53` degrees) and settles in about a second with two swings; at `2.5 m/s` and `180 m/s^2` the wisps flare nearly level and take a third swing. `HairSimConfig::velCap` and `accelCap` stay exposed for the real groom.
 
 ## Unknowns
 

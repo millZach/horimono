@@ -120,6 +120,7 @@ bool waitForIdleGpu(tatara::Gpu& gpu, int selfPid, int maxWaitSeconds) {
 
 namespace bench {
 nlohmann::json runHairStripSuite(Gpu& gpu, const BenchOptions& opt);
+nlohmann::json runHairRenderSuite(Gpu& gpu, const BenchOptions& opt, const std::string& mode);
 } // namespace bench
 
 int main(int argc, char** argv) {
@@ -222,6 +223,10 @@ int main(int argc, char** argv) {
         if (all || opt.only == "rt")     runSuite("hair_rt",      [&] { return bench::runHairRtBench(gpu, opt); });
         if (all || opt.only == "cloth")  runSuite("cloth_solve",  [&] { return bench::runClothSolveBench(gpu, opt); });
         if (opt.only == "strip-hair")    runSuite("strip_hair",   [&] { return bench::runHairStripSuite(gpu, opt); });
+        if (opt.only == "strip-hair-render")          runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "all"); });
+        if (opt.only == "strip-hair-render-validate") runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "validate"); });
+        if (opt.only == "strip-hair-render-views")    runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "views"); });
+        if (opt.only == "strip-hair-render-cost")     runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "cost"); });
 
         uint64_t benchPeak = gpu.peakLocalBytes > guardBytes ? (gpu.peakLocalBytes - guardBytes) : gpu.peakLocalBytes;
         vramHoldGuard.reset();

@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VCPKG = ROOT / ".vcpkg"
@@ -79,13 +80,18 @@ def yard_golden_views():
     return entries
 
 
+def is_public_repo_root(path: Path) -> bool:
+    return ((path / "engine" / "include" / "tatara" / "application.hpp").is_file()
+            and (path / "tools" / "build.py").is_file())
+
+
 def ensure_outside_public_repo(path: Path):
     resolved = path.resolve()
-    try:
-        resolved.relative_to(ROOT.resolve())
-    except ValueError:
-        return resolved
-    sys.exit(f"Refusing to write private yard goldens inside the public repo: {resolved}")
+    root_resolved = ROOT.resolve()
+    for candidate in (resolved, *resolved.parents):
+        if candidate == root_resolved or is_public_repo_root(candidate):
+            sys.exit(f"Refusing to write private yard goldens inside the public repo: {resolved}")
+    return resolved
 
 
 def write_yard_goldens(build, art: Path, env):
@@ -93,18 +99,59 @@ def write_yard_goldens(build, art: Path, env):
     cooked = art / "cooked" / "yard.scene"
     if not cooked.is_file():
         sys.exit(f"Missing cooked yard at {cooked}. Run tatara-cook first.")
-    dest.mkdir(parents=True, exist_ok=True)
     exe = build / "bin" / ("horimono" + SUFFIX)
     compare = build / "bin" / ("compare_frames" + SUFFIX)
-    for name, cam, hour, flags in yard_golden_views():
-        target = dest / f"{name}.png"
-        run(exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
-            "--validate", "--size", "960x540", "--frames", "64", "--capture", target,
-            env=env, timeout=180)
-        if flags:
-            # Verify night brightness floor immediately when recording goldens.
-            run(compare, target, target, *flags, env=env, timeout=60)
-    print(f"Wrote {len(yard_golden_views())} yard goldens to {dest}", flush=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp.", dir=dest.parent))
+    views = yard_golden_views()
+    failed = []
+    try:
+        for name, cam, hour, flags in views:
+            target = stage / f"{name}.png"
+            cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
+                   "--validate", "--size", "960x540", "--frames", "64", "--capture", target]
+            print("+", *cmd, flush=True)
+            cap = subprocess.run(cmd, cwd=ROOT, env=env, timeout=180)
+            if cap.returncode != 0 or not target.is_file():
+                print(f"FAIL {name} (capture exited {cap.returncode})", flush=True)
+                failed.append(name)
+                continue
+            if flags:
+                # Verify night brightness floor without modifying existing goldens.
+                cmp_cmd = [compare, target, target, *flags]
+                print("+", *cmp_cmd, flush=True)
+                cmp = subprocess.run(cmp_cmd, cwd=ROOT, env=env, timeout=60)
+                if cmp.returncode != 0:
+                    failed.append(name)
+            else:
+                print(f"PASS {target} (captured)", flush=True)
+        if failed:
+            if failed == ["yard-night"]:
+                print("No yard goldens written: yard-night failed the 40/255 night brightness floor "
+                      "(no yard golden is recorded until night eye-adaptation pictures are reviewed); "
+                      "existing goldens left untouched.", flush=True)
+            else:
+                print(f"No yard goldens written; failed views: {', '.join(failed)}; "
+                      "existing goldens left untouched.", flush=True)
+            sys.exit(1)
+        backup = None
+        if dest.exists():
+            backup = dest.parent / f".{dest.name}.old.{os.getpid()}"
+            if backup.exists():
+                shutil.rmtree(backup)
+            dest.rename(backup)
+        try:
+            stage.rename(dest)
+        except OSError:
+            if backup is not None and backup.exists() and not dest.exists():
+                backup.rename(dest)
+            raise
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        print(f"Wrote {len(views)} yard goldens to {dest}", flush=True)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def check_yard_goldens(build, art: Path, env, explicit_art: bool):
@@ -123,15 +170,33 @@ def check_yard_goldens(build, art: Path, env, explicit_art: bool):
     compare = build / "bin" / ("compare_frames" + SUFFIX)
     out = build / "frames" / "yard"
     out.mkdir(parents=True, exist_ok=True)
+    failed = []
     for name, cam, hour, flags in yard_golden_views():
         golden = goldens / f"{name}.png"
         if not golden.is_file():
-            sys.exit(f"Missing yard golden: {golden}")
+            print(f"FAIL {name}: missing golden {golden}", flush=True)
+            failed.append(name)
+            continue
         actual = out / f"{name}.png"
-        run(exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
-            "--validate", "--size", "960x540", "--frames", "64", "--capture", actual,
-            env=env, timeout=180)
-        run(compare, golden, actual, *flags, env=env, timeout=60)
+        cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
+               "--validate", "--size", "960x540", "--frames", "64", "--capture", actual]
+        print("+", *cmd, flush=True)
+        cap = subprocess.run(cmd, cwd=ROOT, env=env, timeout=180)
+        if cap.returncode != 0 or not actual.is_file():
+            print(f"FAIL {name} (capture exited {cap.returncode})", flush=True)
+            failed.append(name)
+            continue
+        cmp_cmd = [compare, golden, actual, *flags]
+        print("+", *cmp_cmd, flush=True)
+        cmp = subprocess.run(cmp_cmd, cwd=ROOT, env=env, timeout=60)
+        if cmp.returncode != 0:
+            failed.append(name)
+    if failed:
+        if failed == ["yard-night"]:
+            print("Yard frame-check failed on yard-night only (below the 40/255 night brightness floor; "
+                  "no yard golden is recorded until night eye-adaptation pictures are reviewed).", flush=True)
+            sys.exit(1)
+        sys.exit("Yard frame-check failed for: " + ", ".join(failed))
 
 
 def check_frames(build, env, art=None, explicit_art=False):

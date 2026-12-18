@@ -1,12 +1,15 @@
+#include "cloth_checks.hpp"
 #include "cloth_sim.hpp"
 #include <doctest/doctest.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <vector>
 
 using namespace tatara;
@@ -19,18 +22,18 @@ struct ScriptedWind final : WindField {
     glm::vec3 velocity{};
     float density = 1.225f;
     bool gustMode = false;
-    float gustStart = 0.2f;
-    float gustDuration = 2.0f;
+    float gustStart = 0.30f;
+    float gustDuration = 2.00f;
     float gustPeak = 6.0f;
     mutable uint32_t queries{};
 
     WindSample sample(glm::vec3 worldPos, float seconds) const override {
         ++queries;
         if (!gustMode) return {velocity, density};
-        const float t = seconds - gustStart - worldPos.x * 0.08f;
+        const float t = seconds - gustStart - worldPos.x * 0.06f;
         if (t <= 0.f || t >= gustDuration) return {{0.f, 0.f, 0.f}, density};
         const float env = 0.5f * (1.f - std::cos(2.f * kPi * t / gustDuration));
-        return {{gustPeak * 0.45f * env, 0.f, -gustPeak * 0.89f * env}, density};
+        return {{gustPeak * 0.42f * env, 0.f, -gustPeak * 0.907f * env}, density};
     }
 };
 
@@ -495,105 +498,289 @@ std::vector<glm::mat4> poseMiniLeg(float pelvisDrop, float pelvisTiltRad, float 
     return {mPelvis, mThigh, mShin, mPelvis};
 }
 
-struct ClothMetrics {
-    float maxWarpStrain{};
-    float maxWeftStrain{};
-    float maxCapsulePen{};
-    float maxCreaseDriftDeg{};
-    uint32_t flippedCreases{};
-    float minLayer1Over0{1e9f};
-    float minLayer2Over1{1e9f};
+struct TestMotionPose {
+    glm::mat4 root{1.f};
+    std::vector<glm::mat4> joints;
 };
 
-ClothMetrics measureClothState(const ClothCpuSolver& solver, const ClothAsset& asset) {
-    ClothMetrics m{};
-    const auto pos = solver.positions();
+enum class TestMotionKind { still, gust, deepSquat, jumpLanding, runStartStop };
 
-    // 1. Warp & weft strain across all triangles.
-    for (const auto& tri : asset.triangles) {
-        const auto ev = evaluateClothStrain(tri, pos[tri.indices[0]], pos[tri.indices[1]], pos[tri.indices[2]]);
-        m.maxWarpStrain = std::max(m.maxWarpStrain, std::abs(ev.warpC));
-        m.maxWeftStrain = std::max(m.maxWeftStrain, std::abs(ev.weftC));
+TestMotionPose evalTestMotionPose(TestMotionKind kind, uint32_t tick) {
+    const float t = static_cast<float>(tick) / 60.f;
+    switch (kind) {
+    case TestMotionKind::deepSquat: {
+        // 0.0-0.2 s stand; 0.2-0.7 s down to thighs 90 deg; 0.7-1.7 s hold 1.0 s; 1.7-2.2 s up; 2.2-2.8 s settle.
+        float k = 0.f;
+        if (t >= 0.20f && t < 0.70f) k = 0.5f * (1.f - std::cos(kPi * (t - 0.20f) / 0.50f));
+        else if (t >= 0.70f && t < 1.70f) k = 1.f;
+        else if (t >= 1.70f && t < 2.20f) k = 0.5f * (1.f + std::cos(kPi * (t - 1.70f) / 0.50f));
+        return {glm::mat4(1.f),
+                poseMiniLeg(0.36f * k, (20.f * kPi / 180.f) * k, (90.f * kPi / 180.f) * k, (92.f * kPi / 180.f) * k)};
     }
-
-    // 2. Capsule penetration (particle inside actual capsule surface, margin = 0).
-    for (uint32_t i = 0; i < asset.particles.size(); ++i) {
-        if (asset.particles[i].invMass <= 0.f) continue;
-        for (const auto& cap : solver.worldCapsules()) {
-            bool hit = false;
-            const glm::vec3 pushed = projectTaperedCapsule(pos[i], cap, 0.f, &hit);
-            if (hit) m.maxCapsulePen = std::max(m.maxCapsulePen, glm::length(pushed - pos[i]));
+    case TestMotionKind::jumpLanding: {
+        // 0.0-0.2 s stand; 0.2-0.5 s crouch; 0.5-0.65 s launch; 0.65-1.25 s 0.6 s flight; 1.25-1.45 s land; 1.45-2.2 s settle.
+        float rootY = 0.f, drop = 0.f, thigh = 0.f, knee = 0.f, pitch = 0.f;
+        if (t >= 0.20f && t < 0.50f) {
+            const float k = 0.5f * (1.f - std::cos(kPi * (t - 0.20f) / 0.30f));
+            drop = 0.20f * k; thigh = 0.85f * k; knee = 1.05f * k; pitch = 0.22f * k;
+        } else if (t >= 0.50f && t < 0.65f) {
+            const float k = 1.f - (t - 0.50f) / 0.15f;
+            drop = 0.20f * k; thigh = 0.85f * k; knee = 1.05f * k; pitch = 0.22f * k;
+        } else if (t >= 0.65f && t < 1.25f) {
+            const float tf = t - 0.65f;
+            const float v0 = 0.5f * 9.81f * 0.60f;
+            rootY = std::max(0.f, v0 * tf - 0.5f * 9.81f * tf * tf);
+            const float tuck = std::sin(kPi * tf / 0.60f);
+            thigh = 0.45f * tuck; knee = 0.70f * tuck; pitch = 0.08f * tuck;
+        } else if (t >= 1.25f && t < 1.45f) {
+            const float k = std::sin(kPi * (t - 1.25f) / 0.20f);
+            drop = 0.14f * k; thigh = 0.62f * k; knee = 0.78f * k; pitch = 0.15f * k;
         }
+        return {glm::translate(glm::mat4(1.f), {0.f, rootY, 0.f}), poseMiniLeg(drop, pitch, thigh, knee)};
     }
-
-    // 3. Pressed crease angles and mountain/valley sign preservation.
-    for (const auto& hng : asset.hinges) {
-        if ((hng.flags & clothPressedCrease) == 0u) continue;
-        const auto ev = evaluateClothHinge(hng, pos[hng.a], pos[hng.b], pos[hng.c], pos[hng.d]);
-        if (!ev.valid) continue;
-        m.maxCreaseDriftDeg = std::max(m.maxCreaseDriftDeg, std::abs(ev.C) * (180.f / kPi));
-        if (std::abs(hng.restAngle) > 0.1f && (ev.phi * hng.restAngle) <= 0.f) ++m.flippedCreases;
+    case TestMotionKind::runStartStop: {
+        // 0.0-0.3 s stand; 0.3-2.3 s sprint 4.2 m/s (thigh +-50 deg @ 3 steps/s); 2.3-2.65 s stop; 2.65-3.5 s settle.
+        float amp = 0.f, runT = 0.f;
+        if (t >= 0.30f && t < 2.30f) {
+            runT = t - 0.30f;
+            amp = std::min(1.f, runT / 0.25f);
+        } else if (t >= 2.30f && t < 2.65f) {
+            runT = t - 0.30f;
+            amp = 0.5f * (1.f + std::cos(kPi * (t - 2.30f) / 0.35f));
+        }
+        float rootZ = 0.f;
+        if (t > 0.30f) {
+            const float u1 = std::min(t - 0.30f, 0.25f);
+            rootZ += 0.5f * 4.2f * (u1 * u1 / 0.25f);
+            if (t > 0.55f) rootZ += 4.2f * std::min(t - 0.55f, 1.75f);
+            if (t > 2.30f) {
+                const float u2 = std::min(t - 2.30f, 0.35f);
+                rootZ += 4.2f * (0.5f * u2 + 0.5f * (0.35f / kPi) * std::sin(kPi * u2 / 0.35f));
+            }
+        }
+        const float ph = 2.f * kPi * 1.5f * runT;
+        const float thigh = (50.f * kPi / 180.f) * amp * std::sin(ph);
+        const float knee = (62.f * kPi / 180.f) * amp * std::max(0.f, -std::sin(ph) * 0.75f + 0.35f);
+        const float bob = 0.025f * amp * (1.f - std::cos(2.f * ph));
+        return {glm::translate(glm::mat4(1.f), {0.f, 0.f, rootZ}), poseMiniLeg(bob, 0.12f * amp, thigh, knee)};
     }
-
-    // 4. Exact layer order via Bærentzen-Aanæs pseudonormal signed distance over inner surface.
-    std::vector<glm::vec3> faceN(asset.triangles.size());
-    std::map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>> edgeTris;
-    std::vector<glm::vec3> vNrm(asset.particles.size(), glm::vec3(0.f));
-    for (uint32_t ti = 0; ti < asset.triangles.size(); ++ti) {
-        const auto& tr = asset.triangles[ti];
-        const glm::vec3 p0 = pos[tr.indices[0]], p1 = pos[tr.indices[1]], p2 = pos[tr.indices[2]];
-        const glm::vec3 fn = glm::cross(p1 - p0, p2 - p0);
-        faceN[ti] = safeNorm(fn);
-        for (int k = 0; k < 3; ++k) {
-            const uint32_t a = tr.indices[k], b = tr.indices[(k + 1) % 3], c = tr.indices[(k + 2) % 3];
-            edgeTris[{std::min(a, b), std::max(a, b)}].push_back(ti);
-            const float ang = std::acos(std::clamp(glm::dot(safeNorm(pos[b] - pos[a]), safeNorm(pos[c] - pos[a])), -1.f, 1.f));
-            vNrm[a] += faceN[ti] * ang;
-        }
+    case TestMotionKind::still:
+    case TestMotionKind::gust:
+    default:
+        return {glm::mat4(1.f), poseMiniLeg(0.f, 0.f, 0.f, 0.f)};
     }
-    for (auto& n : vNrm) n = safeNorm(n);
+}
 
-    auto signedDistToLayer = [&](glm::vec3 p, uint32_t targetLayer) -> float {
-        float bestD2 = 1e30f;
-        uint32_t bestTi = UINT32_MAX;
-        glm::vec3 bestQ{};
-        float bestB1 = 0.f, bestB2 = 0.f;
-        for (uint32_t ti = 0; ti < asset.triangles.size(); ++ti) {
-            const auto& tr = asset.triangles[ti];
-            if (asset.particles[tr.indices[0]].layer != targetLayer) continue;
-            glm::vec3 q{};
-            float b1 = 0.f, b2 = 0.f;
-            closestOnTri(p, pos[tr.indices[0]], pos[tr.indices[1]], pos[tr.indices[2]], q, b1, b2);
-            const float d2 = glm::dot(p - q, p - q);
-            if (d2 < bestD2) { bestD2 = d2; bestTi = ti; bestQ = q; bestB1 = b1; bestB2 = b2; }
-        }
-        if (bestTi == UINT32_MAX) return 1.f;
-        const auto& tr = asset.triangles[bestTi];
-        const float b0 = 1.f - bestB1 - bestB2;
-        constexpr float eps = 1e-4f;
-        glm::vec3 n = faceN[bestTi];
-        if (b0 <= eps && bestB1 <= eps) n = vNrm[tr.indices[2]];
-        else if (bestB1 <= eps && bestB2 <= eps) n = vNrm[tr.indices[0]];
-        else if (bestB2 <= eps && b0 <= eps) n = vNrm[tr.indices[1]];
-        else if (b0 <= eps || bestB1 <= eps || bestB2 <= eps) {
-            const uint32_t eA = (bestB2 <= eps) ? tr.indices[0] : ((b0 <= eps) ? tr.indices[1] : tr.indices[2]);
-            const uint32_t eB = (bestB2 <= eps) ? tr.indices[1] : ((b0 <= eps) ? tr.indices[2] : tr.indices[0]);
-            glm::vec3 ns{0.f};
-            for (uint32_t ati : edgeTris[{std::min(eA, eB), std::max(eA, eB)}]) ns += faceN[ati];
-            n = safeNorm(ns, faceN[bestTi]);
-        }
-        return glm::dot(p - bestQ, n);
-    };
+struct MotionRunResult {
+    ClothMotionAuditState audit;
+    float firstTickMaxMm{};
+    uint32_t firstTickWorstVert{};
+    float maxDriftAfter2sMm{};
+    uint32_t worstDriftVert{};
+    uint32_t worstDriftTick{};
+    float maxSettleDistMm{};
+    float meanSettleDistMm{};
+    uint32_t windQueries{};
+};
 
-    for (uint32_t i = 0; i < asset.particles.size(); ++i) {
-        if (asset.particles[i].invMass <= 0.f) continue;
-        if (asset.particles[i].layer == 1u) {
-            m.minLayer1Over0 = std::min(m.minLayer1Over0, signedDistToLayer(pos[i], 0u));
-        } else if (asset.particles[i].layer == 2u) {
-            m.minLayer2Over1 = std::min(m.minLayer2Over1, signedDistToLayer(pos[i], 1u));
+MotionRunResult runAuditedMotion(const char* name, TestMotionKind kind, uint32_t totalTicks,
+                                 bool gustWind, bool allowContactExemption,
+                                 uint32_t peakTransferTick, bool measureSettling) {
+    auto g = buildLayeredPleatedGarment();
+    const ClothAuditTopology topo = buildClothAuditTopology(g.asset, g.restRenderVerts, g.renderIndices);
+    REQUIRE(!topo.panelPaths.empty());
+
+    ClothSimConfig cfg{};
+    ClothCpuSolver solver(g.asset, g.renderIndices, cfg);
+    ScriptedWind wind;
+    wind.gustMode = gustWind;
+
+    const uint32_t clothVertCount = static_cast<uint32_t>(g.restRenderVerts.size());
+    std::vector<Vertex> verts = g.restRenderVerts;
+    std::vector<glm::vec4> prevPos(clothVertCount, glm::vec4(0.f));
+
+    constexpr float dt = 1.f / 60.f;
+    TestMotionPose pPrev = evalTestMotionPose(kind, 0u);
+    SimPose spInit{pPrev.root, pPrev.joints, pPrev.joints, 0u, 0.f};
+    solver.reset(spInit);
+
+    MotionRunResult out{};
+    out.audit.allowContactExemption = allowContactExemption;
+
+    // Seed tick 0 rest state so tick-1 turnovers and contact-adjacent history are tracked consistently.
+    (void)evaluateClothTick(g.asset, topo, cfg, ClothPosView::fromVec3(solver.positions()),
+                            solver.worldCapsules(), {}, {}, pPrev.root, 0u, out.audit, true);
+
+    std::vector<glm::vec3> prevSimPos(solver.positions().begin(), solver.positions().end());
+    for (uint32_t tick = 1u; tick <= totalTicks; ++tick) {
+        TestMotionPose pCur = evalTestMotionPose(kind, tick);
+        SimPose sp0{pPrev.root, pPrev.joints, pPrev.joints, 0u, static_cast<float>(tick - 1u) * dt};
+        SimPose sp1{pCur.root, pCur.joints, pCur.joints, 0u, static_cast<float>(tick) * dt};
+        solver.step(dt, sp0, sp1, wind);
+
+        if (measureSettling) {
+            const auto curPos = solver.positions();
+            float tickMaxMm = 0.f;
+            uint32_t tickWorstV = 0u;
+            for (uint32_t i = 0; i < curPos.size(); ++i) {
+                const float dMm = glm::distance(prevSimPos[i], curPos[i]) * 1000.f;
+                if (dMm > tickMaxMm) {
+                    tickMaxMm = dMm;
+                    tickWorstV = i;
+                }
+                prevSimPos[i] = curPos[i];
+            }
+            if (tick == 1u) {
+                out.firstTickMaxMm = tickMaxMm;
+                out.firstTickWorstVert = tickWorstV;
+            } else if (tick > 120u && tickMaxMm > out.maxDriftAfter2sMm) {
+                out.maxDriftAfter2sMm = tickMaxMm;
+                out.worstDriftVert = tickWorstV;
+                out.worstDriftTick = tick;
+            }
+            if (tick == 120u) {
+                float sumMm = 0.f;
+                uint32_t freeN = 0u;
+                for (size_t i = 0; i < g.asset.particles.size(); ++i) {
+                    if (g.asset.particles[i].invMass <= 0.f) continue;
+                    const float dMm = glm::distance(curPos[i], g.asset.particles[i].restPosition) * 1000.f;
+                    out.maxSettleDistMm = std::max(out.maxSettleDistMm, dMm);
+                    sumMm += dMm;
+                    ++freeN;
+                }
+                out.meanSettleDistMm = sumMm / static_cast<float>(std::max(1u, freeN));
+            }
         }
+
+        const bool checkRender = (tick == peakTransferTick || tick == totalTicks);
+        std::span<const Vertex> rvSpan{};
+        std::span<const uint32_t> riSpan{};
+        if (checkRender) {
+            solver.transfer({verts, prevPos, {}, pCur.root, 1.f, true});
+            rvSpan = verts;
+            riSpan = g.renderIndices;
+        }
+        (void)evaluateClothTick(g.asset, topo, cfg, ClothPosView::fromVec3(solver.positions()),
+                                solver.worldCapsules(), rvSpan, riSpan, pCur.root, tick, out.audit, true);
+        pPrev = std::move(pCur);
     }
-    return m;
+    out.windQueries = wind.queries;
+
+    const auto& w = out.audit.worst;
+    // Compression is a reported fact, never an assertion (Lead ruling 2026-12-17 19:26).
+    std::cout << std::fixed << std::setprecision(3)
+              << "[cloth " << name << "] compression fact: max=" << (w.maxComp * 100.f)
+              << "% (W-=" << (w.maxWarpComp * 100.f) << "%, F-=" << (w.maxWeftComp * 100.f)
+              << "%) tri=" << w.worstCompTri << " tick=" << w.worstCompTick;
+    if (measureSettling) {
+        std::cout << " | first_tick=" << out.firstTickMaxMm << " mm (v" << out.firstTickWorstVert
+                  << "), settled_2s(max/mean)=" << std::setprecision(2) << out.maxSettleDistMm
+                  << "/" << out.meanSettleDistMm << " mm, drift_2_12s=" << std::setprecision(5)
+                  << out.maxDriftAfter2sMm << " mm/tick (v" << out.worstDriftVert << "@t" << out.worstDriftTick << ")";
+    }
+    std::cout << "\n";
+    return out;
+}
+
+void assertRestatedMotionChecks(const char* name, uint32_t totalTicks, const MotionRunResult& res) {
+    const auto& audit = res.audit;
+    const auto& w = audit.worst;
+
+    // 1. Extension (one-sided, Ruling 2: <= +2% still/gust/non-contact; <= +4% for <= 3 consecutive ticks when contact-adjacent).
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(3)
+            << "[" << name << "] extension: violations=" << w.extViolations
+            << " worst=" << (w.worstExtViolationVal * 100.f) << "% tri=" << w.worstExtViolationTri
+            << " tick=" << w.worstExtViolationTick << " consec=" << w.worstExtViolationConsec
+            << " contactAdj=" << (w.worstExtViolationContactAdj ? 1 : 0)
+            << " (maxW+=" << (w.maxWarpExt * 100.f) << "%@T" << w.worstWarpExtTri << "@t" << w.worstWarpExtTick
+            << ", maxF+=" << (w.maxWeftExt * 100.f) << "%@T" << w.worstWeftExtTri << "@t" << w.worstWeftExtTick
+            << ", nonC=" << (w.maxNonContactExt * 100.f) << "%, C=" << (w.maxContactExt * 100.f)
+            << "%, maxRun=" << w.maxConsecOver2 << ")";
+        CHECK_MESSAGE(w.extViolations == 0u, msg.str());
+    }
+    // 2. Panel path length from pinned edge to hem (<= +2%, no exception).
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(3)
+            << "[" << name << "] panel_length: worst=" << (w.maxPanelExt * 100.f)
+            << "% > 2.000% panel=" << w.worstPanelIdx << " layer=" << w.worstPanelLayer
+            << " verts=" << w.worstPanelStartVert << "->" << w.worstPanelEndVert
+            << " tick=" << w.worstPanelTick;
+        CHECK_MESSAGE(w.maxPanelExt <= 0.02f, msg.str());
+    }
+    // 3. No sim triangle turns over or loses > 50% rest area in the material frame (compression itself is printed, not asserted).
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(4)
+            << "[" << name << "] min_area_ratio: worst=" << w.minAreaRatio
+            << " < 0.5000 tri=" << w.worstAreaTri << " tick=" << w.worstAreaTick;
+        CHECK_MESSAGE(w.minAreaRatio >= 0.50f, msg.str());
+    }
+    {
+        std::ostringstream msg;
+        msg << "[" << name << "] sim_turnover: count=" << w.simTurnovers
+            << " first_tri=" << w.firstTurnoverTri << " tick=" << w.firstTurnoverTick;
+        CHECK_MESSAGE(w.simTurnovers == 0u, msg.str());
+    }
+    // 4. Body capsule penetration (vertex-only certification, <= 0.5 mm).
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(4)
+            << "[" << name << "] body_penetration: worst=" << (w.maxCapPen * 1000.f)
+            << " mm > 0.5000 mm vert=" << w.worstPenVert << " tick=" << w.worstPenTick;
+        CHECK_MESSAGE(w.maxCapPen <= 0.0005f, msg.str());
+    }
+    // 5. Layer order (L1/0 >= 0, L2/1 >= 0 via Bærentzen-Aanæs pseudonormal signed distance).
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(3)
+            << "[" << name << "] layer_order_L1_over_L0: worst=" << (w.minLayer1Over0 * 1000.f)
+            << " mm < 0.000 mm vert=" << w.worstL10Vert << " tick=" << w.worstL10Tick;
+        CHECK_MESSAGE(w.minLayer1Over0 >= 0.f, msg.str());
+    }
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(3)
+            << "[" << name << "] layer_order_L2_over_L1: worst=" << (w.minLayer2Over1 * 1000.f)
+            << " mm < 0.000 mm vert=" << w.worstL21Vert << " tick=" << w.worstL21Tick;
+        CHECK_MESSAGE(w.minLayer2Over1 >= 0.f, msg.str());
+    }
+    // 6. Pressed creases (0 flips every tick, <= 5 deg drift at end of motion).
+    {
+        std::ostringstream msg;
+        msg << "[" << name << "] crease_flips: total=" << audit.totalFlippedCreases
+            << " end=" << audit.endFlippedCreases
+            << " first_hinge=" << w.firstFlipHinge << " tick=" << w.firstFlipTick;
+        CHECK_MESSAGE(audit.totalFlippedCreases == 0u, msg.str());
+    }
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(3)
+            << "[" << name << "] crease_drift_end: worst=" << audit.endMaxCreaseDriftDeg
+            << " deg > 5.000 deg hinge=" << audit.endWorstCreaseHinge << " tick=" << totalTicks;
+        CHECK_MESSAGE(audit.endMaxCreaseDriftDeg <= 5.0f, msg.str());
+    }
+    // 7. Render paired thickness (< 5%), non-inverted render triangles (0), finite positions/render outputs (0).
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(3)
+            << "[" << name << "] render_thickness: worst=" << (w.maxThickRelErr * 100.f)
+            << "% >= 5.000% pair=" << w.worstThickPair << " tick=" << w.worstThickTick;
+        CHECK_MESSAGE(w.maxThickRelErr < 0.05f, msg.str());
+    }
+    {
+        std::ostringstream msg;
+        msg << "[" << name << "] render_inverted_tris: worst_count=" << w.invertedTris
+            << " first_rtri=" << w.firstInvRenderTri << " tick=" << w.firstInvTick;
+        CHECK_MESSAGE(w.invertedTris == 0u, msg.str());
+    }
+    {
+        std::ostringstream msg;
+        msg << "[" << name << "] non_finite: count=" << w.nonFiniteCount;
+        CHECK_MESSAGE(w.nonFiniteCount == 0u, msg.str());
+    }
 }
 
 } // namespace
@@ -687,92 +874,131 @@ TEST_CASE("cloth strain and hinge gradients match finite differences and are rig
     }
 }
 
-TEST_CASE("cloth settles within 2 s, stays under 0.01 mm/tick for 10 s, has no first-tick pop and holds pleats") {
+TEST_CASE("cloth render transfer reproduces rest, rigid motion, normals, range isolation and zero-tick history") {
     auto g = buildLayeredPleatedGarment();
     ClothCpuSolver solver(g.asset, g.renderIndices);
-    ScriptedWind calm;
-    auto joints = poseMiniLeg(0.f, 0.f, 0.f, 0.f);
-    SimPose restPose{glm::mat4(1.f), joints, joints, 0u, 0.f};
+
+    // Allocate render buffer with sentinel vertices before/after ClothSubmeshRanges to prove range isolation.
+    constexpr uint32_t kPrefix = 5u;
+    constexpr uint32_t kSuffix = 5u;
+    const uint32_t clothVertCount = static_cast<uint32_t>(g.restRenderVerts.size());
+    std::vector<Vertex> verts(kPrefix + clothVertCount + kSuffix);
+    std::vector<glm::vec4> prevPos(kPrefix + clothVertCount + kSuffix, glm::vec4(-999.f));
+    for (uint32_t i = 0; i < clothVertCount; ++i) verts[kPrefix + i] = g.restRenderVerts[i];
+    for (uint32_t i = 0; i < kPrefix; ++i) verts[i].position = {77.f, 88.f, static_cast<float>(i)};
+    for (uint32_t i = 0; i < kSuffix; ++i) verts[kPrefix + clothVertCount + i].position = {-77.f, -88.f, static_cast<float>(i)};
+
+    std::vector<ClothRangeTarget> rangeTargets;
+    for (const auto& rr : g.asset.renderRanges) {
+        rangeTargets.push_back({kPrefix + rr.firstRenderVertex, kPrefix + rr.firstRenderVertex});
+    }
+
+    // 1) Rest transfer reproduces rest render positions within 0.001 mm (including rolled hems).
+    auto idJoints = poseMiniLeg(0.f, 0.f, 0.f, 0.f);
+    SimPose restPose{glm::mat4(1.f), idJoints, idJoints, 0u, 0.f};
     solver.reset(restPose);
+    solver.transfer({verts, prevPos, rangeTargets, glm::mat4(1.f), 1.f, false});
 
-    constexpr float dt = 1.f / 60.f;
-    // Tick 1: verify no pop from authored bind pose.
-    std::vector<glm::vec3> prevPos(solver.positions().begin(), solver.positions().end());
-    SimPose nextPose = restPose;
-    nextPose.seconds = dt;
-    solver.step(dt, restPose, nextPose, calm);
-    float firstTickMaxMove = 0.f;
-    for (size_t i = 0; i < prevPos.size(); ++i)
-        firstTickMaxMove = std::max(firstTickMaxMove, glm::distance(prevPos[i], solver.positions()[i]));
-    CHECK(firstTickMaxMove < 0.004f); // Free fall 0.5*g*dt^2 = 1.36 mm; no spring pop
-
-    // Settle for 2 seconds total (119 more ticks), verifying < 2% strain and 0 flips on every tick.
-    float maxSettleWarp = 0.f, maxSettleWeft = 0.f, maxSettlePen = 0.f;
-    uint32_t settleFlips = 0u;
-    {
-        const auto m1 = measureClothState(solver, g.asset);
-        maxSettleWarp = std::max(maxSettleWarp, m1.maxWarpStrain);
-        maxSettleWeft = std::max(maxSettleWeft, m1.maxWeftStrain);
-        maxSettlePen = std::max(maxSettlePen, m1.maxCapsulePen);
-        settleFlips += m1.flippedCreases;
+    float maxRestErrMm = 0.f;
+    uint32_t worstRestVert = 0u;
+    for (uint32_t i = 0; i < clothVertCount; ++i) {
+        const float errMm = glm::distance(verts[kPrefix + i].position, g.restRenderVerts[i].position) * 1000.f;
+        if (errMm > maxRestErrMm) { maxRestErrMm = errMm; worstRestVert = i; }
     }
-    for (int tick = 2; tick <= 120; ++tick) {
-        SimPose p0 = restPose; p0.seconds = static_cast<float>(tick - 1) * dt;
-        SimPose p1 = restPose; p1.seconds = static_cast<float>(tick) * dt;
-        solver.step(dt, p0, p1, calm);
-        const auto mt = measureClothState(solver, g.asset);
-        maxSettleWarp = std::max(maxSettleWarp, mt.maxWarpStrain);
-        maxSettleWeft = std::max(maxSettleWeft, mt.maxWeftStrain);
-        maxSettlePen = std::max(maxSettlePen, mt.maxCapsulePen);
-        settleFlips += mt.flippedCreases;
+    CHECK_MESSAGE(maxRestErrMm < 0.001f,
+                  "[transfer] rest_pos: worst=" << maxRestErrMm << " mm >= 0.001 mm rvert=" << worstRestVert);
+    for (uint32_t i = 0; i < kPrefix; ++i) CHECK(verts[i].position.x == 77.f);
+    for (uint32_t i = 0; i < kSuffix; ++i) CHECK(verts[kPrefix + clothVertCount + i].position.x == -77.f);
+
+    // 2) Rigid motion of whole garment transfers identically (object-local invariance under displayRoot).
+    const glm::mat4 rigidRoot = glm::translate(glm::mat4(1.f), {3.2f, 0.5f, -1.7f})
+                              * glm::rotate(glm::mat4(1.f), 0.95f, glm::normalize(glm::vec3(0.2f, 1.f, -0.3f)));
+    SimPose rigidPose{rigidRoot, idJoints, idJoints, 0u, 0.f};
+    solver.reset(rigidPose);
+    solver.transfer({verts, prevPos, rangeTargets, rigidRoot, 1.f, false});
+    float maxRigidErrMm = 0.f;
+    uint32_t worstRigidVert = 0u;
+    for (uint32_t i = 0; i < clothVertCount; ++i) {
+        const float errMm = glm::distance(verts[kPrefix + i].position, g.restRenderVerts[i].position) * 1000.f;
+        if (errMm > maxRigidErrMm) { maxRigidErrMm = errMm; worstRigidVert = i; }
+    }
+    CHECK_MESSAGE(maxRigidErrMm < 0.001f,
+                  "[transfer] rigid_motion: worst=" << maxRigidErrMm << " mm >= 0.001 mm rvert=" << worstRigidVert);
+    for (uint32_t i = 0; i < clothVertCount; ++i) {
+        const auto& v = verts[kPrefix + i];
+        CHECK(glm::length(v.normal) == doctest::Approx(1.f).epsilon(1e-4f));
+        CHECK(glm::length(glm::vec3(v.tangent)) == doctest::Approx(1.f).epsilon(1e-4f));
+        CHECK(std::abs(glm::dot(v.normal, glm::vec3(v.tangent))) < 1e-4f);
     }
 
-    // Measure how far it settled from authored bind pose (largest and mean in mm).
-    float maxSettleMm = 0.f, sumSettleMm = 0.f;
-    uint32_t freeCount = 0;
-    for (size_t i = 0; i < g.asset.particles.size(); ++i) {
-        if (g.asset.particles[i].invMass <= 0.f) continue;
-        const float dMm = glm::distance(solver.positions()[i], g.asset.particles[i].restPosition) * 1000.f;
-        maxSettleMm = std::max(maxSettleMm, dMm);
-        sumSettleMm += dMm;
-        ++freeCount;
+    // 3) Zero-tick displayed frame updates previousPositions from the prior displayed frame (not prev sim tick).
+    solver.reset(restPose);
+    ScriptedWind calm0;
+    SimPose p1 = restPose; p1.seconds = 1.f / 60.f;
+    solver.step(1.f / 60.f, restPose, p1, calm0);
+    solver.transfer({verts, prevPos, rangeTargets, glm::mat4(1.f), 0.25f, false});
+    std::vector<glm::vec3> frameAPos(clothVertCount);
+    for (uint32_t i = 0; i < clothVertCount; ++i) frameAPos[i] = verts[kPrefix + i].position;
+    solver.transfer({verts, prevPos, rangeTargets, glm::mat4(1.f), 0.75f, true});
+    float maxZeroTickPrevErr = 0.f;
+    for (uint32_t i = 0; i < clothVertCount; ++i) {
+        maxZeroTickPrevErr = std::max(maxZeroTickPrevErr, glm::distance(glm::vec3(prevPos[kPrefix + i]), frameAPos[i]));
     }
-    const float meanSettleMm = sumSettleMm / static_cast<float>(std::max(1u, freeCount));
-    std::cout << "[cloth settle] first_tick_max=" << (firstTickMaxMove * 1000.f)
-              << " mm, settled_max=" << maxSettleMm << " mm, settled_mean=" << meanSettleMm << " mm\n";
-
-    // Run 10 seconds more (600 ticks): max per-tick displacement must stay < 0.01 mm.
-    float maxTickDriftMm = 0.f;
-    for (int tick = 121; tick <= 720; ++tick) {
-        prevPos.assign(solver.positions().begin(), solver.positions().end());
-        SimPose p0 = restPose; p0.seconds = static_cast<float>(tick - 1) * dt;
-        SimPose p1 = restPose; p1.seconds = static_cast<float>(tick) * dt;
-        solver.step(dt, p0, p1, calm);
-        for (size_t i = 0; i < prevPos.size(); ++i) {
-            maxTickDriftMm = std::max(maxTickDriftMm, glm::distance(prevPos[i], solver.positions()[i]) * 1000.f);
-        }
-        const auto mt = measureClothState(solver, g.asset);
-        maxSettleWarp = std::max(maxSettleWarp, mt.maxWarpStrain);
-        maxSettleWeft = std::max(maxSettleWeft, mt.maxWeftStrain);
-        maxSettlePen = std::max(maxSettlePen, mt.maxCapsulePen);
-        settleFlips += mt.flippedCreases;
-    }
-    std::cout << "[cloth stay 10s] max_tick_drift=" << maxTickDriftMm << " mm/tick\n";
-    CHECK(maxTickDriftMm < 0.01f);
-
-    const auto m = measureClothState(solver, g.asset);
-    CHECK(maxSettleWarp < 0.02f);
-    CHECK(maxSettleWeft < 0.02f);
-    CHECK(maxSettlePen <= 0.0005f);
-    CHECK(m.maxCreaseDriftDeg <= 5.0f);
-    CHECK(settleFlips == 0u);
-    CHECK(m.minLayer1Over0 >= 0.f);
-    CHECK(m.minLayer2Over1 >= 0.f);
+    CHECK(maxZeroTickPrevErr < 1e-6f);
+    for (uint32_t i = 0; i < kPrefix; ++i) CHECK(prevPos[i].x == -999.f);
+    for (uint32_t i = 0; i < kSuffix; ++i) CHECK(prevPos[kPrefix + clothVertCount + i].x == -999.f);
 }
 
-TEST_CASE("swept tapered-capsule contact blocks a 12 m/s kick while unswept fails the same case") {
-    // Hanging pleated cloth sheet at z = 0; a tapered leg capsule sweeps from z = -0.10 to z = +0.10
-    // at 12 m/s (0.20 m in one 1/60 s tick, 0.05 m per 1/240 s substep — larger than the capsule radius!).
+TEST_CASE("cloth motion: still") {
+    constexpr uint32_t kTicks = 720u; // 2 s settle + 10 s drift
+    const auto res = runAuditedMotion("still", TestMotionKind::still, kTicks, false, false, 120u, true);
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(4)
+            << "[still] first_tick_pop: worst=" << res.firstTickMaxMm
+            << " mm >= 4.0000 mm vert=" << res.firstTickWorstVert << " tick=1";
+        CHECK_MESSAGE(res.firstTickMaxMm < 4.0f, msg.str());
+    }
+    {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(5)
+            << "[still] settle_drift_2_12s: worst=" << res.maxDriftAfter2sMm
+            << " mm/tick >= 0.01000 mm/tick vert=" << res.worstDriftVert << " tick=" << res.worstDriftTick;
+        CHECK_MESSAGE(res.maxDriftAfter2sMm < 0.01f, msg.str());
+    }
+    assertRestatedMotionChecks("still", kTicks, res);
+}
+
+TEST_CASE("cloth motion: gust") {
+    constexpr uint32_t kTicks = 228u; // 3.8 s: 6 m/s crossing gust (0.3-2.3 s) + settle
+    const auto res = runAuditedMotion("gust", TestMotionKind::gust, kTicks, true, false, 78u, false);
+    assertRestatedMotionChecks("gust", kTicks, res);
+    CHECK_MESSAGE(res.windQueries == kTicks * 4u,
+                  "[gust] region_wind_queries: got=" << res.windQueries << " expected=" << (kTicks * 4u));
+}
+
+TEST_CASE("cloth motion: deep_squat") {
+    constexpr uint32_t kTicks = 168u; // 2.8 s: 90 deg thigh squat + 1 s hold + stand + settle
+    const auto res = runAuditedMotion("deep_squat", TestMotionKind::deepSquat, kTicks, false, true, 60u, false);
+    assertRestatedMotionChecks("deep_squat", kTicks, res);
+}
+
+TEST_CASE("cloth motion: jump_landing") {
+    constexpr uint32_t kTicks = 132u; // 2.2 s: crouch + launch + 0.6 s flight + land + settle
+    const auto res = runAuditedMotion("jump_landing", TestMotionKind::jumpLanding, kTicks, false, true, 81u, false);
+    assertRestatedMotionChecks("jump_landing", kTicks, res);
+}
+
+TEST_CASE("cloth motion: run_start_stop") {
+    constexpr uint32_t kTicks = 210u; // 3.5 s: 4.2 m/s sprint +-50 deg thighs + stop + settle
+    const auto res = runAuditedMotion("run_start_stop", TestMotionKind::runStartStop, kTicks, false, true, 72u, false);
+    assertRestatedMotionChecks("run_start_stop", kTicks, res);
+}
+
+TEST_CASE("cloth motion: 12 m/s kick sheet (swept contact only)") {
+    // Hanging pleated cloth sheet at z = 0; a tapered leg capsule sweeps from z = -0.04 to z = +0.16
+    // at 12 m/s (0.20 m in one 1/60 s tick, 0.05 m per 1/240 s substep — larger than the capsule radius).
+    // Strain check does not apply to the kick sheet (swept contact only, Lead ruling 2026-12-17 19:26).
     ClothAsset sheet;
     sheet.skeletonKey = 1u;
     constexpr uint32_t cols = 5, rows = 6;
@@ -822,7 +1048,6 @@ TEST_CASE("swept tapered-capsule contact blocks a 12 m/s kick while unswept fail
         }
     }
     greedyColorTris(sheet.triangles, sheet.triangleColorOffsets);
-    // Joint 0 = stationary anchor for pinned top row; Joint 1 = fast kicking shin capsule (r=0.022..0.018 m).
     sheet.colliders.push_back({{0.f, 0.85f, 0.f}, 0.022f, {0.f, 0.65f, 0.f}, 0.018f, 1u, colliderCloth, 0.25f});
 
     auto runKick = [&](bool swept) {
@@ -834,228 +1059,21 @@ TEST_CASE("swept tapered-capsule contact blocks a 12 m/s kick while unswept fail
         ClothCpuSolver solver(sheet, {}, cfg);
         ScriptedWind calm;
         constexpr float dt = 1.f / 60.f;
-        // Start capsule behind the sheet at z = -0.04 m, kick straight through +Z at 12 m/s for 1 tick (+0.20 m -> z = +0.16 m)!
         std::vector<glm::mat4> jStart{glm::mat4(1.f), glm::translate(glm::mat4(1.f), {0.f, 0.f, -0.04f})};
         std::vector<glm::mat4> jEnd{glm::mat4(1.f), glm::translate(glm::mat4(1.f), {0.f, 0.f, +0.16f})};
         SimPose pStart{glm::mat4(1.f), jStart, jStart, 0u, 0.f};
         SimPose pEnd{glm::mat4(1.f), jEnd, jEnd, 0u, dt};
         solver.reset(pStart);
         solver.step(dt, pStart, pEnd, calm);
-        // Center particle at row 3, col 2 (y = 0.78, x = 0) lies directly in the path of the 12 m/s capsule!
         return solver.positions()[3 * cols + 2];
     };
 
     const glm::vec3 pSwept = runKick(true);
     const glm::vec3 pUnswept = runKick(false);
-    // Capsule center ends at z = +0.16 m with radius ~0.020 m -> leading (entry) face is at z >= +0.18 m!
-    CHECK(pSwept.z >= 0.1795f);   // Swept pushes cloth strictly ahead of the 12 m/s kicking leg!
-    CHECK(pUnswept.z < 0.05f);    // Unswept tunnels right through (cloth left behind the capsule!), proving the test bites!
-}
-
-TEST_CASE("motions preserve pleats, under 2% strain, collider clearance, layer order, thickness and non-inverted transfer") {
-    auto g = buildLayeredPleatedGarment();
-    ClothCpuSolver solver(g.asset, g.renderIndices);
-
-    // Allocate render buffer with sentinel vertices before/after ClothSubmeshRanges to prove range isolation.
-    constexpr uint32_t kPrefix = 5u;
-    constexpr uint32_t kSuffix = 5u;
-    const uint32_t clothVertCount = static_cast<uint32_t>(g.restRenderVerts.size());
-    std::vector<Vertex> verts(kPrefix + clothVertCount + kSuffix);
-    std::vector<glm::vec4> prevPos(kPrefix + clothVertCount + kSuffix, glm::vec4(-999.f));
-    for (uint32_t i = 0; i < clothVertCount; ++i) verts[kPrefix + i] = g.restRenderVerts[i];
-    for (uint32_t i = 0; i < kPrefix; ++i) verts[i].position = {77.f, 88.f, static_cast<float>(i)};
-    for (uint32_t i = 0; i < kSuffix; ++i) verts[kPrefix + clothVertCount + i].position = {-77.f, -88.f, static_cast<float>(i)};
-
-    std::vector<ClothRangeTarget> rangeTargets;
-    for (const auto& rr : g.asset.renderRanges) {
-        rangeTargets.push_back({kPrefix + rr.firstRenderVertex, kPrefix + rr.firstRenderVertex});
-    }
-
-    // 1) Rest transfer reproduces rest render positions within 0.001 mm (including rolled hems!).
-    auto idJoints = poseMiniLeg(0.f, 0.f, 0.f, 0.f);
-    SimPose restPose{glm::mat4(1.f), idJoints, idJoints, 0u, 0.f};
-    solver.reset(restPose);
-    solver.transfer({verts, prevPos, rangeTargets, glm::mat4(1.f), 1.f, false});
-
-    float maxRestErrMm = 0.f;
-    for (uint32_t i = 0; i < clothVertCount; ++i) {
-        maxRestErrMm = std::max(maxRestErrMm, glm::distance(verts[kPrefix + i].position, g.restRenderVerts[i].position) * 1000.f);
-    }
-    CHECK(maxRestErrMm < 0.001f);
-    // Sentinel vertices outside ClothSubmeshRange must remain untouched.
-    for (uint32_t i = 0; i < kPrefix; ++i) CHECK(verts[i].position.x == 77.f);
-    for (uint32_t i = 0; i < kSuffix; ++i) CHECK(verts[kPrefix + clothVertCount + i].position.x == -77.f);
-
-    // 2) Rigid motion of whole garment transfers identically (object-local space stays invariant under displayRoot!).
-    const glm::mat4 rigidRoot = glm::translate(glm::mat4(1.f), {3.2f, 0.5f, -1.7f})
-                              * glm::rotate(glm::mat4(1.f), 0.95f, glm::normalize(glm::vec3(0.2f, 1.f, -0.3f)));
-    SimPose rigidPose{rigidRoot, idJoints, idJoints, 0u, 0.f};
-    solver.reset(rigidPose);
-    solver.transfer({verts, prevPos, rangeTargets, rigidRoot, 1.f, false});
-    float maxRigidErrMm = 0.f;
-    for (uint32_t i = 0; i < clothVertCount; ++i) {
-        maxRigidErrMm = std::max(maxRigidErrMm, glm::distance(verts[kPrefix + i].position, g.restRenderVerts[i].position) * 1000.f);
-    }
-    CHECK(maxRigidErrMm < 0.001f);
-    // Verify smooth normals and tangents are finite, unit length, and orthogonal.
-    for (uint32_t i = 0; i < clothVertCount; ++i) {
-        const auto& v = verts[kPrefix + i];
-        CHECK(glm::length(v.normal) == doctest::Approx(1.f).epsilon(1e-4f));
-        CHECK(glm::length(glm::vec3(v.tangent)) == doctest::Approx(1.f).epsilon(1e-4f));
-        CHECK(std::abs(glm::dot(v.normal, glm::vec3(v.tangent))) < 1e-4f);
-    }
-
-    // 2b) Zero-tick displayed frame updates previousPositions from the prior displayed frame (not prev sim tick!).
-    {
-        solver.reset(restPose);
-        ScriptedWind calm0;
-        SimPose p1 = restPose; p1.seconds = 1.f / 60.f;
-        solver.step(1.f / 60.f, restPose, p1, calm0);
-        // Display frame A at alpha = 0.25 (first frame, historyValid = false)
-        solver.transfer({verts, prevPos, rangeTargets, glm::mat4(1.f), 0.25f, false});
-        std::vector<glm::vec3> frameAPos(clothVertCount);
-        for (uint32_t i = 0; i < clothVertCount; ++i) frameAPos[i] = verts[kPrefix + i].position;
-        // Display frame B at alpha = 0.75 WITHOUT stepping the simulation (zero-tick frame, historyValid = true)
-        solver.transfer({verts, prevPos, rangeTargets, glm::mat4(1.f), 0.75f, true});
-        float maxZeroTickPrevErr = 0.f;
-        for (uint32_t i = 0; i < clothVertCount; ++i) {
-            maxZeroTickPrevErr = std::max(maxZeroTickPrevErr, glm::distance(glm::vec3(prevPos[kPrefix + i]), frameAPos[i]));
-        }
-        CHECK(maxZeroTickPrevErr < 1e-6f);
-        // Sentinel previousPositions outside ranges must remain untouched.
-        for (uint32_t i = 0; i < kPrefix; ++i) CHECK(prevPos[i].x == -999.f);
-        for (uint32_t i = 0; i < kSuffix; ++i) CHECK(prevPos[kPrefix + clothVertCount + i].x == -999.f);
-    }
-
-    // 3) Deep squat (0.5 s down to thighs level 90 deg, 1.0 s hold, 0.5 s up, 0.8 s settle),
-    //    checking strain < 2%, capsule pen <= 0.5 mm, layer order, outer-lining thickness within 5%,
-    //    zero inverted render triangles, and pressed creases within 5 deg at end!
-    constexpr float dt = 1.f / 60.f;
-    ScriptedWind calm;
-    solver.reset(restPose);
-    auto squatPose = [&](int tick) {
-        const float t = static_cast<float>(tick) * dt;
-        float k = 0.f;
-        if (t < 0.5f) k = 0.5f * (1.f - std::cos(kPi * t / 0.5f));
-        else if (t < 1.5f) k = 1.f;
-        else if (t < 2.0f) k = 0.5f * (1.f + std::cos(kPi * (t - 1.5f) / 0.5f));
-        return poseMiniLeg(0.36f * k, 0.25f * k, (kPi * 0.5f) * k, (kPi * 0.5f) * k);
-    };
-
-    // Precompute per-render-triangle parent sim triangle & rest face normal in rest sim-triangle frame Q0.
-    std::vector<uint32_t> rvToSimTri(clothVertCount, 0u);
-    for (const auto& rb : g.asset.renderBindings) {
-        if (rb.renderVertex < clothVertCount) rvToSimTri[rb.renderVertex] = rb.simIndex;
-    }
-    const size_t rTriCount = g.renderIndices.size() / 3u;
-    std::vector<uint32_t> rTriParent(rTriCount, 0u);
-    std::vector<glm::vec3> rTriRestLocalN(rTriCount, glm::vec3(0.f, 0.f, 1.f));
-    for (size_t ti = 0; ti < rTriCount; ++ti) {
-        const uint32_t ia = g.renderIndices[ti * 3 + 0];
-        const uint32_t ib = g.renderIndices[ti * 3 + 1];
-        const uint32_t ic = g.renderIndices[ti * 3 + 2];
-        const uint32_t st = rvToSimTri[ia];
-        rTriParent[ti] = st;
-        const auto& tr = g.asset.triangles[st];
-        const glm::mat3 Q0 = clothTriangleFrame(g.asset.particles[tr.indices[0]].restPosition,
-                                                g.asset.particles[tr.indices[1]].restPosition,
-                                                g.asset.particles[tr.indices[2]].restPosition);
-        const glm::vec3 fn0 = safeNorm(glm::cross(g.restRenderVerts[ib].position - g.restRenderVerts[ia].position,
-                                                  g.restRenderVerts[ic].position - g.restRenderVerts[ia].position));
-        rTriRestLocalN[ti] = glm::transpose(Q0) * fn0;
-    }
-
-    float maxWarp = 0.f, maxWeft = 0.f, maxPen = 0.f;
-    float minL10 = 1e9f, minL21 = 1e9f;
-    float maxThickRelErr = 0.f;
-    uint32_t invertedTris = 0u;
-    uint32_t squatFlipsTotal = 0u;
-    auto prevJ = squatPose(0);
-    for (int tick = 1; tick <= 168; ++tick) {
-        auto curJ = squatPose(tick);
-        SimPose p0{glm::mat4(1.f), prevJ, prevJ, 0u, static_cast<float>(tick - 1) * dt};
-        SimPose p1{glm::mat4(1.f), curJ, curJ, 0u, static_cast<float>(tick) * dt};
-        solver.step(dt, p0, p1, calm);
-        prevJ = curJ;
-
-        const auto m = measureClothState(solver, g.asset);
-        maxWarp = std::max(maxWarp, m.maxWarpStrain);
-        maxWeft = std::max(maxWeft, m.maxWeftStrain);
-        maxPen = std::max(maxPen, m.maxCapsulePen);
-        minL10 = std::min(minL10, m.minLayer1Over0);
-        minL21 = std::min(minL21, m.minLayer2Over1);
-        squatFlipsTotal += m.flippedCreases;
-
-        // Check paired thickness and render triangle non-inversion at peak deep squat (tick 60) and end.
-        if (tick == 60 || tick == 168) {
-            solver.transfer({verts, prevPos, rangeTargets, glm::mat4(1.f), 1.f, true});
-            for (size_t k = 0; k < g.pairedOuterLining.size(); ++k) {
-                const auto [oRv, iRv] = g.pairedOuterLining[k];
-                const float d = glm::distance(verts[kPrefix + oRv].position, verts[kPrefix + iRv].position);
-                const float rel = std::abs(d - g.pairedRestThickness[k]) / g.pairedRestThickness[k];
-                maxThickRelErr = std::max(maxThickRelErr, rel);
-            }
-            const auto simPos = solver.positions();
-            for (size_t ti = 0; ti < rTriCount; ++ti) {
-                const auto& va = verts[kPrefix + g.renderIndices[ti * 3 + 0]];
-                const auto& vb = verts[kPrefix + g.renderIndices[ti * 3 + 1]];
-                const auto& vc = verts[kPrefix + g.renderIndices[ti * 3 + 2]];
-                const glm::vec3 fn = glm::cross(vb.position - va.position, vc.position - va.position);
-                const float area = 0.5f * glm::length(fn);
-                const auto& tr = g.asset.triangles[rTriParent[ti]];
-                const glm::mat3 Q1 = clothTriangleFrame(simPos[tr.indices[0]], simPos[tr.indices[1]], simPos[tr.indices[2]]);
-                const glm::vec3 expectedN = Q1 * rTriRestLocalN[ti];
-                if (area <= 1e-10f || glm::dot(fn, expectedN) <= 0.f) ++invertedTris;
-            }
-        }
-    }
-    const auto endSquat = measureClothState(solver, g.asset);
-    CHECK(maxWarp < 0.02f);
-    CHECK(maxWeft < 0.02f);
-    CHECK(maxPen <= 0.0005f);
-    CHECK(minL10 >= 0.f);
-    CHECK(minL21 >= 0.f);
-    CHECK(maxThickRelErr < 0.05f);
-    CHECK(invertedTris == 0u);
-    CHECK(endSquat.maxCreaseDriftDeg <= 5.0f);
-    CHECK(squatFlipsTotal == 0u);
-    CHECK(endSquat.flippedCreases == 0u);
-
-    // 4) Run stride (50 deg swing @ 3 steps/s = 1.5 cycles/leg/s) + 6 m/s gust: verify strain, collisions, layers & creases hold!
-    solver.reset(restPose);
-    ScriptedWind gust;
-    gust.gustMode = true;
-    auto runPose = [&](int tick) {
-        const float t = static_cast<float>(tick) * dt;
-        float amp = 0.f;
-        if (t < 1.0f) amp = std::min(1.f, t / 0.25f);
-        else if (t < 1.3f) amp = std::max(0.f, 1.f - (t - 1.0f) / 0.3f);
-        const float ph = 2.f * kPi * 1.5f * t; // 3 steps/sec = 1.5 cycles/leg/sec
-        const float thigh = (50.f * kPi / 180.f) * amp * std::sin(ph);
-        const float knee = (55.f * kPi / 180.f) * amp * std::max(0.f, -std::sin(ph) * 0.7f + 0.35f);
-        return poseMiniLeg(0.03f * amp, 0.06f * amp, thigh, knee);
-    };
-    prevJ = runPose(0);
-    uint32_t runFlipsTotal = 0u;
-    for (int tick = 1; tick <= 150; ++tick) {
-        auto curJ = runPose(tick);
-        SimPose p0{glm::mat4(1.f), prevJ, prevJ, 0u, static_cast<float>(tick - 1) * dt};
-        SimPose p1{glm::mat4(1.f), curJ, curJ, 0u, static_cast<float>(tick) * dt};
-        solver.step(dt, p0, p1, gust);
-        prevJ = curJ;
-        const auto m = measureClothState(solver, g.asset);
-        CHECK(m.maxWarpStrain < 0.02f);
-        CHECK(m.maxWeftStrain < 0.02f);
-        CHECK(m.maxCapsulePen <= 0.0005f);
-        CHECK(m.minLayer1Over0 >= 0.f);
-        CHECK(m.minLayer2Over1 >= 0.f);
-        runFlipsTotal += m.flippedCreases;
-    }
-    const auto endRun = measureClothState(solver, g.asset);
-    CHECK(endRun.maxCreaseDriftDeg <= 5.0f);
-    CHECK(runFlipsTotal == 0u);
-    CHECK(endRun.flippedCreases == 0u);
-    CHECK(gust.queries == 150u * 4u); // Exactly 1 wind sample per active garment region (4 regions) per tick!
+    CHECK_MESSAGE(pSwept.z >= 0.1795f,
+                  "[kick_sheet] swept_contact: center_z=" << (pSwept.z * 1000.f) << " mm < 179.5 mm vert=" << (3 * cols + 2) << " tick=1");
+    CHECK_MESSAGE(pUnswept.z < 0.05f,
+                  "[kick_sheet] unswept_control: center_z=" << (pUnswept.z * 1000.f) << " mm >= 50.0 mm vert=" << (3 * cols + 2) << " tick=1");
 }
 
 TEST_CASE("cloth handles teleport, frame-rate invariance (60/90/144 Hz), bad-position poison, and bit-identical replay") {

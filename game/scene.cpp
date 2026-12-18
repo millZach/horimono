@@ -56,7 +56,8 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
     if (name.empty())
         name = automatic && !fs::exists(art / "cooked" / "yard.scene") ? "playground" : "yard";
     if (fs::path(name).filename() != name) throw std::runtime_error("Expected a scene name, not a path");
-    auto folder = automatic && (name == "fixture" || name == "playground") ? base / "fixtures" : art / "cooked";
+    auto folder = automatic && (name == "fixture" || name == "playground" || name == "materials")
+                ? base / "fixtures" : art / "cooked";
     auto path = folder / (name + ".scene");
     if (!fs::exists(path)) throw std::runtime_error("Missing " + path.string() + ". Run tatara-cook first.");
     std::cout << "Loading " << path.string() << '\n';

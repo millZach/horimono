@@ -1,4 +1,5 @@
 #include "renderer.hpp"
+#include "shadow_boxes.hpp"
 #include "skin_lut.hpp"
 #include <tatara/wind.h>
 #include <algorithm>
@@ -34,13 +35,7 @@ struct ShadowStateData {
     glm::uvec4 flags;
 };
 
-struct ShadowCasterBoxData {
-    glm::vec4 minPos;
-    glm::vec4 maxPos;
-};
-
-constexpr uint32_t maxShadowDirtyBoxes = 128;
-static_assert(sizeof(ShadowStateData) == 64 && sizeof(ShadowCasterBoxData) == 32);
+static_assert(sizeof(ShadowStateData) == 64);
 
 void expandBox(const glm::mat4& transform, const glm::vec3& lo, const glm::vec3& hi,
                glm::vec3& outLo, glm::vec3& outHi) {
@@ -587,8 +582,7 @@ void Renderer::parameters(const Camera& camera, float dt) {
         const bool sunMoved = frameNumber && (delta > 1e-6f || sunDelta > 1e-4f);
         const bool scaleChanged = frameNumber &&
             (previousRenderSize.width != size.width || previousRenderSize.height != size.height);
-        std::array<ShadowCasterBoxData, maxShadowDirtyBoxes> boxes{};
-        uint32_t boxCount = 0;
+        ShadowDirtyList dirty;
         if (daylight.irradiance > 0.f) {
             // Project the camera frustum [0.045, 90 m] into the light basis so casters that
             // cannot cast a shadow into the visible frustum are culled conservatively.
@@ -634,8 +628,6 @@ void Renderer::parameters(const Camera& camera, float dt) {
             // sharing a placement origin so every active moving/windy caster stays within budget.
             // maxPos.w encodes caster speed bound: -1 = fast (skinned/rigid), >0 = slow wind (m/frame).
             const float frameStep = (dt > 0.f && std::isfinite(dt)) ? std::clamp(dt, 1.f / 240.f, 1.f / 15.f) : (1.f / 60.f);
-            std::array<glm::vec3, maxShadowDirtyBoxes> boxOrigins{};
-            std::array<uint8_t, maxShadowDirtyBoxes> boxKinds{};
             for (const auto& draw : world.draws) {
                 const auto& range = world.ranges[draw.meshIndex()];
                 if (range.clear || !draw.indexCount) continue;
@@ -666,49 +658,10 @@ void Renderer::parameters(const Camera& camera, float dt) {
                                  range.windFadeStep, 1e-5f, 0.25f);
                 const glm::vec3 origin = glm::vec3(draw.transform[3]);
                 const uint8_t kind = skinned ? 1u : (moved ? 3u : 2u);
-                uint32_t mergeIdx = UINT32_MAX;
-                if (skinned || (windy && !moved)) {
-                    for (uint32_t bi = 0; bi < boxCount; ++bi) {
-                        if (boxKinds[bi] == kind &&
-                            glm::dot(boxOrigins[bi] - origin, boxOrigins[bi] - origin) < 1e-6f) {
-                            mergeIdx = bi;
-                            break;
-                        }
-                    }
-                }
-                if (mergeIdx != UINT32_MAX) {
-                    const glm::vec3 mergedLo = glm::min(glm::vec3(boxes[mergeIdx].minPos), lo);
-                    const glm::vec3 mergedHi = glm::max(glm::vec3(boxes[mergeIdx].maxPos), hi);
-                    const float mergedStep = fast ? -1.f : std::max(boxes[mergeIdx].maxPos.w, boxStep);
-                    boxes[mergeIdx] = {{mergedLo, 0.5f * glm::length(mergedHi - mergedLo)}, {mergedHi, mergedStep}};
-                } else if (boxCount < maxShadowDirtyBoxes) {
-                    boxOrigins[boxCount] = origin;
-                    boxKinds[boxCount] = kind;
-                    boxes[boxCount++] = {{lo, 0.5f * glm::length(hi - lo)}, {hi, boxStep}};
-                } else if (fast) {
-                    // Never allow slow wind boxes to evict a skinned or rigidly moving caster.
-                    for (uint32_t bi = boxCount; bi-- > 0;) {
-                        if (boxKinds[bi] == 2u) {
-                            boxOrigins[bi] = origin;
-                            boxKinds[bi] = kind;
-                            boxes[bi] = {{lo, 0.5f * glm::length(hi - lo)}, {hi, boxStep}};
-                            break;
-                        }
-                    }
-                }
+                dirty.add(lo, hi, boxStep, origin, kind, skinned || (windy && !moved));
             }
         }
-        if (boxCount > 1) {
-            // Sort fast casters (maxPos.w <= 0) first, then slow wind casters by descending
-            // speed bound so the shader can early-out on the first bracketing dirty box.
-            std::sort(boxes.begin(), boxes.begin() + boxCount,
-                [](const ShadowCasterBoxData& a, const ShadowCasterBoxData& b) {
-                    const bool af = a.maxPos.w <= 0.f;
-                    const bool bf = b.maxPos.w <= 0.f;
-                    if (af != bf) return af;
-                    return a.maxPos.w > b.maxPos.w;
-                });
-        }
+        dirty.sortFastFirst();
         sdata.previousSun = {frameNumber ? previousSunDir : daylight.direction, sunDelta};
         sdata.projInfo = {0.5f * w * projScale / aspect, 0.5f * h * projScale, std::tan(daylight.radius), 0.f};
         sdata.prevSizeJitter = {
@@ -716,9 +669,9 @@ void Renderer::parameters(const Camera& camera, float dt) {
             static_cast<float>(frameNumber ? previousRenderSize.height : size.height),
             previousJitterPx.x, previousJitterPx.y
         };
-        sdata.flags = {boxCount, sunMoved ? 1u : 0u, scaleChanged ? 1u : 0u, 0u};
+        sdata.flags = {dirty.count, sunMoved ? 1u : 0u, scaleChanged ? 1u : 0u, 0u};
         shadowState.write(&sdata, sizeof(sdata));
-        if (boxCount) shadowDirty.write(boxes.data(), sizeof(ShadowCasterBoxData) * boxCount);
+        if (dirty.count) shadowDirty.write(dirty.boxes.data(), sizeof(ShadowCasterBoxData) * dirty.count);
         previousSunDir = daylight.direction;
         previousRenderSize = size;
         previousJitterPx = {data.jitter.x * w, data.jitter.y * h};

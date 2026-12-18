@@ -2,8 +2,11 @@
 #include "../engine/shaders/neutral.h"
 #include "daylight.hpp"
 #include "lights.hpp"
+#include "shadow_boxes.hpp"
 #include "skin_lut.hpp"
+#include "wind_pool.hpp"
 #include <tatara/wind.h>
+#include <glm/gtc/matrix_transform.hpp>
 
 TEST_CASE("a camera turn fades light slots between two sets of visible sources") {
     tatara::Scene scene;
@@ -169,22 +172,165 @@ TEST_CASE("deterministic travelling wind field is exact, periodic and bounded") 
     CHECK(maxTree <= 0.17f);
     CHECK(maxCloth > 0.03f);
     CHECK(maxCloth <= 0.10f);
-    // Analytical speed bound covers finite-difference sway velocity for both trees and cloth.
+    // Analytical speed bound covers dense finite-difference sway + flutter velocity for both trees and cloth.
+    // Sampling covers (t, x, z, phi) densely enough that an underestimated tree bound like 0.11 m/s fails.
     const double stepT = 1.0 / 600.0;
-    float maxTreeV = 0.f, maxClothV = 0.f;
-    for (int i = 0; i < 200; ++i) {
-        const auto wA = tatara::makeWindField(dir, 1.f, origin, i * 0.17);
-        const auto wB = tatara::makeWindField(dir, 1.f, origin, i * 0.17 + stepT);
-        const glm::vec3 pt = origin + glm::vec3(i * 0.29f - 20.f, 4.f, (i % 13) * 1.7f - 10.f);
-        maxTreeV = std::max(maxTreeV, glm::distance(
-            tatara::windTreeDisplacement(wA, pt, 1.f, 0.23f, 1.f, 0.f),
-            tatara::windTreeDisplacement(wB, pt, 1.f, 0.23f, 1.f, 0.f)) / static_cast<float>(stepT));
-        maxClothV = std::max(maxClothV, glm::distance(
-            tatara::windClothDisplacement(wA, pt, 1.f, 0.23f, 1.f),
-            tatara::windClothDisplacement(wB, pt, 1.f, 0.23f, 1.f)) / static_cast<float>(stepT));
+    float maxTreeSwayV = 0.f, maxTreeFlutterV = 0.f, maxClothV = 0.f;
+    for (int it = 0; it < 40; ++it) {
+        const double t = it * 0.25;
+        const auto wA = tatara::makeWindField(dir, 1.f, origin, t);
+        const auto wB = tatara::makeWindField(dir, 1.f, origin, t + stepT);
+        for (int ix = 0; ix < 10; ++ix) {
+            for (int iz = 0; iz < 5; ++iz) {
+                const glm::vec3 pt = origin + glm::vec3(ix * 4.f, 4.f, iz * 6.f);
+                for (int ip = 0; ip < 8; ++ip) {
+                    const float phi = ip * 0.125f;
+                    maxTreeSwayV = std::max(maxTreeSwayV, glm::distance(
+                        tatara::windTreeDisplacement(wA, pt, 1.f, phi, 1.f, 0.f),
+                        tatara::windTreeDisplacement(wB, pt, 1.f, phi, 1.f, 0.f)) / static_cast<float>(stepT));
+                    maxTreeFlutterV = std::max(maxTreeFlutterV, glm::distance(
+                        tatara::windTreeDisplacement(wA, pt, 1.f, phi, 1.f, 1.f),
+                        tatara::windTreeDisplacement(wB, pt, 1.f, phi, 1.f, 1.f)) / static_cast<float>(stepT));
+                    maxClothV = std::max(maxClothV, glm::distance(
+                        tatara::windClothDisplacement(wA, pt, 1.f, phi, 1.f),
+                        tatara::windClothDisplacement(wB, pt, 1.f, phi, 1.f)) / static_cast<float>(stepT));
+                }
+            }
+        }
     }
     const auto unitWind = tatara::makeWindField(dir, 1.f, origin, 0.0);
-    CHECK(maxTreeV <= tatara::windMaxSpeed(unitWind, false) * 1.01f);
-    CHECK(maxClothV <= tatara::windMaxSpeed(unitWind, true) * 1.01f);
+    CHECK(maxTreeSwayV > 0.115f);
+    CHECK(maxTreeFlutterV > 0.140f);
+    CHECK(maxClothV > 0.110f);
+    CHECK(maxTreeSwayV <= tatara::windMaxSpeed(unitWind, false));
+    CHECK(maxTreeFlutterV <= tatara::windMaxSpeed(unitWind, false));
+    CHECK(maxClothV <= tatara::windMaxSpeed(unitWind, true));
     CHECK(tatara::windMaxSpeed(calm, false) == 0.f);
+}
+
+TEST_CASE("windHistoryLimit scales monotonically with penumbra width and clamps to [4, 16]") {
+    const float tanRho = std::tan(glm::radians(0.24f));
+    // Close contact / fast step clamps to minimum 4 frames.
+    CHECK(tatara::windHistoryLimit(0.f, tanRho, 0.002f) == doctest::Approx(4.f));
+    CHECK(tatara::windHistoryLimit(0.5f, tanRho, 0.010f) == doctest::Approx(4.f));
+    // Wide distant foliage penumbra clamps to maximum 16 frames (one 4x4 stratified sun-disk cycle).
+    CHECK(tatara::windHistoryLimit(30.f, tanRho, 0.001f) == doctest::Approx(16.f));
+    // Mid-range penumbra scales proportionally to blocker distance and inversely to per-frame speed.
+    const float nearN = tatara::windHistoryLimit(4.f, tanRho, 0.002f);
+    const float farN = tatara::windHistoryLimit(10.f, tanRho, 0.002f);
+    const float fastN = tatara::windHistoryLimit(10.f, tanRho, 0.004f);
+    CHECK(nearN > 4.f);
+    CHECK(farN > nearN);
+    CHECK(farN <= 16.f);
+    CHECK(fastN < farN);
+    // Tiny/zero dirtyStep safely saturates at 16 without NaN or Inf.
+    CHECK(tatara::windHistoryLimit(5.f, tanRho, 0.f) == doctest::Approx(16.f));
+}
+
+TEST_CASE("ShadowDirtyList coalesces ranges, sorts fast-first and prevents slow boxes from evicting fast ones") {
+    tatara::ShadowDirtyList list(4);
+    // Coalesce two slow ranges sharing one placement origin, keeping the larger speed bound.
+    list.add({0, 0, 0}, {1, 2, 1}, 0.001f, {10, 0, 0}, 2u, true);
+    list.add({0.5f, 1, 0}, {2, 3, 1}, 0.003f, {10, 0, 0}, 2u, true);
+    REQUIRE(list.count == 1u);
+    CHECK(list.boxes[0].minPos.x == doctest::Approx(0.f));
+    CHECK(list.boxes[0].maxPos.x == doctest::Approx(2.f));
+    CHECK(list.boxes[0].maxPos.w == doctest::Approx(0.003f));
+
+    // Fill remaining 3 slots with slow boxes of varying speeds.
+    list.add({0, 0, 0}, {1, 1, 1}, 0.0015f, {20, 0, 0}, 2u, true);
+    list.add({0, 0, 0}, {1, 1, 1}, 0.0050f, {30, 0, 0}, 2u, true);
+    list.add({0, 0, 0}, {1, 1, 1}, 0.0020f, {40, 0, 0}, 2u, true);
+    REQUIRE(list.count == 4u);
+
+    // A fast skinned caster must evict a slow wind box when full.
+    list.add({-1, 0, -1}, {1, 2, 1}, -1.f, {0, 0, 0}, 1u, true);
+    // A second fast rigid mover evicts another slow wind box.
+    list.add({5, 0, 5}, {6, 1, 6}, -1.f, {5, 0, 5}, 3u, false);
+    REQUIRE(list.count == 4u);
+
+    list.sortFastFirst();
+    CHECK(list.boxes[0].maxPos.w <= 0.f);
+    CHECK(list.boxes[1].maxPos.w <= 0.f);
+    CHECK(list.boxes[2].maxPos.w > 0.f);
+    CHECK(list.boxes[3].maxPos.w > 0.f);
+    CHECK(list.boxes[2].maxPos.w >= list.boxes[3].maxPos.w);
+
+    // When all slots are fast, a slow wind box must never evict any fast box.
+    tatara::ShadowDirtyList fastFull(2);
+    fastFull.add({0, 0, 0}, {1, 1, 1}, -1.f, {0, 0, 0}, 1u, true);
+    fastFull.add({2, 0, 0}, {3, 1, 1}, -1.f, {2, 0, 0}, 3u, false);
+    fastFull.add({4, 0, 0}, {5, 1, 1}, 0.004f, {4, 0, 0}, 2u, true);
+    REQUIRE(fastFull.count == 2u);
+    CHECK(fastFull.boxes[0].maxPos.w <= 0.f);
+    CHECK(fastFull.boxes[1].maxPos.w <= 0.f);
+}
+
+TEST_CASE("WindPool handles slot enter, settle-before-release, slot saturation and focus easing") {
+    tatara::Scene scene;
+    scene.wind = {glm::normalize(glm::vec3(1.f, 0.f, 0.f)), 0.75f, {0.f, 0.f, 0.f}, 20.f, 15.f, 20.f};
+    // Mesh 0 = static crown; Meshes 1..3 = 3 dynamic slots shared across 5 trees.
+    scene.meshes.resize(4);
+    const float xs[5] = {2.f, 5.f, 9.5f, 11.f, 14.f};
+    tatara::WindPool pool;
+    pool.templates.push_back({0u, 0u, 3u, 100u, 1.f, false});
+    for (uint32_t s = 0; s < 3; ++s) {
+        pool.slots.push_back({0u, 1u + s, 10u, 0u, 10u * (s + 1u), 10u * s, -1, 0.f, 0.f});
+    }
+    pool.slotActive.assign(3, 0u);
+    pool.placementsCpu.resize(3);
+    for (uint32_t i = 0; i < 5; ++i) {
+        auto xf = glm::translate(glm::mat4{1}, {xs[i], 0.f, 0.f});
+        scene.objects.push_back({0u, xf, xf, i});
+        pool.candidates.push_back({0u, xf, glm::mat4{1}, {xs[i], 0.f, 0.f}, -1});
+    }
+
+    // 1. More trees (5) than slots (3) inside rMax=20: nearest 3 bind with reset bit set; 4th & 5th stay static.
+    CHECK(pool.update(scene, {0.f, 0.f, 0.f}));
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(pool.candidates[i].slot >= 0);
+        const auto si = static_cast<size_t>(pool.candidates[i].slot);
+        CHECK(pool.slotActive[si] == 1u);
+        CHECK((pool.placementsCpu[si].layout.w & 0x80000000u) != 0u); // previousPositions reset on enter
+        CHECK(pool.resolvedMesh(scene.objects[i]) == pool.slots[si].dynMeshIndex);
+    }
+    CHECK(pool.candidates[3].slot == -1);
+    CHECK(pool.candidates[4].slot == -1);
+    CHECK(pool.resolvedMesh(scene.objects[3]) == 0u);
+    CHECK(pool.resolvedMesh(scene.objects[4]) == 0u);
+    // Fade decreases smoothly toward the 4th tree cutoff so boundary trees do not pop.
+    CHECK(pool.slots[static_cast<size_t>(pool.candidates[2].slot)].lastFade <
+          pool.slots[static_cast<size_t>(pool.candidates[0].slot)].lastFade);
+    CHECK(pool.slots[static_cast<size_t>(pool.candidates[2].slot)].lastFade > 0.f);
+
+    // 2. Continuing frame clears the previousPositions reset bit while keeping the same slots.
+    const int32_t slot0 = pool.candidates[0].slot;
+    CHECK(pool.update(scene, {0.f, 0.f, 0.f}));
+    CHECK(pool.candidates[0].slot == slot0);
+    CHECK((pool.placementsCpu[static_cast<size_t>(slot0)].layout.w & 0x80000000u) == 0u);
+
+    // 3. Moving focus far away triggers a 1-frame rest settle (fade=0, still active & owned), then releases on frame 2.
+    CHECK(pool.update(scene, {100.f, 0.f, 0.f}));
+    for (uint32_t i = 0; i < 3; ++i) {
+        REQUIRE(pool.candidates[i].slot >= 0);
+        const auto si = static_cast<size_t>(pool.candidates[i].slot);
+        CHECK(pool.slotActive[si] == 1u);
+        CHECK(pool.placementsCpu[si].anchorFade.w == 0.f);
+        CHECK(pool.slots[si].lastFade == 0.f);
+    }
+    pool.update(scene, {100.f, 0.f, 0.f});
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK(pool.candidates[i].slot == -1);
+        CHECK(pool.resolvedMesh(scene.objects[i]) == 0u);
+    }
+    for (uint8_t a : pool.slotActive) CHECK(a == 0u);
+
+    // 4. Focus easing across a 3.5 m F2 jump moves smoothly (< 0.2 m on frame 1) and converges.
+    pool.focusCurrent = {0.f, 0.f, 0.f};
+    pool.focusInitialized = true;
+    const glm::vec3 step1 = pool.stepFocus({3.5f, 0.f, 0.f}, 1.f / 60.f);
+    CHECK(step1.x > 0.05f);
+    CHECK(step1.x < 0.20f);
+    for (int f = 0; f < 180; ++f) pool.stepFocus({3.5f, 0.f, 0.f}, 1.f / 60.f);
+    CHECK(glm::distance(pool.focusCurrent, glm::vec3(3.5f, 0.f, 0.f)) < 0.02f);
 }

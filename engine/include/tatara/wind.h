@@ -139,12 +139,30 @@ inline float3 windClothDisplacement(WindField w, float3 worldRest, float weight,
 // Analytical upper bound on world-space vertex sway speed (metres/second) at unit
 // weight and fade, derived from the amplitudes and angular frequencies above:
 //   |dA/dt| <= 2*pi*(0.24*0.10 + 0.11*0.16)*S = 0.2614*S, |dH/dt| <= 2*pi*0.12*0.16*S = 0.1206*S.
-//   Tree sway peak:  |v| <= sqrt(0.151^2 + 0.053^2)*S = 0.160*S m/s (needle flutter stays <= +-5 mm).
-//   Cloth sway peak: |v| <= sqrt(0.102^2 + 0.118^2 + 0.025^2)*S = 0.158*S m/s.
+//   Tree sway + flutter peak: <= 0.160*S m/s (measured dense peak ~0.120 sway, ~0.146 with flutter).
+//   Cloth sway peak:          <= 0.158*S m/s.
 inline float windMaxSpeed(WindField w, bool isCloth) {
     const float S = w.directionStrength.w;
     if (S <= 0.f) return 0.f;
     return (isCloth ? 0.158f : 0.160f) * S;
+}
+
+#ifdef __cplusplus
+inline float windMaxF(float a, float b) { return std::max(a, b); }
+inline float windClampF(float x, float lo, float hi) { return std::clamp(x, lo, hi); }
+#else
+float windMaxF(float a, float b) { return max(a, b); }
+float windClampF(float x, float lo, float hi) { return clamp(x, lo, hi); }
+#endif
+
+// Effective EMA length N for a slow wind-deformed caster so the EMA lag
+// (N - 1) * step stays within ~35% of the physical penumbra width 2 * d * tan(sunRadius).
+// Capped at 16 (one complete 4x4 stratified sun-disk cycle; ~31 effective EMA samples)
+// so wide foliage penumbras average cleanly without lagging behind gust cycles.
+inline float windHistoryLimit(float dWind, float tanRho, float dirtyStep) {
+    const float penumbra = 2.f * windMaxF(dWind, 0.f) * tanRho;
+    const float lagFrames = 0.35f * penumbra / windMaxF(dirtyStep, 1e-5f);
+    return windClampF(1.f + lagFrames, 4.f, 16.f);
 }
 
 #ifdef __cplusplus

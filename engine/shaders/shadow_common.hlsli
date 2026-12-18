@@ -247,13 +247,3 @@ float2 receiverDirtyStepAtDistances(float3 p, float3 l, float tanRho, float dA, 
     }
     return float2(0.0, 0.0);
 }
-
-// Effective EMA length N for a slow wind-deformed caster so the EMA lag
-// (N - 1) * step stays within ~35% of the physical penumbra width 2 * d * tan(sunRadius).
-// Capped at 16 (one complete 4x4 stratified sun-disk cycle; ~31 effective EMA samples)
-// so wide foliage penumbras average cleanly without lagging behind gust cycles.
-float windHistoryLimit(float dWind, float tanRho, float dirtyStep) {
-    float penumbra = 2.0 * max(dWind, 0.0) * tanRho;
-    float lagFrames = 0.35 * penumbra / max(dirtyStep, 1e-5);
-    return clamp(1.0 + lagFrames, 4.0, 16.0);
-}

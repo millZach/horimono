@@ -192,4 +192,7 @@ struct Scene {
         update({dt, seconds, objects, materials, joints, input, hours});
     }
 };
+
+// Normalized direction to the active directional light (sun or moon) at hours.
+glm::vec3 lightDirection(const Scene& scene, float hours);
 } // namespace tatara

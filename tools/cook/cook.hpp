@@ -55,4 +55,5 @@ struct Cache {
     void folderTree(const fs::path& path);
 };
 void saveScene(const Cache& cache, const std::string& name, Manifest& data);
+std::vector<RigCamera> loadRigCameras(const fs::path& file, const Skeleton& skeleton);
 } // namespace cook

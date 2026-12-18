@@ -12,6 +12,7 @@ In the art repo, each place or character has an `export/` folder:
 | `<scene>.scene.json` | A place: where each asset sits, plus cameras, markers and the sun |
 | `<scene>.budget.json` | The triangle and texture limits the cooker enforces for that scene |
 | `<clip>.glb` | One animation clip on a character's skeleton, with no mesh |
+| `<character>.cameras.json` | *(Draft)* Optional named cameras in a character's local space, with the pose held for each |
 
 ## Space and scale
 
@@ -52,6 +53,40 @@ In the art repo, each place or character has an `export/` folder:
 - One skeleton of 128 joints or fewer, with a joint named `root` on the ground under the hips. Movement over the ground is animated on `root`.
 - Four weights a vertex at most, normalised.
 - A clip file holds the skeleton and one animation, sampled at 30 frames a second. Its name is the clip's name: `walk.glb`, `jump-takeoff.glb`.
+- If an assembled `<character>.glb` exists in `characters/<character>/export/`, the cooker uses it instead of partial model GLBs in the same folder (mirroring `<place>.scene.json` in place exports), while still checking against `skeleton.glb` when present.
+
+## Character cameras (Draft)
+
+Named views fixed to a character (such as `ref-face`, `ref-front`, `ref-side`, `ref-back`) live beside the character's GLB in `characters/<name>/export/<name>.cameras.json`. The file is optional: a character with no reference views omits it without error. The engine treats it generically as a set of named cameras in a rig's local space.
+
+```json
+{
+  "poses": {
+    "relaxed": {
+      "upper_arm.L": { "rotation": [0, 0, 0, 1] }
+    },
+    "portrait": {
+      "head": { "rotation": [0, 0, 0, 1] },
+      "eye.L": { "rotation": [0, 0, 0, 1] }
+    }
+  },
+  "cameras": [
+    {
+      "name": "ref-face",
+      "position": [-0.073206, 1.565, 0.993203],
+      "rotation": [0.004738, -0.038387, 0.000182, 0.999252],
+      "vertical_fov_degrees": 23.913168,
+      "pose": "portrait",
+      "hour": 15.5,
+      "light_azimuth_degrees": 38.0
+    }
+  ]
+}
+```
+
+- **Coordinates.** Camera `position` (metres) and `rotation` (unit `xyzw` quaternion, camera looking along local `-Z` with `+Y` up) are in the rig's glTF space (`+Y` up, character faces `+Z`).
+- **Poses.** `"poses"` is an optional map of pose name to joint-local glTF transforms (`translation`, `rotation`, `scale`). Any omitted joint or channel keeps that joint's bind rest transform. A camera without `"pose"` uses the bind rest pose. The cooker validates every joint name against the rig's skeleton and bakes the full pose into `<name>.rig`.
+- **Lighting (yard comparisons).** Character reference cameras are lit by the yard's own real light at a stated hour — never a studio lamp, keeping ADR 0012's fixed exposure and Khronos PBR Neutral curve intact. Each camera may specify a default `"hour"` (used when `--time` is not passed; `--time` always overrides it) and an optional `"light_azimuth_degrees"` (angle to the viewer's left from the camera-to-subject axis). When `"light_azimuth_degrees"` is present, the game stands the character at `player-start` and turns the rig and camera together about `+Y` so the active directional light sits at that angle to the viewed side. For Arata's comparison views, `"hour": 15.5` (normal afternoon yard daylight at ~47° elevation, outside the low-morning 07:30 sun-strength ramp so sunlit skin and ivory cloth keep their midtones, clearing all roofs and trees at `player-start`) and `"light_azimuth_degrees": 38.0` light the face, front, side and back evenly from viewer's front-left against the calm south plaster wall and open sky.
 
 ## The scene file
 

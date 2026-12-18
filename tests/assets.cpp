@@ -120,4 +120,9 @@ TEST_CASE("a cooked rig shares its bind pose, has four-weight vertices and moves
     CHECK(movement(clip, 0, .5f, true).translation.z == doctest::Approx(.67));
     scene.advance(.5f, .5f);
     CHECK(std::ranges::any_of(scene.joints, [](const auto& m) { return glm::length(glm::vec3(m[3])) > .1f; }));
+
+    auto trajectories = loadTrajectories("fixtures/figure.rig");
+    REQUIRE(trajectories.size() == 11);
+    CHECK(trajectories.at("walk").size() == clip.trajectory.size());
+    CHECK(glm::length(lightDirection(scene, 7.5f)) == doctest::Approx(1.f));
 }

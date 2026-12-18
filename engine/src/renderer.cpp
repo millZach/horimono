@@ -217,7 +217,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
                 if (world.windCount) {
                     programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, windPass);
                     for (uint32_t i = 0; i < static_cast<uint32_t>(world.windDispatchCounts.size()); ++i) {
-                        if (!world.windSlotActive[i]) continue;
+                        if (!world.windPool.slotActive[i]) continue;
                         const uint32_t n = world.windDispatchCounts[i];
                         if (!n) continue;
                         vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
@@ -963,7 +963,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     }
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
-    world.updateWind(scene_, scene_.wind.hasFocus ? scene_.wind.focus : scene_.wind.origin);
+    world.updateWind(scene_, scene_.wind.focusPoint());
     if (auto capacity = world.update(scene_)) {
         acceleration.reserve(capacity);
         programs.buffer(Binding::objects, world.instances);

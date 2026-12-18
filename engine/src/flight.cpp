@@ -110,7 +110,6 @@ Camera Navigation::advance(Scene& scene, Input input, float dt, float seconds, b
     if (flying) {
         Flight::fly(camera, input, dt);
         scene.wind.focus = camera.eye;
-        scene.wind.hasFocus = true;
     } else camera = scene.camera(seconds);
     return camera;
 }

@@ -59,11 +59,7 @@ void World::load(Scene& scene) {
     // dynamic slots receive private posed vertex slices, previous-position slices
     // and updatable BLASes sharing one compact 16-byte immutable rest copy per template.
     std::vector<WindRest> windRestCpu;
-    windPlacementsCpu.clear();
-    windTemplates.clear();
-    windCandidates.clear();
-    windSlots.clear();
-    windSlotActive.clear();
+    windPool.clear();
     windDispatchCounts.clear();
     std::map<size_t, WindBinding> windBindings;
     const float windStrength = scene.wind.strength;
@@ -72,7 +68,7 @@ void World::load(Scene& scene) {
     const float windFadeEnd = scene.wind.fadeEnd;
     const float windEffectiveRadius =
         (windFadeEnd > windFadeStart) ? std::min(windActiveRadius, windFadeEnd) : windActiveRadius;
-    const glm::vec3 initFocus = scene.wind.hasFocus ? scene.wind.focus : scene.wind.origin;
+    const glm::vec3 initFocus = scene.wind.focusPoint();
 
     if (windStrength > 0.f && !scene.meshes.empty()) {
         const size_t origMeshes = scene.meshes.size();
@@ -300,13 +296,13 @@ void World::load(Scene& scene) {
             scene.meshes[m] = std::move(staticCrown);
             const uint32_t staticCrownIdx = static_cast<uint32_t>(m);
 
-            const uint32_t tmplIdx = static_cast<uint32_t>(windTemplates.size());
-            const uint32_t firstSlot = static_cast<uint32_t>(windSlots.size());
-            windTemplates.push_back({staticCrownIdx, restBase, firstSlot, static_cast<uint32_t>(slotCount),
-                                     triCount, maxWeight, meshHasCloth[m]});
+            const uint32_t tmplIdx = static_cast<uint32_t>(windPool.templates.size());
+            const uint32_t firstSlot = static_cast<uint32_t>(windPool.slots.size());
+            windPool.templates.push_back({staticCrownIdx, firstSlot, static_cast<uint32_t>(slotCount),
+                                          triCount, maxWeight, meshHasCloth[m]});
 
             for (size_t si = 0; si < slotCount; ++si) {
-                const uint32_t slotIdx = static_cast<uint32_t>(windSlots.size());
+                const uint32_t slotIdx = static_cast<uint32_t>(windPool.slots.size());
                 Mesh dyn;
                 dyn.vertices = dynVerts;
                 dyn.indices = dynIndices;
@@ -314,28 +310,29 @@ void World::load(Scene& scene) {
                 dyn.objectCount = srcObjectCount;
                 const size_t dynMeshIdx = scene.meshes.size();
                 scene.meshes.push_back(std::move(dyn));
-                windPlacementsCpu.push_back({glm::mat4(1.f), glm::mat4(1.f), glm::vec4(0.f), {}});
-                windSlots.push_back({tmplIdx, static_cast<uint32_t>(dynMeshIdx),
-                                     static_cast<uint32_t>(dynVerts.size()), restBase, 0u, 0u, -1, 0.f, true});
+                windPool.placementsCpu.push_back({glm::mat4(1.f), glm::mat4(1.f), glm::vec4(0.f), {}});
+                windPool.slots.push_back({tmplIdx, static_cast<uint32_t>(dynMeshIdx),
+                                          static_cast<uint32_t>(dynVerts.size()), restBase, 0u, 0u, -1, 0.f});
                 windBindings[dynMeshIdx] = {restBase, slotIdx, meshHasCloth[m]};
                 windDynTriangles += triCount;
                 ++windSlotTotal;
             }
 
             for (const auto& c : candidates) {
+                const uint32_t candIdx = static_cast<uint32_t>(windPool.candidates.size());
                 const auto origObj = scene.objects[c.objIdx];
                 scene.objects[c.objIdx].mesh = staticCrownIdx;
-                windCandidates.push_back({static_cast<uint32_t>(c.objIdx), tmplIdx,
-                                          origObj.transform, c.invLinear, c.worldCenter, -1});
+                scene.objects[c.objIdx].windTag = candIdx;
+                windPool.candidates.push_back({tmplIdx, origObj.transform, c.invLinear, c.worldCenter, -1});
                 if (staticMeshIdx != UINT32_MAX)
                     scene.objects.push_back({staticMeshIdx, origObj.transform, origObj.previous});
             }
         }
-        windMaxActiveRanges = std::max<uint32_t>(initNearRanges, 96u);
-        windMaxActiveTris = std::max<uint32_t>(initNearTris, 280000u);
+        windPool.maxActiveRanges = std::max<uint32_t>(initNearRanges, 96u);
+        windPool.maxActiveTris = std::max<uint32_t>(initNearTris, 280000u);
         if (windSlotTotal) {
-            std::cout << "Wind: " << windSlotTotal << " dynamic slots (" << windCandidates.size()
-                      << " candidates across " << windTemplates.size() << " templates), "
+            std::cout << "Wind: " << windSlotTotal << " dynamic slots (" << windPool.candidates.size()
+                      << " candidates across " << windPool.templates.size() << " templates), "
                       << windDynTriangles << " pool triangles, " << windRestCpu.size()
                       << " unique rest vertices, " << windStaticSplitTriangles
                       << " static trunk triangles split\n";
@@ -420,10 +417,10 @@ void World::load(Scene& scene) {
             part.windSlot = static_cast<int32_t>(wb.slotIndex);
             part.windFade = 0.f;
             part.windCloth = wb.isCloth;
-            auto& slot = windSlots[wb.slotIndex];
+            auto& slot = windPool.slots[wb.slotIndex];
             slot.outputBase = part.firstVertex;
             slot.prevBase = prevBase;
-            windPlacementsCpu[wb.slotIndex].layout = {part.vertexCount, wb.restBase, part.firstVertex, prevBase};
+            windPool.placementsCpu[wb.slotIndex].layout = {part.vertexCount, wb.restBase, part.firstVertex, prevBase};
             windVertTotal += part.vertexCount;
         }
         ranges.push_back(part);
@@ -438,13 +435,13 @@ void World::load(Scene& scene) {
     }
     if (windVertTotal > 0) {
         windCount = windVertTotal;
-        windDispatchCounts.reserve(windPlacementsCpu.size());
-        for (const auto& p : windPlacementsCpu) windDispatchCounts.push_back(p.layout.x);
-        windSlotActive.assign(windSlots.size(), 0u);
+        windDispatchCounts.reserve(windPool.placementsCpu.size());
+        for (const auto& p : windPool.placementsCpu) windDispatchCounts.push_back(p.layout.x);
+        windPool.slotActive.assign(windPool.slots.size(), 0u);
         windRest.upload(gpu_, std::as_bytes(std::span(windRestCpu)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        windPlacements.create(gpu_, windPlacementsCpu.size() * sizeof(WindPlacement),
+        windPlacements.create(gpu_, windPool.placementsCpu.size() * sizeof(WindPlacement),
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
-        windPlacements.write(windPlacementsCpu.data(), windPlacementsCpu.size() * sizeof(WindPlacement));
+        windPlacements.write(windPool.placementsCpu.data(), windPool.placementsCpu.size() * sizeof(WindPlacement));
     }
     if (skinCount + windCount > 0) {
         previousPositions.create(gpu_, static_cast<size_t>(skinCount + windCount) * sizeof(glm::vec4),
@@ -482,184 +479,19 @@ void World::load(Scene& scene) {
     sky.upload(gpu_, scene.sky, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 }
 
-void World::updateWind(Scene& scene, glm::vec3 focus) {
-    if (windSlots.empty()) return;
-    std::fill(windSlotActive.begin(), windSlotActive.end(), 0u);
-    const size_t candCount = windCandidates.size();
-    std::vector<float> candDist(candCount, 0.f);
-    std::vector<float> desiredFade(candCount, 0.f);
-    std::vector<uint32_t> order;
-    order.reserve(candCount);
-
-    const float rMax = (scene.wind.fadeEnd > scene.wind.fadeStart)
-                     ? std::min(scene.wind.activeRadius, scene.wind.fadeEnd)
-                     : scene.wind.activeRadius;
-    const float fadeStart = std::min(scene.wind.fadeStart, rMax * 0.99f);
-    if (scene.wind.strength > 0.f && rMax > 0.f) {
-        for (size_t ci = 0; ci < candCount; ++ci) {
-            const auto& c = windCandidates[ci];
-            const float r = glm::length(glm::vec2(c.worldCenter.x - focus.x, c.worldCenter.z - focus.z));
-            candDist[ci] = r;
-            if (r < rMax) order.push_back(static_cast<uint32_t>(ci));
-        }
-        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-            const bool ca = windTemplates[windCandidates[a].templateIndex].isCloth;
-            const bool cb = windTemplates[windCandidates[b].templateIndex].isCloth;
-            if (ca != cb) return ca;
-            if (candDist[a] != candDist[b]) return candDist[a] < candDist[b];
-            return windCandidates[a].templateIndex < windCandidates[b].templateIndex;
-        });
-
-        // Respect the global per-frame range/triangle budget by shrinking rCut smoothly
-        // if a dense cluster ever exceeds the budget, so boundary trees fade to zero without pop.
-        float rCut = rMax;
-        uint32_t usedRanges = 0, usedTris = 0;
-        float lastTreeR = -1.f;
-        for (uint32_t ci : order) {
-            const auto& tmpl = windTemplates[windCandidates[ci].templateIndex];
-            if (tmpl.isCloth) {
-                ++usedRanges;
-                usedTris += tmpl.triCount;
-                continue;
-            }
-            const bool samePlacement = lastTreeR >= 0.f && std::abs(candDist[ci] - lastTreeR) < 1e-3f;
-            if (!samePlacement &&
-                (usedRanges + 1u > windMaxActiveRanges || usedTris + tmpl.triCount > windMaxActiveTris)) {
-                rCut = std::max(1.f, candDist[ci]);
-                break;
-            }
-            ++usedRanges;
-            usedTris += tmpl.triCount;
-            lastTreeR = candDist[ci];
-        }
-
-        // Enforce each template's bounded slot count with its own smooth fade cutoff.
-        std::vector<float> tmplCut(windTemplates.size(), rCut);
-        std::vector<uint32_t> tmplSeen(windTemplates.size(), 0u);
-        for (uint32_t ci : order) {
-            const uint32_t ti = windCandidates[ci].templateIndex;
-            const auto& tmpl = windTemplates[ti];
-            if (tmpl.isCloth) continue;
-            if (candDist[ci] >= rCut) continue;
-            if (tmplSeen[ti] >= tmpl.slotCount) {
-                if (tmplSeen[ti] == tmpl.slotCount) tmplCut[ti] = std::max(1.f, candDist[ci]);
-                ++tmplSeen[ti];
-                continue;
-            }
-            ++tmplSeen[ti];
-        }
-
-        for (uint32_t ci : order) {
-            const uint32_t ti = windCandidates[ci].templateIndex;
-            const auto& tmpl = windTemplates[ti];
-            const float cEnd = tmpl.isCloth ? rMax : tmplCut[ti];
-            const float r = candDist[ci];
-            if (r >= cEnd) continue;
-            const float cStart = (cEnd < rMax) ? std::min(fadeStart, cEnd * 0.80f) : fadeStart;
-            float fade = (cEnd > cStart) ? (1.f - glm::smoothstep(cStart, cEnd, r)) : 1.f;
-            if (tmpl.isCloth) fade = (cEnd > cStart) ? std::max(fade, r < fadeStart ? 1.f : fade) : 1.f;
-            if (fade > 1e-4f) desiredFade[ci] = fade;
-        }
+void World::updateWind(const Scene& scene, glm::vec3 focus) {
+    if (windPool.slots.empty()) return;
+    const bool anyWrite = windPool.update(scene, focus);
+    for (size_t si = 0; si < windPool.slots.size(); ++si) {
+        const auto& slot = windPool.slots[si];
+        const auto& tmpl = windPool.templates[slot.templateIndex];
+        ranges[slot.dynMeshIndex].windFade = (slot.candidate >= 0 && windPool.slotActive[si])
+            ? (slot.lastFade * tmpl.maxWeight) : 0.f;
     }
-
-    bool anyWrite = false;
-    // Step A: settle leaving slots to exact rest for one frame before releasing back to static crown.
-    for (size_t si = 0; si < windSlots.size(); ++si) {
-        auto& slot = windSlots[si];
-        if (slot.candidate < 0) continue;
-        const uint32_t ci = static_cast<uint32_t>(slot.candidate);
-        if (desiredFade[ci] > 0.f) continue;
-        if (slot.lastFade > 0.f) {
-            windPlacementsCpu[si].anchorFade.w = 0.f;
-            windPlacementsCpu[si].layout.w = slot.prevBase;
-            windSlotActive[si] = 1u;
-            slot.lastFade = 0.f;
-            slot.atRest = false;
-            ranges[slot.dynMeshIndex].windFade = 0.f;
-            anyWrite = true;
-        } else {
-            auto& cand = windCandidates[ci];
-            const auto& tmpl = windTemplates[cand.templateIndex];
-            scene.objects[cand.objectIndex].mesh = tmpl.staticCrownMesh;
-            cand.slot = -1;
-            slot.candidate = -1;
-            slot.atRest = true;
-            ranges[slot.dynMeshIndex].windFade = 0.f;
-        }
+    if (anyWrite) {
+        windPlacements.write(windPool.placementsCpu.data(),
+                             windPool.placementsCpu.size() * sizeof(WindPlacement));
     }
-
-    // Step B: update continuing active slots in place.
-    for (size_t si = 0; si < windSlots.size(); ++si) {
-        auto& slot = windSlots[si];
-        if (slot.candidate < 0) continue;
-        const uint32_t ci = static_cast<uint32_t>(slot.candidate);
-        const float fade = desiredFade[ci];
-        if (fade <= 0.f) continue;
-        const auto& tmpl = windTemplates[slot.templateIndex];
-        windPlacementsCpu[si].anchorFade.w = fade;
-        windPlacementsCpu[si].layout.w = slot.prevBase;
-        windSlotActive[si] = 1u;
-        slot.lastFade = fade;
-        slot.atRest = false;
-        ranges[slot.dynMeshIndex].windFade = fade * tmpl.maxWeight;
-        anyWrite = true;
-    }
-
-    // Step C: bind entering candidates (nearest first) into free template slots, resetting previousPositions.
-    for (uint32_t ci : order) {
-        const float fade = desiredFade[ci];
-        if (fade <= 0.f) continue;
-        auto& cand = windCandidates[ci];
-        if (cand.slot >= 0) continue;
-        const auto& tmpl = windTemplates[cand.templateIndex];
-        int32_t chosen = -1;
-        for (uint32_t s = tmpl.firstSlot; s < tmpl.firstSlot + tmpl.slotCount; ++s) {
-            if (windSlots[s].candidate < 0) {
-                chosen = static_cast<int32_t>(s);
-                break;
-            }
-        }
-        if (chosen < 0) {
-            // Rapid focus jump: steal a leaving/settling slot first, else a strictly farther owner.
-            float bestScore = -1.f;
-            for (uint32_t s = tmpl.firstSlot; s < tmpl.firstSlot + tmpl.slotCount; ++s) {
-                const int32_t owner = windSlots[s].candidate;
-                if (owner < 0) continue;
-                const bool leaving = desiredFade[static_cast<size_t>(owner)] <= 0.f;
-                const float dOwner = candDist[static_cast<size_t>(owner)];
-                if (!leaving && dOwner <= candDist[ci] + 0.5f) continue;
-                const float score = (leaving ? 1e6f : 0.f) + dOwner;
-                if (score > bestScore) {
-                    bestScore = score;
-                    chosen = static_cast<int32_t>(s);
-                }
-            }
-            if (chosen >= 0) {
-                auto& oldSlot = windSlots[static_cast<size_t>(chosen)];
-                auto& oldCand = windCandidates[static_cast<size_t>(oldSlot.candidate)];
-                scene.objects[oldCand.objectIndex].mesh = tmpl.staticCrownMesh;
-                oldCand.slot = -1;
-                oldSlot.candidate = -1;
-            }
-        }
-        if (chosen < 0) continue;
-        const size_t si = static_cast<size_t>(chosen);
-        auto& slot = windSlots[si];
-        slot.candidate = static_cast<int32_t>(ci);
-        cand.slot = chosen;
-        scene.objects[cand.objectIndex].mesh = slot.dynMeshIndex;
-        windPlacementsCpu[si] = {
-            cand.toWorld, cand.invLinear, glm::vec4(cand.worldCenter, fade),
-            {slot.vertexCount, slot.restBase, slot.outputBase, slot.prevBase | 0x80000000u}
-        };
-        windSlotActive[si] = 1u;
-        slot.lastFade = fade;
-        slot.atRest = false;
-        ranges[slot.dynMeshIndex].windFade = fade * tmpl.maxWeight;
-        anyWrite = true;
-    }
-
-    if (anyWrite) windPlacements.write(windPlacementsCpu.data(), windPlacementsCpu.size() * sizeof(WindPlacement));
 }
 
 uint32_t World::update(const Scene& scene) {
@@ -667,10 +499,11 @@ uint32_t World::update(const Scene& scene) {
     draws.clear();
     objects = triangles = 0;
     for (const auto& object : scene.objects) {
-        const auto& part = ranges.at(object.mesh);
-        const uint32_t taggedMesh = object.mesh | (part.skinned ? 0x80000000u : 0u);
+        const uint32_t meshIdx = windPool.resolvedMesh(object);
+        const auto& part = ranges.at(meshIdx);
+        const uint32_t taggedMesh = meshIdx | (part.skinned ? 0x80000000u : 0u);
         draws.push_back({object.transform, object.previous, part.firstIndex, part.indexCount, taggedMesh, part.staticBefore});
-        objects += scene.meshes[object.mesh].objectCount;
+        objects += scene.meshes[meshIdx].objectCount;
         triangles += part.indexCount / 3;
     }
     uint32_t capacity = 0;

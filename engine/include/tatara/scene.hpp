@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -83,6 +84,9 @@ struct Object {
     uint32_t mesh{};
     glm::mat4 transform{1};
     glm::mat4 previous = transform;
+    // Engine-assigned tag tying a loaded placement to its dynamic wind candidate
+    // across list reorders and erasures; UINT32_MAX for non-wind placements.
+    uint32_t windTag = UINT32_MAX;
 };
 
 struct Frame {
@@ -92,7 +96,7 @@ struct Frame {
     std::span<glm::mat4> joints;
     Input input;
     float hours = 12;
-    glm::vec3* windFocus = nullptr;
+    std::optional<glm::vec3>* windFocus = nullptr;
 };
 
 struct Light {
@@ -158,8 +162,8 @@ struct Wind {
     float fadeStart = 36.f;
     float fadeEnd = 46.f;
     float time = 0.f;
-    glm::vec3 focus{};
-    bool hasFocus{};
+    std::optional<glm::vec3> focus = std::nullopt;
+    glm::vec3 focusPoint() const { return focus.value_or(origin); }
 };
 
 struct Scene {

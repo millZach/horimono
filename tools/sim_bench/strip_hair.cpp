@@ -1022,7 +1022,7 @@ MotionDef makeJumpLandingMotion() {
     m.restTailStart = 138u;
     m.primaryAxis = 2;
     m.trackRootZ = false;
-    m.camDist = 1.25f;      // Wide enough to frame the full 0.44 m flight arc cleanly
+    m.camDist = 1.52f;      // Wide enough to frame the full 0.44 m flight arc and crown cleanly at apex
     m.poseFn = [](uint32_t tick, float dt, StripRig& rig, glm::mat4& outRoot) {
         rig.setHeadRotation(glm::mat4(1.f));
         constexpr float T = 0.60f;
@@ -1099,7 +1099,10 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
     float maxEdgeStrain = 0.f, maxTieErrorMm = 0.f, maxTieLastStrain = 0.f, maxPenMm = 0.f;
     float finalRestMaxMm = 0.f;
     uint32_t nonFiniteCount = 0u;
+    uint32_t initRestDiffMaxPx = 0u;
     uint32_t restDiffMaxPx = 0u;
+    double restDiffSumPx = 0.0;
+    uint64_t restDiffSamples = 0u;
     uint32_t lastTickAbove05mm = motion.motionEndTick;
     uint32_t lastTickAbove20mm = motion.motionEndTick;
 
@@ -1209,7 +1212,7 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
         if (captureImages) {
             tessellateBodyCapsulesHeadLocal(wCaps, headW, opVerts);
             const float rootZ = motion.trackRootZ ? root[3][2] : 0.f;
-            const float focusY = (motion.primaryAxis == 2) ? 1.72f : 1.54f;
+            const float focusY = (motion.primaryAxis == 2) ? 1.80f : 1.54f;
 
             Camera cams[2];
             // View 0: Side (+X looking toward -X)
@@ -1230,7 +1233,12 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
                     for (size_t i = 0; i < img.size(); i += 4) {
                         for (int c = 0; c < 3; ++c) {
                             uint32_t d = static_cast<uint32_t>(std::abs(int(img[i + c]) - int(prevFrameImg[v][i + c])));
-                            if (tick >= motion.restTailStart) restDiffMaxPx = std::max(restDiffMaxPx, d);
+                            if (tick >= 1u && tick <= 5u) initRestDiffMaxPx = std::max(initRestDiffMaxPx, d);
+                            if (tick >= motion.restTailStart) {
+                                restDiffMaxPx = std::max(restDiffMaxPx, d);
+                                restDiffSumPx += static_cast<double>(d);
+                                ++restDiffSamples;
+                            }
                             diffImg[i + c] = static_cast<uint8_t>(std::min(255u, d * 8u));
                         }
                     }
@@ -1295,6 +1303,7 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
               << std::max(maxTailTrailMm, maxWispTrailMm) << " mm (tail=" << maxTailTrailMm
               << " wisp=" << maxWispTrailMm << ")";
     if (motion.primaryAxis == 0) std::cout << " trailDeg=" << maxHeadTurnDeg << " deg";
+    const double restDiffMeanPx = restDiffSamples > 0u ? (restDiffSumPx / static_cast<double>(restDiffSamples)) : 0.0;
     std::cout << " settle(<0.5mm)=" << std::setprecision(2) << settle05s << "s (<2mm)=" << settle20s
               << "s swings=" << visibleSwings
               << " nonFinite=" << nonFiniteCount
@@ -1302,7 +1311,9 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
               << " pen=" << std::setprecision(3) << maxPenMm << "mm"
               << " tieErr=" << maxTieErrorMm << "mm"
               << " restEnd=" << finalRestMaxMm << "mm"
-              << " restDiffMaxPx=" << restDiffMaxPx << "\n";
+              << " initRestDiffMaxPx=" << initRestDiffMaxPx
+              << " restDiffMaxPx=" << restDiffMaxPx
+              << " restDiffMeanPx=" << std::setprecision(5) << restDiffMeanPx << "\n";
 
     return {
         {"motion", motion.name},
@@ -1321,7 +1332,9 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
         {"max_tie_last_edge_strain", maxTieLastStrain},
         {"max_penetration_mm", maxPenMm},
         {"rest_return_max_mm", finalRestMaxMm},
+        {"init_rest_diff_max_px", initRestDiffMaxPx},
         {"rest_diff_max_px", restDiffMaxPx},
+        {"rest_diff_mean_px", restDiffMeanPx},
     };
 }
 } // namespace

@@ -1,6 +1,112 @@
 #include "scene.hlsli"
 [[vk::binding(13)]] RaytracingAccelerationStructure scene;
 
+struct HairParamsData {
+    float4x4 headTransform;
+    float4x4 prevHeadTransform;
+    float4x4 currUnjitteredVP;
+    float4x4 lightVP;
+    float4 baseAlbedoRough;
+    float4 shadingTuning;
+    float4 domInfo;
+    float4 headCenterBound;
+    uint4 counts;
+    uint4 proxyCounts;
+    uint4 cropRect;
+    uint4 prevCropRect;
+    uint4 allocExtents;
+};
+[[vk::binding(60)]] ConstantBuffer<HairParamsData> hairParams;
+[[vk::binding(61)]] StructuredBuffer<uint> hairDomFront;
+[[vk::binding(62)]] StructuredBuffer<uint> hairDomBins;
+[[vk::binding(63)]] StructuredBuffer<Vertex> hairProxyVertices;
+[[vk::binding(64)]] StructuredBuffer<uint> hairProxyIndices;
+
+static const uint HAIR_PROXY_INSTANCE_ID = 0x00ffffffu;
+static const float HAIR_DOM_TAU_SCALE = 1024.0;
+
+bool hairDomActive() {
+    return (hairParams.proxyCounts.w & 4u) != 0u && hairParams.counts.z > 0u;
+}
+
+bool inHairDomBox(float3 worldPos, out float2 uv, out float zP) {
+    uv = 0;
+    zP = 0;
+    if (!hairDomActive()) return false;
+    float4 lp = mul(hairParams.lightVP, float4(worldPos, 1.0));
+    if (!isfinite(lp.w) || abs(lp.w) < 1e-6) return false;
+    float invW = 1.0 / lp.w;
+    uv = lp.xy * invW * 0.5 + 0.5;
+    zP = lp.z * invW;
+    return all(isfinite(uv)) && isfinite(zP) &&
+           uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0 &&
+           zP >= 0.0 && zP <= 1.0;
+}
+
+float evalHairDomTexelTau(uint idx, float zP, float depthBias, out float frontDistM) {
+    frontDistM = 0.0;
+    uint frontU = hairDomFront[idx];
+    if (frontU == 0xffffffffu) return 0.0;
+    float zFront = float(frontU) * (1.0 / 65535.0);
+    float rawDist = (zP - zFront) * hairParams.domInfo.x;
+    float u = max(0.0, rawDist - depthBias);
+    if (u <= 0.0) return 0.0;
+    frontDistM = max(0.0005, rawDist);
+    float t0 = float(hairDomBins[idx * 4u + 0u]) * (1.0 / HAIR_DOM_TAU_SCALE);
+    float t1 = float(hairDomBins[idx * 4u + 1u]) * (1.0 / HAIR_DOM_TAU_SCALE);
+    float t2 = float(hairDomBins[idx * 4u + 2u]) * (1.0 / HAIR_DOM_TAU_SCALE);
+    float t3 = float(hairDomBins[idx * 4u + 3u]) * (1.0 / HAIR_DOM_TAU_SCALE);
+    return t0 * saturate(u * (1.0 / 0.002))
+         + t1 * saturate((u - 0.002) * (1.0 / 0.006))
+         + t2 * saturate((u - 0.008) * (1.0 / 0.024))
+         + t3 * saturate((u - 0.032) * (1.0 / 0.468));
+}
+
+// Returns (transmittance in [0, 1], optical depth tau >= 0, nearest hair blocker dist in m).
+float3 sampleHairDomFull(float3 worldPos, float depthBias = 0.0004) {
+    float2 uv;
+    float zP;
+    if (!inHairDomBox(worldPos, uv, zP)) return float3(1.0, 0.0, 0.0);
+    uint domSize = hairParams.counts.z;
+    float2 fc = uv * float(domSize) - 0.5;
+    int2 c0 = int2(floor(fc));
+    float2 f = frac(fc);
+    int last = int(domSize) - 1;
+    float transSum = 0.0;
+    float tauSum = 0.0;
+    float minDist = 1e30;
+    [unroll] for (int dy = 0; dy <= 1; ++dy) {
+        [unroll] for (int dx = 0; dx <= 1; ++dx) {
+            int2 tc = clamp(c0 + int2(dx, dy), 0, last);
+            float w = (dx != 0 ? f.x : 1.0 - f.x) * (dy != 0 ? f.y : 1.0 - f.y);
+            float dM;
+            float tau = evalHairDomTexelTau(uint(tc.y) * domSize + uint(tc.x), zP, depthBias, dM);
+            transSum += w * exp(-tau);
+            tauSum += w * tau;
+            if (tau > 0.01 && dM > 0.0) minDist = min(minDist, dM);
+        }
+    }
+    float distOut = minDist < 1e29 ? minDist : 0.0;
+    return float3(saturate(transSum), max(0.0, tauSum), distOut);
+}
+
+float hairProxyAlpha(uint primitive, float2 bary) {
+    uint base = hairParams.proxyCounts.x + primitive * 3u;
+    uint totalIdx = hairParams.proxyCounts.x + hairParams.proxyCounts.y;
+    if (base + 2u >= totalIdx) return 0.0;
+    uint i0 = hairProxyIndices[base];
+    uint i1 = hairProxyIndices[base + 1u];
+    uint i2 = hairProxyIndices[base + 2u];
+    uint vMax = hairParams.proxyCounts.z;
+    if (i0 >= vMax || i1 >= vMax || i2 >= vMax) return 0.0;
+    float2 uv = hairProxyVertices[i0].uv * (1.0 - bary.x - bary.y)
+              + hairProxyVertices[i1].uv * bary.x
+              + hairProxyVertices[i2].uv * bary.y;
+    float edge = saturate(1.0 - abs(uv.x * 2.0 - 1.0));
+    float tip = saturate((1.0 - uv.y) * 4.5);
+    return saturate(edge * 1.35 * tip);
+}
+
 // A per-pixel rotation of a low-discrepancy sequence distributes directions
 // across both a neighbourhood and the temporal history of a surface.
 float2 sampleOffset(uint2 p, uint salt) {
@@ -43,7 +149,7 @@ float3 rayOrigin(float3 p, float3 n, float3 toSource, float baseBias = .00125) {
 struct Hit {
     bool found;
     float distance;
-    uint instance, primitive;
+    uint instance, primitive, geometry;
     float2 bary;
 };
 
@@ -70,7 +176,7 @@ bool covered(uint instance, uint primitive, float2 bary) {
 // Fractional visibility query: accumulates footprint-filtered hair transmittance through
 // non-duplicate hair candidates while committing ordinary MASK and opaque blockers,
 // returning (transmittance in [0, 1], nearest attenuating blocker distance in metres).
-float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngularRadius) {
+float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngularRadius, uint rayMask = 0x03) {
     float d2 = dot(ray.Direction, ray.Direction);
     bool valid = all(bool4(isfinite(dot(ray.Origin, ray.Origin)), d2 > 1e-12, isfinite(d2),
                            all(bool3(ray.TMin >= 0, ray.TMax >= ray.TMin, isfinite(ray.TMax)))));
@@ -78,12 +184,19 @@ float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngula
     float vis = 1.0;
     float minDist = 1e30;
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xff, ray);
+    q.TraceRayInline(scene, RAY_FLAG_NONE, rayMask, ray);
     while (q.Proceed()) {
         if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
         uint inst = q.CandidateInstanceID();
         uint prim = q.CandidatePrimitiveIndex();
         float2 bary = q.CandidateTriangleBarycentrics();
+        if (inst == HAIR_PROXY_INSTANCE_ID) {
+            float P = hairProxyAlpha(prim, bary);
+            float atten = P * 0.92;
+            if (atten > 0.01) minDist = min(minDist, q.CandidateTriangleRayT());
+            vis *= 1.0 - atten;
+            continue;
+        }
         Object obj = objects[inst];
         uint first = obj.range.x + prim * 3u;
         Vertex a = vertices[indices[first]];
@@ -129,24 +242,30 @@ float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngula
 }
 #endif
 
-Hit trace(RayDesc ray, uint flags) {
+Hit trace(RayDesc ray, uint flags, uint rayMask = 0x03) {
     float d2 = dot(ray.Direction, ray.Direction);
     bool valid = all(bool4(isfinite(dot(ray.Origin, ray.Origin)), d2 > 1e-12, isfinite(d2),
                            all(bool3(ray.TMin >= 0, ray.TMax >= ray.TMin, isfinite(ray.TMax)))));
     if (!valid) return (Hit)0;
 #ifdef TATARA_COOKED
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(scene, flags, 0xff, ray);
+    q.TraceRayInline(scene, flags, rayMask, ray);
     // Opaque BLAS geometry commits in hardware. Only MASK triangles
     // become candidates, so transparent samples continue to the next hit.
     while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            covered(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
-            q.CommitNonOpaqueTriangleHit();
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            uint inst = q.CandidateInstanceID();
+            uint prim = q.CandidatePrimitiveIndex();
+            float2 bary = q.CandidateTriangleBarycentrics();
+            bool hitMask = (inst == HAIR_PROXY_INSTANCE_ID)
+                         ? (hairProxyAlpha(prim, bary) >= 0.5)
+                         : covered(inst, prim, bary);
+            if (hitMask) q.CommitNonOpaqueTriangleHit();
+        }
     }
 #else
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(scene, flags, 0xff, ray);
+    q.TraceRayInline(scene, flags, rayMask, ray);
     while (q.Proceed()) {}
 #endif
     Hit hit = (Hit)0;
@@ -155,27 +274,28 @@ Hit trace(RayDesc ray, uint flags) {
         hit.distance = q.CommittedRayT();
         hit.instance = q.CommittedInstanceID();
         hit.primitive = q.CommittedPrimitiveIndex();
+        hit.geometry = q.CommittedGeometryIndex();
         hit.bary = q.CommittedTriangleBarycentrics();
     }
     return hit;
 }
 
-bool occluded(float3 origin, float3 direction, float distance) {
+bool occluded(float3 origin, float3 direction, float distance, uint rayMask = 0x03) {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = 0;
     ray.TMax = distance;
-    return trace(ray, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).found;
+    return trace(ray, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, rayMask).found;
 }
 
 static const float rayLimit = 65504;
 
 // Fast binary sun visibility for secondary bounces (keeps indirect/reflection VGPRs lean).
-float visibility(float3 p, float3 n, float3 l, float3 toSource, float baseBias = .00125) {
+float visibility(float3 p, float3 n, float3 l, float3 toSource, float baseBias = .00125, uint rayMask = 0x03) {
     if ((frame.controls.y & Effect::shadows) == 0) return 1;
     if (dot(n, l) <= 0) return 0;
-    return occluded(rayOrigin(p, n, toSource, baseBias), l, rayLimit) ? 0 : 1;
+    return occluded(rayOrigin(p, n, toSource, baseBias), l, rayLimit, rayMask) ? 0 : 1;
 }
 
 // Rotate the representative surface in each 2x2 cell. Reconstruction uses

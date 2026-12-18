@@ -19,7 +19,8 @@ constexpr std::array types{uniform, bufferType, bufferType, bufferType, bufferTy
                            storage, sample, uniform, sample, bufferType, bufferType, bufferType, sample, sample, storage,
                            bufferType, bufferType, storage, sample, storage, sample, storage, sample,
                            sample, sample, bufferType, bufferType,
-                           storage, sample, storage, sample, sample, sample, storage, sample, uniform, bufferType};
+                           storage, sample, storage, sample, sample, sample, storage, sample, uniform, bufferType,
+                           uniform, bufferType, bufferType, bufferType, bufferType};
 static_assert(types.size() == static_cast<size_t>(Binding::count));
 
 struct Module {

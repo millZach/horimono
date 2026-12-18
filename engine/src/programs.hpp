@@ -16,7 +16,8 @@ enum class Binding : uint32_t {
     opticsTrans, opticsGlint, windRest, windPlacements,
     shadowRawWrite, shadowRaw, shadowGuideWrite, shadowGuide,
     previousShadowGuide, previousShadowHistory, shadowHistoryWrite, shadowHistory,
-    shadowState, shadowDirty, count
+    shadowState, shadowDirty,
+    hairParams, hairDomFront, hairDomBins, hairProxyVertices, hairProxyIndices, count
 };
 
 class Programs {
@@ -36,6 +37,7 @@ public:
                         VkFormat depth = VK_FORMAT_UNDEFINED, bool overlay = false,
                         bool depthWrite = true, bool premultiplied = false);
     void bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) const;
+    VkDescriptorSetLayout setLayout() const { return bindings; }
 
     VkPipelineLayout layout{};
     VkDescriptorSet set{};

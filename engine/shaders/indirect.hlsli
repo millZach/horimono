@@ -9,7 +9,54 @@ float3 sampleHit(uint index, float2 uv, float footprint) {
 }
 #endif
 
-Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3 dir, out float3 previousDelta) {
+bool isHitCharacter(uint instance) {
+#ifdef TATARA_COOKED
+    return instance == HAIR_PROXY_INSTANCE_ID || isCharacterHistory(objects[instance]);
+#else
+    return instance == HAIR_PROXY_INSTANCE_ID;
+#endif
+}
+
+Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3 dir, out float3 previousDelta, uint geometry = 0u) {
+    if (instance == HAIR_PROXY_INSTANCE_ID) {
+        uint start = ((geometry != 0u || hairParams.proxyCounts.x == 0u) ? hairParams.proxyCounts.x : 0u) + 3u * primitive;
+        uint totalIdx = hairParams.proxyCounts.x + hairParams.proxyCounts.y;
+        uint vMax = max(1u, hairParams.proxyCounts.z);
+        uint i0 = start + 2u < totalIdx ? min(hairProxyIndices[start], vMax - 1u) : 0u;
+        uint i1 = start + 2u < totalIdx ? min(hairProxyIndices[start + 1u], vMax - 1u) : 0u;
+        uint i2 = start + 2u < totalIdx ? min(hairProxyIndices[start + 2u], vMax - 1u) : 0u;
+        Vertex a = hairProxyVertices[i0];
+        Vertex b = hairProxyVertices[i1];
+        Vertex c = hairProxyVertices[i2];
+        float3 w = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        float4 local = float4(a.position * w.x + b.position * w.y + c.position * w.z, 1.0);
+        previousDelta = mul(hairParams.prevHeadTransform - hairParams.headTransform, local).xyz;
+        float3 n = a.normal * w.x + b.normal * w.y + c.normal * w.z;
+        if (!isfinite(dot(n, n)) || dot(n, n) <= 1e-12)
+            n = cross(b.position - a.position, c.position - a.position);
+        float4 t = a.tangent * w.x + b.tangent * w.y + c.tangent * w.z;
+        transformBasis((float3x3)hairParams.headTransform, n, t);
+        float3 wN = safeNormalize(n, float3(0, 1, 0));
+        if (dot(wN, dir) > 0.0) wN = -wN;
+        float3 wT = safeNormalize(t.xyz, float3(0, -1, 0));
+        Surface s = (Surface)0;
+        s.albedo = hairParams.baseAlbedoRough.rgb;
+        s.normal = wN;
+        s.roughness = clamp(hairParams.baseAlbedoRough.w, 0.15, 0.95);
+        s.metallic = 0.0;
+        s.emission = 0.0;
+        s.reflectance = 0.04652057;
+        s.transmission = 0.0;
+#ifdef TATARA_COOKED
+        s.glow = float4(0.0, 0.0, 0.0, 0.85);
+        s.profile = Profile::hair;
+        s.geoNormal = wN;
+        s.smoothNormal = wN;
+        s.hairTangent = wT;
+        s.hairVariance = 0.008;
+#endif
+        return s;
+    }
     Object obj = objects[instance];
     uint start = obj.range.x + 3 * primitive;
     Vertex a = vertices[indices[start]];
@@ -123,17 +170,17 @@ float emissionWeight(float3 at, float distance, uint instance) {
 
 // End the diffuse path here. A miss samples the directional environment.
 // A hit returns its emission, visible sun and any measured history.
-float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias = .00125) {
+float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias = .00125, uint rayMask = 0x03) {
     RayDesc ray;
     ray.Origin = rayOrigin(p, n, v, baseBias);
     ray.Direction = direction;
     ray.TMin = 0;
     ray.TMax = rayLimit;
-    Hit hit = trace(ray, RAY_FLAG_NONE);
+    Hit hit = trace(ray, RAY_FLAG_NONE, rayMask);
     if (!hit.found) return skyRadiance(direction);
     float3 previousDelta;
     Surface s = hitSurface(hit.instance, hit.primitive, hit.bary,
-                           footprint(hit.distance, .035), direction, previousDelta);
+                           footprint(hit.distance, .035), direction, previousDelta, hit.geometry);
     float3 color = s.albedo * s.emission;
 #ifdef TATARA_COOKED
     color += s.glow.rgb;
@@ -143,28 +190,30 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
     float nl = dot(s.normal, frame.sun.xyz);
     float facing = nl < 0 ? -1 : 1;
     if (dot(s.normal, direction) >= 0) return color;
+    bool hitHairProxy = hit.instance == HAIR_PROXY_INSTANCE_ID;
 #ifdef TATARA_COOKED
     if (isHairProfile(s.profile)) {
         // Diffuse-bounce hair hits use broad albedo + gentle wrap rather than inlining full
         // 3-lobe Marschner & fractional traversal into indirectCS (saves ~0.45 ms on RTX 4060).
         if (frame.sun.w > 0) {
-            float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, .00025);
+            float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, .00025, hitHairProxy ? 0x01 : 0x03);
+            if (hitHairProxy) sun *= sampleHairDomFull(at, 0.0004).x;
             color += (s.albedo + 0.015) * (sun * frame.sun.w * (0.35 / PI)) * frame.sunTint.rgb;
         }
     } else
 #endif
     if ((nl > 0 || s.transmission > 0) && frame.sun.w > 0) {
-        float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction);
+        float sun = visibility(at, s.normal * facing, frame.sun.xyz, -direction, .00125, hitHairProxy ? 0x01 : 0x03);
+        if (hitHairProxy) sun *= sampleHairDomFull(at, 0.0004).x;
         // Integrate the solar highlight over a broad lobe on a diffuse
         // path. A point sample of polished metal can otherwise dominate
         // thousands of diffuse samples. The mirror path remains sharp.
         s.roughness = max(.5, s.roughness);
         color += brdf(s, -direction, frame.sun.xyz) * frame.sunTint.rgb * (sun * frame.sun.w);
     }
-    bool skinned = false;
+    bool skinned = isHitCharacter(hit.instance);
     bool hitGlobe = false;
 #ifdef TATARA_COOKED
-    skinned = isCharacterHistory(objects[hit.instance]);
     hitGlobe = isEyeGlobeProfile(s.profile);
 #endif
     color += indirectDiffuse(s, previousLight(at + previousDelta, s.normal, skinned, hitGlobe).rgb, -direction);
@@ -173,14 +222,14 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
 
 // Cosine sampling cancels both the receiving Lambertian 1/pi and cosine.
 // Store incident light so neighbouring samples can cross albedo changes.
-float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v, float baseBias = .00125) {
+float3 traceIndirect(uint2 pixel, float3 p, float3 n, float3 v, float baseBias = .00125, uint rayMask = 0x03) {
     // The 5x5 reconstruction footprint visits each stratum once. The
     // permutation remains bijective with two-cell spacing. Jitter each
     // sample within its stratum and rotate the whole set over time.
     uint2 bin = uint2(2*pixel.x + pixel.y, 2*pixel.x + 2*pixel.y) % 5;
     float2 xi = rotateSample((bin + sampleOffset(pixel, 2)) / 5);
     float3 direction = n * sqrt(1 - xi.x) + disk(n, xi);
-    return incoming(p, n, direction, v, baseBias);
+    return incoming(p, n, direction, v, baseBias, rayMask);
 }
 
 // Reconstruct the half-size ray samples using full-size depth and normal.

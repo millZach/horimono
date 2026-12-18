@@ -15,7 +15,7 @@ float3 clothEdgeBacklight(float3 P, float3 Gp, float3 albedo) {
     chord.Direction = L;
     chord.TMin = 0.00018;
     chord.TMax = 0.0075;
-    Hit hit = trace(chord, RAY_FLAG_NONE);
+    Hit hit = trace(chord, RAY_FLAG_NONE, 0x01);
     if (!hit.found || hit.distance < 0.0002) return 0;
     Object obj = objects[hit.instance];
     if (!isCharacterHistory(obj)) return 0;

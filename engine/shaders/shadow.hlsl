@@ -12,21 +12,32 @@ float2 traceSun(float3 p, float3 n, float3 l, float3 toSource,
                 float tanAngularRadius = 0.0, bool twoSided = false) {
     if ((frame.controls.y & Effect::shadows) == 0) return float2(1.0, 0.0);
     if (!twoSided && dot(n, l) <= 0.0) return float2(0.0, 0.0);
+    float2 domUv;
+    float domZ;
+    bool useHairDom = inHairDomBox(p, domUv, domZ);
+    uint rayMask = useHairDom ? 0x01 : 0x03;
     RayDesc ray;
     ray.Origin = twoSided ? p + (dot(n, l) >= 0.0 ? n : -n) * offsetFor(p, baseBias)
                           : rayOrigin(p, n, toSource, baseBias);
     ray.Direction = l;
     ray.TMin = 0.0;
     ray.TMax = rayLimit;
+    float2 res;
 #ifdef TATARA_COOKED
     float rw = receiverWidth > 0.0 ? receiverWidth : 2.0 * length(frame.eyeHours.xyz - p) / max(1.0, frame.projInfo.x);
     float tanR = tanAngularRadius > 0.0 ? tanAngularRadius : frame.skyLight.w;
-    return shadowTransmittanceDist(ray, rw, tanR);
+    res = shadowTransmittanceDist(ray, rw, tanR, rayMask);
 #else
-    Hit hit = trace(ray, RAY_FLAG_NONE);
-    if (!hit.found) return float2(1.0, 0.0);
-    return float2(0.0, clamp(hit.distance, 1e-4, shadowMaxHalf));
+    Hit hit = trace(ray, RAY_FLAG_NONE, rayMask);
+    res = !hit.found ? float2(1.0, 0.0) : float2(0.0, clamp(hit.distance, 1e-4, shadowMaxHalf));
 #endif
+    if (useHairDom) {
+        float3 dom = sampleHairDomFull(p + n * 0.0003, 0.0002);
+        res.x *= dom.x;
+        if (dom.x < 0.99 && dom.z > 0.0)
+            res.y = res.y > 0.0 ? min(res.y, dom.z) : clamp(dom.z, 1e-4, shadowMaxHalf);
+    }
+    return res;
 }
 
 float3 reconstructGeometricNormal(int2 pixel, int2 limit, float3 p, float z, bool skinned, float3 fallback, out bool unreliable) {

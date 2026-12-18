@@ -32,13 +32,12 @@ float3 accumulate(int2 cell, int2 pixel, float3 value, out uint age) {
             float w = (x ? f.x : 1-f.x) * (y ? f.y : 1-f.y);
             uint bits = f32tof16(old.w);
             float z = f16tof32((bits & ~7u) | 4u);
-            bool ok = inBounds && all(isfinite(old)) && old.w != 0 && isfinite(z) &&
-                      abs(z - motion.z) <= tolerance && w > 0;
-            if (ok) {
-                total += old.rgb * w;
-                ages += (bits & 7u) * w;
-                weight += w;
-            }
+            bool ok = all(bool4(inBounds, isfinite(dot(old, old)), old.w != 0,
+                                all(bool2(isfinite(z), abs(z - motion.z) <= tolerance))));
+            float wOk = select(ok, w, 0.0);
+            total += select(ok, old.rgb, 0.0) * wOk;
+            ages += select(ok, (bits & 7u) * w, 0.0);
+            weight += wOk;
         }
     }
     if (weight < .1 || !all(isfinite(total))) return value;
@@ -72,11 +71,9 @@ float3 reconstruct(uint2 coord, Tap center, out bool valid) {
             float plane = dot(sample.position - center.position, center.normal) / tolerance;
             float w = align * align;
             w = w * w * w * w * exp2(-.04 * (x*x + y*y) - plane * plane);
-            bool ok = center.light.w * sample.light.w > 0 && isfinite(w) && w > 0;
-            if (ok) {
-                sum += sample.light.rgb * w;
-                weight += w;
-            }
+            w = select(center.light.w * sample.light.w > 0, w, 0.0);
+            sum += sample.light.rgb * w;
+            weight += w;
         }
     }
     valid = weight > 0 && all(isfinite(sum));
@@ -94,7 +91,8 @@ void reconstructCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThread
         tap.light = bounceMap[cell];
         tap.normal = normalMap[pixel].xyz;
         tap.position = tap.light.w == 0 ? 0 : worldPoint((pixel + .5) * frame.size.zw, depthMap[pixel]);
-        if (!all(isfinite(tap.light)) || !all(isfinite(tap.normal)) || !all(isfinite(tap.position))) {
+        if (!all(bool3(isfinite(dot(tap.light, tap.light)), isfinite(dot(tap.normal, tap.normal)),
+                       isfinite(dot(tap.position, tap.position))))) {
             tap.light = 0;
             tap.normal = 0;
             tap.position = 0;

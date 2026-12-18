@@ -6,7 +6,7 @@
 // before lighting (ADR 0021).
 float filteredSun(int2 p) {
     float s = shadowMap[p];
-    return isfinite(s) ? saturate(s < 0 ? -(s + 1) : s) : 1;
+    return select(isfinite(s), saturate(s < 0 ? -(s + 1) : s), 1.0);
 }
 
 // Reconstruct the half-size ray samples using full-size depth and normal.
@@ -27,16 +27,13 @@ float3 indirectAt(int2 p, float3 position) {
             int2 q = indirectPixel(tap);
             float4 sample = indirectMap[tap];
             float3 qn = normalMap[q].xyz;
-            if (all(isfinite(sample)) && sample.w != 0 && all(isfinite(qn))) {
-                float2 distance = q - p;
-                float delta = abs(depthMap[q] - depth);
-                float w = saturate(dot(n, qn));
-                w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
-                if (isfinite(w) && w > 0) {
-                    total += sample.rgb * w;
-                    weight += w;
-                }
-            }
+            bool ok = all(bool3(isfinite(dot(sample, sample)), sample.w != 0, isfinite(dot(qn, qn))));
+            float2 distance = q - p;
+            float delta = abs(depthMap[q] - depth);
+            float w = saturate(dot(n, select(ok, qn, 0.0)));
+            w = select(ok, w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300), 0.0);
+            total += select(ok, sample.rgb, 0.0) * w;
+            weight += w;
         }
     }
     // Thin surfaces may have no matching neighbour. Trace their own

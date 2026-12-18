@@ -2,6 +2,7 @@
 #include "player.hpp"
 #include "rig_view.hpp"
 #include <tatara/assets.hpp>
+#include <glm/trigonometric.hpp>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -40,7 +41,8 @@ tatara::Camera camera(const tatara::Scene& scene, std::string& name) {
 }
 } // namespace
 
-tatara::Scene open(tatara::Options& options, fs::path art, std::string name, bool timeSet) {
+tatara::Scene open(tatara::Options& options, fs::path art, std::string name, bool timeSet,
+                   std::optional<float> lightAzimuthDeg) {
     if (name == "test") {
         if (options.camera.empty()) options.camera = "wide";
         return create(options.camera);
@@ -71,16 +73,21 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
                           return c.view.pose.name == options.camera;
                       });
         if (rigCam != rig.cameras.end()) {
-            if (!timeSet && rigCam->hour >= 0.f) options.settings.hours = rigCam->hour;
-            glm::quat rigRot = rigCameraRotation(scene, *rigCam, *start, options.settings.hours);
+            auto activeCam = *rigCam;
+            if (lightAzimuthDeg) {
+                activeCam.alignLight = true;
+                activeCam.lightAzimuth = glm::radians(*lightAzimuthDeg);
+            }
+            if (!timeSet && activeCam.hour >= 0.f) options.settings.hours = activeCam.hour;
+            glm::quat rigRot = rigCameraRotation(scene, activeCam, *start, options.settings.hours);
             glm::mat4 rigTransform = glm::mat4_cast(rigRot);
             rigTransform[3] = glm::vec4(start->position, 1.f);
             for (size_t i = 0; i < rig.objectCount; ++i)
                 scene.objects.at(rig.firstObject + i).transform =
                     scene.objects.at(rig.firstObject + i).previous = rigTransform;
-            auto worldPose = rigCameraWorldPose(*rigCam, *start, rigRot);
-            auto view = cameraFromPose(worldPose, rigCam->view.verticalFov);
-            auto staticPose = rigCam->pose.empty() ? restPose(rig.skeleton) : rigCam->pose;
+            auto worldPose = rigCameraWorldPose(activeCam, *start, rigRot);
+            auto view = cameraFromPose(worldPose, activeCam.view.verticalFov);
+            auto staticPose = activeCam.pose.empty() ? restPose(rig.skeleton) : activeCam.pose;
             auto sharedRig = std::make_shared<tatara::Rig>(std::move(rig));
             auto prev = std::move(scene.update);
             scene.update = [sharedRig, rigTransform, staticPose = std::move(staticPose), prev = std::move(prev)](

@@ -22,6 +22,7 @@ int main(int argc, char** argv) try {
     tatara::Options options{"Horimono"};
     std::filesystem::path art, script;
     std::string scene;
+    std::optional<float> lightAzimuthDeg;
     bool requestedScale = false, timeSet = false, framesSet = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
@@ -34,7 +35,7 @@ int main(int argc, char** argv) try {
                       << "  [--capture PNG --size WIDTHxHEIGHT --timings JSON --warmup N] [--script FILE --frames N]\n"
                       << "  [--reference-shadows N --reference-seed S]\n"
                       << "  [--render-scale auto|0.5..1] [--frame-budget MS]\n"
-                      << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME]\n"
+                      << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME] [--light-azimuth DEG]\n"
                       << "  --scene yard: follow or authored camera (ref-yard, ref-face, ref-front, ref-side, ref-back).\n"
                       << "  --scene playground: follow|stride|side. --scene fixture: wide|cutout.\n"
                       << "  --scene test: wide|spheres|gate|basin|blade|drum|path\n"
@@ -68,6 +69,8 @@ int main(int argc, char** argv) try {
         else if (arg == "--time") {
             options.settings.hours = number(value(), 0.f, 24.f);
             timeSet = true;
+        } else if (arg == "--light-azimuth") {
+            lightAzimuthDeg = number(value(), -180.f, 180.f);
         } else if (arg == "--frames") {
             options.frames = number(value(), 1u, 1'000'000u);
             framesSet = true;
@@ -105,7 +108,7 @@ int main(int argc, char** argv) try {
     if (!script.empty()) options.script = yard::readScript(script);
     if (options.capture.empty() && framesSet) options.maxWindowFrames = options.frames;
     if (!options.capture.empty() && !requestedScale) options.renderScale.automatic = false;
-    auto world = yard::open(options, art, scene, timeSet);
+    auto world = yard::open(options, art, scene, timeSet, lightAzimuthDeg);
     tatara::run(options, std::move(world));
     return 0;
 } catch (const std::exception& e) {

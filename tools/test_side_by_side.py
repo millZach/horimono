@@ -247,6 +247,79 @@ class SideBySideTests(unittest.TestCase):
         self.assertEqual([v["name"] for v in views],
                          ["ref-yard", "ref-face", "ref-front", "ref-side", "ref-back"])
 
+    def _run_light_sheet_suite(self, use_pil):
+        # Verify --light-sheet on the public playground/figure camera with recorded CLI invocations.
+        ref = self.root / f"figure-ref-{use_pil}.png"
+        write_solid_png(ref, 80, 80, (190, 150, 110))
+        out = self.root / f"light-sheet-{use_pil}"
+        write_solid_png(out / "ref-face-light-sheet.png", 10, 10, (5, 5, 5))
+        write_solid_png(out / "ref-face-az99-12.00h-50deg-pair.png", 10, 10, (5, 5, 5))
+
+        calls_log = self.root / f"calls-{use_pil}.jsonl"
+        script = self.root / f"mock_light_{use_pil}.py"
+        script.write_text(
+            "import json, struct, sys, zlib\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "def val(f): return args[args.index(f) + 1]\n"
+            f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'scene': val('--scene'), 'camera': val('--camera'), "
+            "'time': float(val('--time')), 'az': float(val('--light-azimuth'))}) + '\\n')\n"
+            "w, h = (int(x) for x in val('--size').split('x'))\n"
+            "out = Path(val('--capture'))\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n"
+            "rows = (b'\\x00' + bytes((60, 120, 180)) * w) * h\n"
+            "ihdr = struct.pack('>2I5B', w, h, 8, 2, 0, 0, 0)\n"
+            "out.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            exe = self.root / f"mock_light_{use_pil}.cmd"
+            exe.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        else:
+            exe = self.root / f"mock_light_{use_pil}.sh"
+            exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+            exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+
+        rc = sbs.run_light_sheet(
+            art=None, views_path=sbs.DEFAULT_VIEWS, out_dir=out, exe=exe,
+            camera="ref-face", azimuths=[62.0], hours=[7.5, 10.5],
+            scene_override="playground", reference_override=ref, frames=4, use_pil=use_pil,
+        )
+        self.assertEqual(rc, 0)
+        # Stale pair removed; new pairs, quarter pairs, and sheet created.
+        self.assertFalse((out / "ref-face-az99-12.00h-50deg-pair.png").exists())
+        sheet = sbs._read_png_stdlib(out / "ref-face-light-sheet.png")
+        self.assertGreater(sheet.width, 80 * 2 + 16)
+        self.assertGreater(sheet.height, (80 + 28 + 48) * 2)
+        pairs = sorted(out.glob("ref-face-az62-*deg-pair.png"))
+        quarters = sorted(out.glob("ref-face-az62-*deg-pair-quarter.png"))
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(len(quarters), 2)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls, [
+            {"scene": "playground", "camera": "ref-face", "time": 7.5, "az": 62.0},
+            {"scene": "playground", "camera": "ref-face", "time": 10.5, "az": 62.0},
+        ])
+
+    def test_light_sheet_stdlib_and_pil(self):
+        self._run_light_sheet_suite(use_pil=False)
+        if sbs.HAS_PIL:
+            self._run_light_sheet_suite(use_pil=True)
+
+    def test_light_sheet_cli_missing_reference_fails(self):
+        result = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--light-sheet", "ref-face", "--scene", "playground",
+             "--azimuths", "62", "--hours", "16.10",
+             "--reference", str(self.root / "missing-ref.png"),
+             "--out", str(self.root / "out-missing")],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("missing-ref.png", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

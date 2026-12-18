@@ -226,7 +226,7 @@ All values are little-endian IEEE-754 `float32` (`<f`) or unsigned `uint32` (`<I
 
 ### Example (`arata-groom.json`)
 
-*(Coordinates below use `head`'s own bind axes, where local `+Z` points behind the neck and `bind_gravity` is rotated into the head joint's bind frame.)*
+*(Illustrative values for a head joint rotated 180° around Y with no pitch, so local `+Z` points behind the neck while `bind_gravity` stays `[0.0, -9.81, 0.0]`.)*
 
 ```json
 {
@@ -236,11 +236,11 @@ All values are little-endian IEEE-754 `float32` (`<f`) or unsigned `uint32` (`<I
   "tie_joint": "head",
   "fallback_part": "arata-hair.glb",
   "proxy": null,
-  "bind_gravity": [0.0, -9.808592, 0.166247],
+  "bind_gravity": [0.0, -9.81, 0.0],
   "frequency_tip_falloff": 0.55,
   "tie": {
-    "position": [0.003, -0.004, 0.101],
-    "radius": 0.016
+    "position": [0.0, -0.01, 0.10],
+    "radius": 0.02
   },
   "guide_count": 3000,
   "guide_points_per_strand": 16,

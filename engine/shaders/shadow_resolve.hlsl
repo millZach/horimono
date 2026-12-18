@@ -68,15 +68,15 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
 
     float3 sunDir = frame.sun.xyz;
     float tanRho = shadowState.projInfo.z;
+    float3 worldP = frame.eyeHours.xyz + centerRelPos;
     float3 motion = motionMap[pixel].xyz;
     bool motionFinite = isFinite3(motion);
     float expectedPrevZ = abs(motion.z);
     float travel = motionFinite ? length(motion.xy * frame.size.xy) : 1e6;
-    bool dirty = receiverInDirtyCasterShadow(frame.eyeHours.xyz + centerRelPos, sunDir, tanRho);
     bool sunMoved = (shadowState.flags.y != 0u);
     bool scaleChanged = (shadowState.flags.z != 0u);
     bool historyAllowed = (frame.controls.w != 0u) && !sunMoved && motionFinite;
-    bool stationary = historyAllowed && !dirty && !scaleChanged && (travel <= 0.035);
+    bool stillMotion = historyAllowed && !scaleChanged && (travel <= 0.035);
 
     // Scalar-only cardinal LDS reads for depth slope and fast uniform interior detection.
     bool okL = (resolveTile[tc.y][tc.x - 1].flags & 3u) == skinMask;
@@ -91,20 +91,25 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     float dzY = (okU && okD) ? min(dzD, dzU) : (okD ? dzD : (okU ? dzU : 0.0));
     float dzSlope = min(1.25 * (dzX + dzY), 0.20 * centerZ);
 
-    // Single stationary history fetch: frozen n=64 pixels exit before touching 3x3 math.
+    // Single stationary history fetch: frozen n=64 pixels exit before touching 3x3 math
+    // unless a moving caster's dirty box brackets either current or previous blocker distance.
     bool statMatch = false;
+    bool stationary = stillMotion;
     float4 statHist = 0.0;
-    if (stationary) {
+    if (stillMotion) {
         ShadowGuide pg = unpackShadowGuide(previousShadowGuideMap[pixel]);
         float4 ph = previousShadowHistoryMap[pixel];
         statMatch = pg.valid && pg.skinned == centerSkinned && isFinite4(ph) &&
                     dot(pg.normal, centerNormal) > 0.86603 && // cos(30 deg)
                     abs(pg.z - expectedPrevZ) <= max(0.015 * expectedPrevZ, dzSlope + 0.005);
-        if (statMatch) {
+        float statDPrev = statMatch ? clamp(ph.w, 0.0, shadowMaxHalf) : 0.0;
+        bool statDirty = receiverDirtyAtDistances(worldP, sunDir, tanRho, dCenter, statDPrev);
+        stationary = !statDirty;
+        if (stationary && statMatch) {
             float H = saturate(ph.x);
             float H2 = clamp(ph.y, H * H, 1.0);
             float nPrev = clamp(ph.z, -64.0, 64.0);
-            float D = clamp(ph.w, 0.0, shadowMaxHalf);
+            float D = statDPrev;
             if (nPrev >= 64.0) {
                 shadowHistoryOut[pixel] = float4(H, H2, 64.0, D);
                 return;
@@ -129,6 +134,8 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     float meanM = v;
     float varS = 0.0;
     float nEff = 9.0;
+    float minV = v;
+    float maxV = v;
     float dProp = dCenter;
     bool contactVeto = (dCenter > 0.0 && dCenter < shadowContactMeters);
 
@@ -148,6 +155,10 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
                 sumV2 += w * ts.raw.x * ts.raw.x;
                 sumW += w;
                 sumW2 += w * w;
+                if (w > 0.1) {
+                    minV = min(minV, ts.raw.x);
+                    maxV = max(maxV, ts.raw.x);
+                }
                 if (ts.raw.y > 0.0 && w > 0.1) {
                     if (ts.raw.y < shadowContactMeters && w > 0.25) contactVeto = true;
                     float3 delta = ts.relPos - centerRelPos;
@@ -191,6 +202,7 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
                 return;
             }
             if (nPrev < 0.0) {
+                float decayedCut = decayShadowCut(decodeShadowCut(nPrev));
                 float conf = min(48.0, max(1.0, abs(nPrev)) + 1.0);
                 float alpha = 1.0 / conf;
                 float HNext = lerp(H, v, alpha);
@@ -203,7 +215,8 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
                 } else if (HNext > 0.99 && meanM > 0.99) {
                     DNext = 0.0;
                 }
-                shadowHistoryOut[pixel] = float4(saturate(HNext), saturate(H2Next), -conf, clamp(DNext, 0.0, shadowMaxHalf));
+                float nOut = decayedCut > 0.01 ? encodeShadowCutN(decayedCut) : -conf;
+                shadowHistoryOut[pixel] = float4(saturate(HNext), saturate(H2Next), nOut, clamp(DNext, 0.0, shadowMaxHalf));
                 return;
             }
         }
@@ -219,8 +232,13 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
             uint2 prevDims;
             previousShadowHistoryMap.GetDimensions(prevDims.x, prevDims.y);
             int2 q = clamp(int2(prevUV * float2(prevDims)), 0, int2(prevDims) - 1);
-            float prevH = previousShadowHistoryMap[q].x;
-            if (isFiniteF(prevH) && abs(saturate(prevH) - meanM) > 0.12) nOut = -0.5;
+            float4 prevH4 = previousShadowHistoryMap[q];
+            float decayedCut = decayShadowCut(decodeShadowCut(prevH4.z));
+            float cutOut = decayedCut;
+            if (isFiniteF(prevH4.x) && abs(saturate(prevH4.x) - meanM) > 0.12) {
+                cutOut = max(cutOut, smoothstep(5.5, 7.8, nEff));
+            }
+            if (cutOut > 0.01) nOut = encodeShadowCutN(cutOut);
         }
         shadowHistoryOut[pixel] = float4(v, v * v, nOut, clamp(dProp, 0.0, shadowMaxHalf));
         return;
@@ -239,6 +257,7 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
 
     float sumH = 0.0, sumH2 = 0.0, sumN = 0.0, totalW = 0.0;
     float sumD = 0.0, totalWD = 0.0;
+    float maxPrevCut = 0.0;
     float zTol = max(0.03 * expectedPrevZ, dzSlope + 0.015);
 
     [unroll] for (int oy = 0; oy <= 1; ++oy) {
@@ -260,6 +279,7 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
             sumH2 += w * phH2;
             sumN += w * phConf;
             totalW += w;
+            if (w > 0.15) maxPrevCut = max(maxPrevCut, decodeShadowCut(ph.z));
             // Never bilinearly interpolate zero-valued misses with valid blocker distances.
             if (ph.w > 0.0) {
                 sumD += w * clamp(ph.w, 0.0, shadowMaxHalf);
@@ -278,23 +298,37 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     float confPrev = sumN / totalW;
     if (scaleChanged) confPrev = min(confPrev, 8.0);
     float DPrev = totalWD > 0.01 ? (sumD / totalWD) : 0.0;
+    float dTest = dCenter > 0.0 ? dCenter : dProp;
+    bool dirty = receiverDirtyAtDistances(worldP, sunDir, tanRho, dTest, DPrev);
+    float decayedCut = decayShadowCut(maxPrevCut);
+    float surfaceCut = smoothstep(5.5, 7.8, nEff);
 
+    float eDirty = sqrt(max(varS, 0.01) / max(nEff - 1.0, 1.0) + 0.0004);
     float e2 = max(varS, 0.01) / max(nEff - 1.0, 1.0)
              + max(H2Prev - HPrev * HPrev, 0.0) / max(confPrev, 1.0)
              + 0.0004;
     float e = sqrt(e2);
-    if (dirty && abs(HPrev - meanM) > max(0.20, 1.8 * e)) {
-        bool cleanTransition = (nEff >= 4.0) && (varS < 0.08) && (abs(HPrev - meanM) > 0.35);
-        shadowHistoryOut[pixel] = float4(v, v * v, cleanTransition ? -0.5 : -1.0, clamp(dProp, 0.0, shadowMaxHalf));
+    if (dirty && abs(HPrev - meanM) > max(0.22, 1.8 * eDirty)) {
+        float cutNow = abs(HPrev - meanM) > 0.30 ? max(decayedCut, surfaceCut) : decayedCut;
+        shadowHistoryOut[pixel] = float4(v, v * v, encodeShadowCutN(cutNow), clamp(dProp, 0.0, shadowMaxHalf));
         return;
     }
     if (nEff >= 3.5 && abs(HPrev - meanM) > 3.0 * e) {
-        shadowHistoryOut[pixel] = float4(v, v * v, -1.0, clamp(dProp, 0.0, shadowMaxHalf));
+        shadowHistoryOut[pixel] = float4(v, v * v, encodeShadowCutN(decayedCut), clamp(dProp, 0.0, shadowMaxHalf));
         return;
     }
 
     float clampK = dirty ? 1.25 : 2.0;
-    HPrev = clamp(HPrev, saturate(meanM - clampK * e), saturate(meanM + clampK * e));
+    float clampE = dirty ? eDirty : e;
+    float loH = saturate(meanM - clampK * clampE);
+    float hiH = saturate(meanM + clampK * clampE);
+    if (dirty && (maxV - minV) < 0.01) {
+        loH = max(loH, minV);
+        hiH = min(hiH, maxV);
+    }
+    HPrev = clamp(HPrev, loH, hiH);
+    float cutOut = decayedCut;
+
     float maxConf = dirty ? 2.0 : (scaleChanged ? 8.0 : 6.0);
     float confNext = min(confPrev + 1.0, maxConf);
     float alpha = 1.0 / confNext;
@@ -309,5 +343,6 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     } else if (HNext > 0.98 && meanM > 0.98) {
         DNext = 0.0;
     }
-    shadowHistoryOut[pixel] = float4(saturate(HNext), saturate(H2Next), -confNext, clamp(DNext, 0.0, shadowMaxHalf));
+    float nOut = cutOut > 0.01 ? encodeShadowCutN(cutOut) : -confNext;
+    shadowHistoryOut[pixel] = float4(saturate(HNext), saturate(H2Next), nOut, clamp(DNext, 0.0, shadowMaxHalf));
 }

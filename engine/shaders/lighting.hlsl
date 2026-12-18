@@ -6,7 +6,8 @@
 // before lighting (ADR 0021).
 float filteredSun(int2 p) {
     float s = shadowMap[p];
-    return select(isfinite(s), saturate(s < 0 ? -(s + 1) : s), 1.0);
+    float decoded = -s - 2.0 * floor(-s * 0.5);
+    return select(isfinite(s), saturate(s < 0 ? decoded : s), 1.0);
 }
 
 // Reconstruct the half-size ray samples using full-size depth and normal.

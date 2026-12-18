@@ -885,10 +885,10 @@ void appendBox(Mesh& m, glm::vec3 center, glm::vec3 halfExt, uint32_t matIdx) {
 
 Scene buildHairTestScene(glm::vec3 sunDir, bool withMirror, const Mesh* optionalCards,
                          bool hideEnvironmentForIoU = false, glm::vec3 mirrorCenter = {0.26f, kHeadBindY - 0.02f, -0.06f},
-                         float mirrorYawDeg = -28.0f) {
+                         float mirrorYawDeg = -28.0f, bool withRealEyes = false) {
     Scene s{};
     // Textures: 0=white, 1=flat normal, 2=matte ORM (0.85), 3=skin ORM (0.48), 4=mirror ORM (0.05, metal 1.0),
-    //           5=hair card albedo+alpha, 6=hair ORM (0.42).
+    //           5=hair card albedo+alpha, 6=hair ORM (0.42), 7=eye globe ORM (0.16), 8=cornea ORM (0.04).
     s.textures.push_back(makeSolidBc7(TextureFormat::bc7Srgb, 255, 255, 255, 255));
     s.textures.push_back(makeFlatBc5Normal());
     s.textures.push_back(makeSolidBc7(TextureFormat::bc7, 255, 218, 0, 255));
@@ -896,8 +896,11 @@ Scene buildHairTestScene(glm::vec3 sunDir, bool withMirror, const Mesh* optional
     s.textures.push_back(makeSolidBc7(TextureFormat::bc7, 255, 13, 255, 255));
     s.textures.push_back(makeHairCardAlbedoBc7());
     s.textures.push_back(makeSolidBc7(TextureFormat::bc7, 255, 108, 0, 255));
+    s.textures.push_back(makeSolidBc7(TextureFormat::bc7, 255, 42, 0, 255));
+    s.textures.push_back(makeSolidBc7(TextureFormat::bc7, 255, 10, 0, 255));
 
-    // Materials: 0=ground earth, 1=plaster wall, 2=skin head, 3=torso cloth, 4=mirror (r=0.05), 5=hair cards.
+    // Materials: 0=ground earth, 1=plaster wall, 2=skin head, 3=torso cloth, 4=mirror (r=0.05),
+    //            5=hair cards, 6=dark scalp cap, 7=m.eye-white (eyeGlobe), 8=m.eye-cornea (clearLayer).
     auto makeMat = [](glm::vec3 col, float rough, float metal, uint32_t aTex, uint32_t ormTex, uint32_t flags,
                       uint32_t doubleSided = 0u) {
         Material m{};
@@ -920,6 +923,22 @@ Scene buildHairTestScene(glm::vec3 sunDir, bool withMirror, const Mesh* optional
     s.materials.push_back(makeMat({1.0f, 1.0f, 1.0f}, 1.0f, 0.0f, 5u, 6u,
                                   SurfaceKind::hair | MaterialFlag::stochasticAlpha, 1u));            // 5 m.hair-scalp
     s.materials.push_back(makeMat({0.020f, 0.017f, 0.015f}, 1.0f, 0.0f, 0u, 2u, SurfaceKind::ordinary)); // 6 dark scalp cap
+    {
+        Material eyeG = makeMat({0.14f, 0.08f, 0.05f}, 1.0f, 0.0f, 0u, 7u, SurfaceKind::eyeGlobe);
+        eyeG.reflectance = 0.0192f;
+        eyeG.scatterWeight = 0.072f;
+        eyeG.scatterScale = 0.56f;
+        eyeG.aux = 0.39f;
+        s.materials.push_back(eyeG); // 7 eyeGlobe
+    }
+    {
+        Material eyeC = makeMat({1.0f, 1.0f, 1.0f}, 0.031f, 0.0f, 0u, 8u,
+                                SurfaceKind::eyeCornea | MaterialFlag::clearLayer);
+        eyeC.reflectance = 1.43f;
+        eyeC.scatterScale = 1.376f;
+        eyeC.aux = 0.010f;
+        s.materials.push_back(eyeC); // 8 eyeCornea (clearLayer -> Optics glint + bloom)
+    }
 
     // Mesh 0: Yard ground + backdrop plaster wall (gives realistic bounced indirect light via incoming()).
     Mesh envMesh{};
@@ -968,6 +987,25 @@ Scene buildHairTestScene(glm::vec3 sunDir, bool withMirror, const Mesh* optional
 
     if (optionalCards) {
         s.meshes.push_back(*optionalCards);
+        s.objects.push_back({static_cast<uint32_t>(s.meshes.size() - 1u), headMat, headMat});
+    }
+
+    if (withRealEyes) {
+        // Real eye globes + clear-layer cornea domes seated at anatomically normal spacing behind the bangs.
+        Mesh eyeGlobeMesh{};
+        eyeGlobeMesh.objectCount = 1u;
+        Mesh eyeCorneaMesh{};
+        eyeCorneaMesh.objectCount = 1u;
+        eyeCorneaMesh.clear = true;
+        for (float sx : {-0.024f, 0.024f}) {
+            const glm::vec3 eyeC{sx, 0.010f, 0.072f};
+            appendEllipsoid(eyeGlobeMesh, eyeC, {0.0135f, 0.0135f, 0.0135f}, 20u, 28u, 7u);
+            appendEllipsoid(eyeCorneaMesh, eyeC + glm::vec3(0.0f, 0.0f, 0.0018f),
+                            {0.0142f, 0.0142f, 0.0142f}, 20u, 28u, 8u);
+        }
+        s.meshes.push_back(std::move(eyeGlobeMesh));
+        s.objects.push_back({static_cast<uint32_t>(s.meshes.size() - 1u), headMat, headMat});
+        s.meshes.push_back(std::move(eyeCorneaMesh));
         s.objects.push_back({static_cast<uint32_t>(s.meshes.size() - 1u), headMat, headMat});
     }
 
@@ -1272,22 +1310,50 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
     renderer.copyCapturedRgba(cleanRgba);
     renderer.save((outDir / "poison_before.png").string());
 
-    // Poison guide 0 tip point with (qNaN, +Inf, -Inf) right before display expand!
+    // 1. Finding 10 tripwire: poison raw hairHistory BEFORE composite and prove raw non-finite counter goes RED!
+    const auto cleanRaw = renderer.hairRenderer()->countNonFiniteTargets();
+    if (cleanRaw.rawPixels != 0u || cleanRaw.historyPixels != 0u || cleanRaw.indirectTilePixels != 0u) {
+        throw std::runtime_error("Clean hair targets unexpectedly contained non-finite pixels");
+    }
+    renderer.hairRenderer()->poisonHistoryTargets();
+    const auto trippedRaw = renderer.hairRenderer()->countNonFiniteTargets();
+    if (trippedRaw.historyPixels == 0u) {
+        throw std::runtime_error("Poison tripwire FAILED: countNonFiniteTargets() did not detect poisoned hairHistory");
+    }
+    std::cout << "Poison tripwire VERIFIED RED: deliberate hairHistory poison detected "
+              << trippedRaw.historyPixels << " non-finite pixels before composite\n";
+
+    // Run 1 frame after poisoning hairHistory: hairTaaCS must self-heal to 0 non-finite raw/history pixels.
+    driver.stepTick(rig.pose(glm::mat4(1.0f), 11.0f / 60.0f), wind, sim);
+    renderer.draw(cam, nullptr, true, 1.0f / 60.0f);
+    const auto healedHist = renderer.hairRenderer()->countNonFiniteTargets();
+    if (healedHist.rawPixels != 0u || healedHist.historyPixels != 0u || healedHist.indirectTilePixels != 0u) {
+        throw std::runtime_error("Hair history poison did not self-heal on next frame");
+    }
+
+    // 2. Poison guide 0 tip point with (qNaN, +Inf, -Inf) right before display expand!
     const float qnan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
-    driver.stepTick(rig.pose(glm::mat4(1.0f), 11.0f / 60.0f), wind, sim);
+    driver.stepTick(rig.pose(glm::mat4(1.0f), 12.0f / 60.0f), wind, sim);
     renderer.hairRenderer()->setPreDisplayHook([&](VkCommandBuffer cmd) {
         sim.recordPoisonGuidePoint(cmd, 15u, {qnan, inf, -inf});
     });
     renderer.draw(cam, nullptr, true, 1.0f / 60.0f);
+    const auto poisonGuideRaw = renderer.hairRenderer()->countNonFiniteTargets();
+    if (poisonGuideRaw.rawPixels != 0u || poisonGuideRaw.historyPixels != 0u || poisonGuideRaw.indirectTilePixels != 0u) {
+        throw std::runtime_error("Poisoned guide leaked non-finite pixels into raw hair targets");
+    }
     std::vector<uint8_t> poisonedRgba;
     renderer.copyCapturedRgba(poisonedRgba);
-    // Renderer::save() asserts countNonFiniteHalf4(hdrPixels) == 0 && indirect == 0!
     renderer.save((outDir / "poison_frame.png").string());
 
-    // Next tick: solver detects fault and resets guide cleanly; verify recovery and 0 non-finite pixels.
-    driver.stepTick(rig.pose(glm::mat4(1.0f), 12.0f / 60.0f), wind, sim);
+    // Next tick: solver detects fault and resets guide cleanly; verify recovery and 0 non-finite raw & HDR pixels.
+    driver.stepTick(rig.pose(glm::mat4(1.0f), 13.0f / 60.0f), wind, sim);
     renderer.draw(cam, nullptr, true, 1.0f / 60.0f);
+    const auto recRaw = renderer.hairRenderer()->countNonFiniteTargets();
+    if (recRaw.rawPixels != 0u || recRaw.historyPixels != 0u || recRaw.indirectTilePixels != 0u) {
+        throw std::runtime_error("Recovered frame still had non-finite pixels in raw hair targets");
+    }
     std::vector<uint8_t> recoveredRgba;
     renderer.copyCapturedRgba(recoveredRgba);
     renderer.save((outDir / "poison_recovered.png").string());
@@ -1299,12 +1365,199 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
                    std::abs(int(recoveredRgba[i + 2]) - int(cleanRgba[i + 2]));
     }
     const double meanAbsDiff = sumDiff / (static_cast<double>(cleanRgba.size() / 4) * 3.0);
-    std::cout << "Poison check PASS: non-finite HDR=0 on poisoned frame & next tick; mean RGB diff vs clean = "
+    std::cout << "Poison check PASS: raw/history/tile non-finite=0 on poisoned & recovery frames; mean RGB diff vs clean = "
               << std::fixed << std::setprecision(3) << meanAbsDiff << " / 255\n";
 
+    // 3. Finding 7: verify quantized DOM texel size stays steady across a 30-frame wind gust (counts step transitions).
+    wind.fn = [](float t) {
+        const float env = std::sin(std::clamp((t - 13.0f / 60.0f) / 0.5f, 0.0f, 1.0f) * kPi);
+        return glm::vec3(6.0f * env, 0.8f * env, 1.2f * env);
+    };
+    float prevDomTexel = renderer.hairRenderer()->lastDomTexelSizeMeters();
+    uint32_t domTexelTransitions = 0u;
+    for (uint32_t f = 0; f < 30u; ++f) {
+        driver.stepTick(rig.pose(glm::mat4(1.0f), float(14u + f) / 60.0f), wind, sim);
+        renderer.draw(cam, nullptr, false, 1.0f / 60.0f);
+        const float curTexel = renderer.hairRenderer()->lastDomTexelSizeMeters();
+        if (std::abs(curTexel - prevDomTexel) > 1e-6f) {
+            ++domTexelTransitions;
+            prevDomTexel = curTexel;
+        }
+    }
+    std::cout << "Finding 7 (DOM radius quantization under 30f wind): finalTexel=" << prevDomTexel * 1000.0f
+              << " mm, stepTransitions=" << domTexelTransitions << " (vs ~30/30 unquantized)\n";
+    if (domTexelTransitions > 4u) {
+        throw std::runtime_error("Finding 7 failed: DOM texel size changed too often under wind");
+    }
+
+    // 4. Finding 6: exercise a live render-scale step while hair is attached (history preserved, 0 validation errors).
+    uint32_t scaleStepsObserved = 0u;
+    {
+        Scene scScale = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
+        Options sOpt = makeCaptureOptions(960u, 540u);
+        sOpt.renderScale.automatic = true;
+        sOpt.renderScale.budgetMs = 0.05; // Force automatic scale-down step cleanly
+        Renderer rScale(gpu, scScale, sOpt);
+        HairSimGpu simScale(gpu, bundle.groom);
+        FixedStepDriver drvS;
+        ScriptWind wZero;
+        drvS.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wZero, simScale);
+        rScale.attachHair(&simScale, bundle.localMin, bundle.localMax);
+        rScale.setHairConfig(cfg);
+        VkExtent2D prevSz{0u, 0u};
+        for (uint32_t f = 0; f < 20u; ++f) {
+            drvS.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1u) / 60.0f), wZero, simScale);
+            rScale.draw(cam, nullptr, f == 19u, 1.0f / 60.0f);
+            if (prevSz.width != 0u &&
+                (rScale.timing.renderSize.width != prevSz.width || rScale.timing.renderSize.height != prevSz.height)) {
+                ++scaleStepsObserved;
+            }
+            prevSz = rScale.timing.renderSize;
+        }
+        const auto sRaw = rScale.hairRenderer()->countNonFiniteTargets();
+        if (scaleStepsObserved == 0u || sRaw.rawPixels != 0u || sRaw.historyPixels != 0u) {
+            throw std::runtime_error("Finding 6 render-scale step check failed");
+        }
+        std::cout << "Finding 6 (render-scale step with hair attached): steps=" << scaleStepsObserved
+                  << ", finalRenderSize=" << prevSz.width << "x" << prevSz.height << ", rawNonFinite=0\n";
+    }
+
+    // 5. Finding 13: groom with an outer flyaway wisp reaching 0.25 m past the proxy expands live crop automatically.
+    bool flyawayCropCovered = false;
+    {
+        auto bFar = bundle;
+        // Stretch strand 0's outer points to local x = +0.42 m (well past the ~0.18 m proxy radius).
+        const auto& rs0 = bFar.groom.strands[0];
+        for (uint32_t k = 1; k < rs0.pointCount; ++k) {
+            const float s = static_cast<float>(k) / static_cast<float>(rs0.pointCount - 1u);
+            bFar.groom.strandPoints[rs0.firstPoint + k].restPosition.x += 0.30f * s;
+            // Also move its primary guide so expand places the strand out there cleanly.
+            const auto& gs = bFar.groom.guides[rs0.guides[0]];
+            if (k < gs.pointCount) bFar.groom.guidePoints[gs.firstPoint + k].restPosition.x += 0.30f * s;
+        }
+        Scene scFar = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
+        Options fOpt = makeCaptureOptions(1280u, 720u);
+        Renderer rFar(gpu, scFar, fOpt);
+        HairSimGpu simFar(gpu, bFar.groom);
+        FixedStepDriver drvF;
+        ScriptWind wZero;
+        drvF.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wZero, simFar);
+        // Deliberately pass tight proxy-only initial bounds so ONLY live strand-bounds readback can widen the crop!
+        rFar.attachHair(&simFar, {-0.18f, -0.22f, -0.18f}, {0.18f, 0.16f, 0.18f});
+        rFar.setHairConfig(cfg);
+        Camera farCam;
+        farCam.eye = {0.0f, kHeadBindY - 0.01f, 1.40f};
+        farCam.verticalFov = 42.0f;
+        farCam.aimAt({0.0f, kHeadBindY - 0.02f, 0.0f});
+        glm::uvec4 crop0{}, crop3{};
+        for (uint32_t f = 0; f < 4u; ++f) {
+            drvF.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1u) / 60.0f), wZero, simFar);
+            rFar.draw(farCam, nullptr, false, 1.0f / 60.0f);
+            if (f == 0u) crop0 = rFar.hairRenderer()->lastCropRect();
+            if (f == 3u) crop3 = rFar.hairRenderer()->lastCropRect();
+        }
+        flyawayCropCovered = (crop3.x + crop3.z) > (crop0.x + crop0.z + 32u);
+        std::cout << "Finding 13 (live strand crop expansion): frame0 right=" << (crop0.x + crop0.z)
+                  << ", frame3 right=" << (crop3.x + crop3.z) << " (covered=" << (flyawayCropCovered ? "YES" : "NO") << ")\n";
+        if (!flyawayCropCovered) {
+            throw std::runtime_error("Finding 13 check failed: live strand bounds did not widen crop for far wisp");
+        }
+    }
+
+    // 6. Finding 12: verify isolated 1-px vertical wisp on an odd column receives non-zero indirect light
+    //    (proves hairIndirectTileCS scans every column/row & all 4 MSAA samples rather than skipping odd cols).
+    uint32_t oddWispLitPx = 0u;
+    {
+        GroomAsset wg{};
+        wg.skeletonKey = 0x5441544152413036ULL;
+        wg.rootJoint = RenderRig::kHeadJoint;
+        wg.bindGravity = {0.0f, -9.81f, 0.0f};
+        GroomGuideStrand gs{};
+        gs.firstPoint = 0u;
+        gs.pointCount = 8u;
+        gs.flags = groomHeroWisp;
+        wg.guides.push_back(gs);
+        for (uint32_t k = 0; k < 8u; ++k) {
+            const float s = float(k) / 7.0f;
+            GroomGuidePoint gp{};
+            gp.restPosition = {0.0007f, 0.08f - 0.16f * s, 0.12f};
+            gp.invMass = k == 0u ? 0.0f : 1.0f;
+            gp.restLength = 0.16f / 7.0f;
+            gp.restFrame = {1.0f, 0.0f, 0.0f, 0.0f};
+            gp.globalOmega = 20.0f;
+            gp.bendCompliance = 1e-4f;
+            gp.inertiaScale = 0.2f;
+            gp.radius = 4.5e-5f;
+            wg.guidePoints.push_back(gp);
+        }
+        GroomRenderStrand rs{};
+        rs.firstPoint = 0u;
+        rs.pointCount = 8u;
+        rs.guides[0] = 0u;
+        rs.weights[0] = 1.0f;
+        rs.flags = groomHeroWisp;
+        rs.rootRadius = 4.5e-5f;
+        rs.tipRadius = 4.0e-5f;
+        rs.colorSeed = 17u;
+        rs.cuticleTiltRad = 0.035f;
+        wg.strands.push_back(rs);
+        for (uint32_t k = 0; k < 8u; ++k) {
+            wg.strandPoints.push_back({wg.guidePoints[k].restPosition, float(k) / 7.0f});
+        }
+        Scene scW = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
+        Options wOpt = makeCaptureOptions(640u, 360u);
+        wOpt.settings.view = View::indirect;
+        wOpt.settings.filter = false; // Disable jitter so the vertical wisp stays pinned on its odd column
+        Renderer rW(gpu, scW, wOpt);
+        HairSimGpu simW(gpu, wg);
+        FixedStepDriver drvW;
+        ScriptWind wZero;
+        drvW.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wZero, simW);
+        rW.attachHair(&simW, {-0.05f, -0.10f, 0.08f}, {0.05f, 0.10f, 0.16f});
+        HairFrameConfig wCfg{};
+        wCfg.activeStrandCount = 1u;
+        wCfg.domSize = 0u;
+        wCfg.material.baseAlbedo = {0.45f, 0.42f, 0.40f}; // Bright pale wisp so indirect tile radiance reads clearly
+        rW.setHairConfig(wCfg);
+        Camera wCam;
+        wCam.eye = {0.0f, kHeadBindY, 0.65f};
+        wCam.verticalFov = 36.0f;
+        wCam.aimAt({0.0f, kHeadBindY, 0.12f});
+        // Sweep across two adjacent sub-texel offsets so at least one frame places the 1-px vertical strand squarely on an odd x column.
+        for (int pass = 0; pass < 2; ++pass) {
+            wCam.eye.x = pass == 0 ? 0.0f : 0.00055f;
+            wCam.aimAt({wCam.eye.x, kHeadBindY, 0.12f});
+            drvW.stepTick(rig.pose(glm::mat4(1.0f), float(pass + 1) / 60.0f), wZero, simW);
+            rW.draw(wCam, nullptr, true, 1.0f / 60.0f);
+            std::vector<uint8_t> rgbaW;
+            rW.copyCapturedRgba(rgbaW);
+            // Measure vertical odd-column pixels inside the hair crop that rose above the dark indirect background.
+            const auto cr = rW.hairRenderer()->lastCropRect();
+            for (uint32_t y = cr.y + cr.w / 4u; y < cr.y + (cr.w * 3u) / 4u; ++y) {
+                for (uint32_t x = cr.x; x < cr.x + cr.z; ++x) {
+                    if ((x & 1u) == 0u) continue;
+                    const size_t i = (size_t(y) * 640u + x) * 4u;
+                    const uint32_t luma = std::max({uint32_t(rgbaW[i]), uint32_t(rgbaW[i + 1]), uint32_t(rgbaW[i + 2])});
+                    if (luma > 35u) ++oddWispLitPx;
+                }
+            }
+        }
+        std::cout << "Finding 12 (odd-column 1-px vertical wisp indirect tile hit): litOddPx=" << oddWispLitPx << "\n";
+        if (oddWispLitPx == 0u) {
+            throw std::runtime_error("Finding 12 check failed: odd-column 1-px vertical wisp received zero indirect light");
+        }
+    }
+
     return {
+        {"poison_tripwire_detected_px", trippedRaw.historyPixels},
+        {"poison_non_finite_raw", poisonGuideRaw.rawPixels},
+        {"poison_non_finite_history", poisonGuideRaw.historyPixels},
         {"poison_non_finite_hdr", 0},
         {"poison_recovered_mean_rgb_diff", meanAbsDiff},
+        {"dom_texel_transitions_30f_wind", domTexelTransitions},
+        {"render_scale_steps_preserved", scaleStepsObserved},
+        {"flyaway_crop_expanded", flyawayCropCovered},
+        {"odd_column_wisp_lit_px", oddWispLitPx},
         {"proxy_rebuilds", renderer.hairRenderer()->proxyRebuildCount()},
         {"proxy_refits", renderer.hairRenderer()->proxyRefitCount()},
     };
@@ -1444,9 +1697,14 @@ nlohmann::json runVisualViewsAndStrips(Gpu& gpu, const fs::path& outDir) {
                 ScriptWind wind;
 
                 // Render 1: Proxy seen in the roughness-0.05 mirror at 0.70 m optical distance.
+                // Disable sun shadows and indirect bounce during mask extraction so hair shadows or
+                // bounce occlusion on skin/neck are not miscounted as hair silhouette pixels (Finding 21).
                 {
                     Scene sc = buildHairTestScene(sideSun, true, nullptr, true, {0.16f, kHeadBindY - 0.02f, mirrorPlaneZ + 0.01f}, 180.0f);
-                    Renderer r(gpu, sc, opt);
+                    Options maskOpt = opt;
+                    maskOpt.settings.shadows = false;
+                    maskOpt.settings.indirect = false;
+                    Renderer r(gpu, sc, maskOpt);
                     for (int f = 0; f < 16; ++f) r.draw(mirCam, nullptr, f == 15, 1.0f / 60.0f);
                     r.copyCapturedRgba(mirNoHair);
 
@@ -1463,10 +1721,13 @@ nlohmann::json runVisualViewsAndStrips(Gpu& gpu, const fs::path& outDir) {
                     r.save((outDir / "view4_pair_mirror_proxy.png").string());
                 }
 
-                // Render 2: Exact virtual reflected camera showing the strands directly.
+                // Render 2: Exact virtual reflected camera showing the strands directly (shadows & indirect off for silhouette only).
                 {
                     Scene scDir = buildHairTestScene(sideSun, false, nullptr, true);
-                    Renderer rDir(gpu, scDir, opt);
+                    Options maskOpt = opt;
+                    maskOpt.settings.shadows = false;
+                    maskOpt.settings.indirect = false;
+                    Renderer rDir(gpu, scDir, maskOpt);
                     for (int f = 0; f < 16; ++f) rDir.draw(virtCam, nullptr, f == 15, 1.0f / 60.0f);
                     rDir.copyCapturedRgba(directNoHair);
 
@@ -1484,7 +1745,7 @@ nlohmann::json runVisualViewsAndStrips(Gpu& gpu, const fs::path& outDir) {
                 }
             }
 
-            // Flip directStrands horizontally (mirror reverses left-right!) and compute exact hair silhouette IoU!
+            // Flip directStrands horizontally (mirror reverses left-right!) and compute silhouette overlap IoU.
             std::vector<uint8_t> flippedStrands(directStrands.size()), flippedNoHair(directNoHair.size());
             for (uint32_t y = 0; y < mH; ++y) {
                 for (uint32_t x = 0; x < mW; ++x) {
@@ -1498,7 +1759,8 @@ nlohmann::json runVisualViewsAndStrips(Gpu& gpu, const fs::path& outDir) {
             }
             saveSideBySide(outDir / "view4_mirror_strands_vs_proxy_pair.png", flippedStrands, mirProxy, mW, mH);
 
-            // Compute hair-only silhouette masks by diffing with-hair vs without-hair (threshold > 12/255).
+            // Compute image-diff silhouette masks (shadows off, L1 RGB sum > 24/765, i.e. mean channel diff > 8/255).
+            // Note: indirect bounce darkening on adjacent skin is still much smaller than direct hair coverage.
             uint64_t inter = 0, uniCnt = 0, strandPx = 0, proxyPx = 0;
             std::vector<uint8_t> overlay(size_t(mW) * mH * 4u, 255u);
             for (uint32_t y = 0; y < mH; ++y) {
@@ -1798,6 +2060,7 @@ nlohmann::json runCleanCostTable(Gpu& gpu, const BenchOptions& opt) {
     };
 
     std::map<std::string, std::map<std::string, Stats>> baseStats;
+    std::map<std::string, Stats> baseFrameStats;
 
     for (const auto& c : cases) {
         Scene sc = buildHairTestScene(sideSun, false, nullptr);
@@ -1824,7 +2087,7 @@ nlohmann::json runCleanCostTable(Gpu& gpu, const BenchOptions& opt) {
         cam.aimAt({0.0f, kHeadBindY - 0.03f, 0.0f});
 
         std::map<std::string, std::vector<double>> passSamples;
-        std::vector<double> hairSumSamples, totalFrameSamples;
+        std::vector<double> hairSumSamples, totalFrameSamples, rendererPlusSharedSamples;
 
         const uint32_t totalF = opt.warmup + opt.frames;
         for (uint32_t f = 0; f < totalF; ++f) {
@@ -1832,17 +2095,21 @@ nlohmann::json runCleanCostTable(Gpu& gpu, const BenchOptions& opt) {
             r.draw(cam, nullptr, false, 1.0f / 60.0f);
             if (f >= opt.warmup) {
                 double hairSum = 0.0;
+                double nonSolverSum = 0.0;
                 for (const auto& pt : r.timing.passes) {
                     passSamples[pt.name].push_back(pt.gpuMs);
                     for (const char* hp : hairPasses) {
                         if (pt.name == hp) hairSum += pt.gpuMs;
                     }
+                    if (pt.name != "Deform") nonSolverSum += pt.gpuMs;
                 }
                 hairSumSamples.push_back(hairSum);
                 totalFrameSamples.push_back(r.timing.gpuMs);
+                rendererPlusSharedSamples.push_back(nonSolverSum);
             }
         }
 
+        const std::string distKey = c.dist < 1.5f ? "0.7m" : "4.0m";
         nlohmann::json row{
             {"case", c.tag},
             {"distance_m", c.dist},
@@ -1857,47 +2124,566 @@ nlohmann::json runCleanCostTable(Gpu& gpu, const BenchOptions& opt) {
         for (const auto& [name, vals] : passSamples) {
             const Stats st = summarize(vals);
             row["passes"][name] = statsJson(st);
-            if (!c.attachHair) baseStats[c.dist < 1.5f ? "0.7m" : "4.0m"][name] = st;
+            if (!c.attachHair) baseStats[distKey][name] = st;
         }
-        if (c.attachHair) {
-            const auto& base = baseStats[c.dist < 1.5f ? "0.7m" : "4.0m"];
+        if (!c.attachHair) {
+            baseFrameStats[distKey] = summarize(totalFrameSamples);
+            printRow("Baseline frame GPU", baseFrameStats[distKey]);
+        } else {
+            const auto& base = baseStats[distKey];
+            const double baseFrameMean = baseFrameStats[distKey].mean;
+            const double baseDeformMean = base.contains("Deform") ? base.at("Deform").mean : 0.0;
+            const double baseNonDeformMean = baseFrameMean - baseDeformMean;
+
             for (const char* hp : hairPasses) {
                 if (passSamples.contains(hp)) printRow(hp, summarize(passSamples[hp]));
             }
             const Stats sumSt = summarize(hairSumSamples);
-            const double instDelta = passSamples.contains("Instances") && base.contains("Instances")
-                ? summarize(passSamples["Instances"]).mean - base.at("Instances").mean : 0.0;
-            const double shDelta = passSamples.contains("Sun shadows") && base.contains("Sun shadows")
-                ? summarize(passSamples["Sun shadows"]).mean - base.at("Sun shadows").mean : 0.0;
-            const double refDelta = passSamples.contains("Reflections") && base.contains("Reflections")
-                ? summarize(passSamples["Reflections"]).mean - base.at("Reflections").mean : 0.0;
-            const double rayDeltaMean = std::max(0.0, instDelta) + std::max(0.0, shDelta) + std::max(0.0, refDelta);
-            const Stats frameDeltaSt = summarize(totalFrameSamples);
-            printRow("Hair passes sum (excl. solver)", sumSt);
-            std::cout << "  Incremental RT/AS delta vs no-hair: Instances=" << std::showpos << std::setprecision(3)
-                      << instDelta << " ms, SunShadows=" << shDelta << " ms, Reflections=" << refDelta
-                      << " ms (sum +" << std::noshowpos << rayDeltaMean << " ms)\n";
-            std::cout << "  Renderer total (hair passes + RT/AS delta): mean=" << (sumSt.mean + rayDeltaMean)
-                      << " ms, p99=" << (sumSt.p99 + rayDeltaMean) << " ms (full frame GPU mean="
-                      << frameDeltaSt.mean << " ms)\n";
+            auto deltaOf = [&](const char* name) {
+                const double cur = passSamples.contains(name) ? summarize(passSamples[name]).mean : 0.0;
+                const double b = base.contains(name) ? base.at(name).mean : 0.0;
+                return cur - b;
+            };
+            const double deformDelta = deltaOf("Deform");
+            const double instDelta = deltaOf("Instances");
+            const double shDelta = deltaOf("Sun shadows");
+            const double indDelta = deltaOf("Indirect");
+            const double refDelta = deltaOf("Reflections");
+            const double lightDelta = deltaOf("Lighting");
+            // True per-frame summed incremental renderer cost (excluding solver/deform pass) and full frame delta (Finding 22).
+            std::vector<double> incrNonDeform(rendererPlusSharedSamples.size());
+            std::vector<double> incrFullFrame(totalFrameSamples.size());
+            for (size_t i = 0; i < totalFrameSamples.size(); ++i) {
+                incrNonDeform[i] = rendererPlusSharedSamples[i] - baseNonDeformMean;
+                incrFullFrame[i] = totalFrameSamples[i] - baseFrameMean;
+            }
+            const Stats incrNonDeformSt = summarize(incrNonDeform);
+            const Stats incrFullFrameSt = summarize(incrFullFrame);
+            const Stats frameSt = summarize(totalFrameSamples);
+
+            printRow("Hair passes sum (6 Hair *)", sumSt);
+            printRow("Incremental renderer (excl. Deform)", incrNonDeformSt);
+            printRow("Incremental full frame (incl. Deform)", incrFullFrameSt);
+            std::cout << "  Shared pass mean deltas vs no-hair: Deform=" << std::showpos << std::setprecision(3)
+                      << deformDelta << " ms (solver+expand+proxy+bounds), Instances=" << instDelta
+                      << " ms, SunShadows=" << shDelta << " ms, Indirect=" << indDelta
+                      << " ms, Reflections=" << refDelta << " ms, Lighting=" << lightDelta
+                      << " ms (full frame GPU mean=" << std::noshowpos << frameSt.mean
+                      << " ms, p99=" << frameSt.p99 << " ms)\n";
             row["hair_passes_sum"] = statsJson(sumSt);
+            row["deform_delta_ms"] = deformDelta;
             row["instances_delta_ms"] = instDelta;
             row["sun_shadows_delta_ms"] = shDelta;
+            row["indirect_delta_ms"] = indDelta;
             row["reflections_delta_ms"] = refDelta;
-            row["renderer_total_mean_ms"] = sumSt.mean + rayDeltaMean;
-            row["renderer_total_p99_ms"] = sumSt.p99 + rayDeltaMean;
+            row["lighting_delta_ms"] = lightDelta;
+            row["incremental_renderer_excl_deform"] = statsJson(incrNonDeformSt);
+            row["incremental_full_frame_incl_deform"] = statsJson(incrFullFrameSt);
             if (r.hairRenderer()) {
                 const auto crop = r.hairRenderer()->lastCropRect();
                 row["crop"] = {crop.x, crop.y, crop.z, crop.w};
                 row["proxy_rebuilds"] = r.hairRenderer()->proxyRebuildCount();
                 row["proxy_refits"] = r.hairRenderer()->proxyRefitCount();
             }
-        } else {
-            printRow("Baseline frame GPU", summarize(totalFrameSamples));
         }
         rows.push_back(std::move(row));
     }
     return rows;
+}
+nlohmann::json runReviewAuditSuite(Gpu& gpu, const fs::path& outDir) {
+    std::cout << "\n=== Hair Renderer: Second-Reader Audit Captures & Measurements ===\n";
+    fs::create_directories(outDir);
+    nlohmann::json out = nlohmann::json::object();
+
+    auto bundle = makeRenderTestGroom(3000u, 16u, 50000u, 5u);
+    const glm::vec3 sideSun = glm::normalize(glm::vec3(0.85f, 0.42f, 0.30f));
+
+    // --- Finding 1: Real clear-layer eyes behind a dense dark bang lock (check glint & bloom occlusion) ---
+    {
+        // Use the dense 16,000-strand dark lock hanging directly across the right eye cornea while the
+        // left eye stays uncovered as a reference. A bright side-front sun + small key lantern creates a
+        // crisp high-HDR Tokuyoshi catchlight + bloom halo on both corneas without over-exposing skin.
+        glm::vec3 lockMin{}, lockMax{};
+        GroomAsset eyeBangGroom = makeWispCrossingLockGroom(lockMin, lockMax);
+        // Keep only the dense dark lock strands (16,000 strands) and shift it over the right eye (+0.024 m).
+        eyeBangGroom.strands.resize(16000u);
+        for (auto& gp : eyeBangGroom.guidePoints) gp.restPosition += glm::vec3(0.024f, 0.02f, -0.004f);
+        for (auto& sp : eyeBangGroom.strandPoints) sp.restPosition += glm::vec3(0.024f, 0.02f, -0.004f);
+        lockMin += glm::vec3(0.024f, 0.02f, -0.004f);
+        lockMax += glm::vec3(0.024f, 0.02f, -0.004f);
+
+        const glm::vec3 glintSun = glm::normalize(glm::vec3(-0.18f, 0.58f, 0.79f));
+        Scene sc = buildHairTestScene(glintSun, false, nullptr, false, {}, 0.0f, true);
+        sc.sun.strength = 6.5f;
+        Light eyeKey{};
+        eyeKey.position = {-0.12f, kHeadBindY + 0.14f, 0.45f};
+        eyeKey.intensity = {4.5f, 4.2f, 3.8f};
+        eyeKey.range = 3.0f;
+        eyeKey.radius = 0.018f;
+        sc.lights.push_back(eyeKey);
+        Options opt = makeCaptureOptions(1280u, 720u);
+        Renderer r(gpu, sc, opt);
+        HairSimGpu sim(gpu, eyeBangGroom);
+        RenderRig rig;
+        ScriptWind wind;
+        FixedStepDriver drv;
+        drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+        r.attachHair(&sim, lockMin, lockMax);
+        HairFrameConfig cfg{};
+        cfg.activeStrandCount = static_cast<uint32_t>(eyeBangGroom.strands.size());
+        cfg.domSize = 512u;
+        r.setHairConfig(cfg);
+
+        Camera cam;
+        cam.eye = {0.0f, kHeadBindY + 0.008f, 0.42f};
+        cam.verticalFov = 30.0f;
+        cam.aimAt({0.0f, kHeadBindY + 0.008f, 0.072f});
+
+        for (int f = 0; f < 24; ++f) {
+            drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+            r.draw(cam, nullptr, f == 23, 1.0f / 60.0f);
+        }
+        std::vector<uint8_t> rgba;
+        r.copyCapturedRgba(rgba);
+        r.save((outDir / "finding1_eye_glint.png").string());
+        auto crop3x = cropAndZoom(rgba, 1280u, 720u, 480u, 240u, 320u, 220u, 3u);
+        savePng(outDir / "finding1_eye_glint_3x.png", 960u, 660u, crop3x.data());
+        // Compare uncovered left eye catchlight peak vs bang-covered right eye catchlight peak.
+        auto scanPeak = [&](uint32_t x0, uint32_t x1, uint32_t& outGt180) {
+            uint32_t pk = 0u;
+            outGt180 = 0u;
+            for (uint32_t y = 320u; y < 385u; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t i = (size_t(y) * 1280u + x) * 4u;
+                    const uint32_t mx = std::max({uint32_t(rgba[i]), uint32_t(rgba[i + 1]), uint32_t(rgba[i + 2])});
+                    pk = std::max(pk, mx);
+                    if (mx > 180u) ++outGt180;
+                }
+            }
+            return pk;
+        };
+        uint32_t leftGt180 = 0u, rightGt180 = 0u;
+        const uint32_t leftPeak = scanPeak(510u, 590u, leftGt180);
+        const uint32_t rightPeak = scanPeak(690u, 770u, rightGt180);
+        std::cout << "Finding 1 (eye glint behind bangs): uncoveredLeftEyePeak=" << leftPeak
+                  << "/255 (px>180=" << leftGt180 << "), bangCoveredRightEyePeak=" << rightPeak
+                  << "/255 (px>180=" << rightGt180 << ")\n";
+        out["finding1_eye_glint"] = {
+            {"uncovered_left_peak_rgb", leftPeak}, {"uncovered_left_px_gt_180", leftGt180},
+            {"covered_right_peak_rgb", rightPeak}, {"covered_right_px_gt_180", rightGt180},
+        };
+    }
+
+    // --- Finding 2: 64-frame STILL camera, STILL head, 8x consecutive diff on silhouette, bang tip & loose wisp ---
+    {
+        Scene sc = buildHairTestScene(sideSun, false, nullptr);
+        Options opt = makeCaptureOptions(1920u, 1080u);
+        Renderer r(gpu, sc, opt);
+        HairSimGpu sim(gpu, bundle.groom);
+        RenderRig rig;
+        ScriptWind wind;
+        FixedStepDriver drv;
+        drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+        r.attachHair(&sim, bundle.localMin, bundle.localMax);
+        HairFrameConfig cfg{};
+        cfg.activeStrandCount = 35000u;
+        cfg.domSize = 512u;
+        r.setHairConfig(cfg);
+
+        Camera cam;
+        cam.eye = {0.06f, kHeadBindY - 0.01f, 0.70f};
+        cam.verticalFov = 37.0f;
+        cam.aimAt({0.0f, kHeadBindY - 0.03f, 0.0f});
+
+        // 64 settling frames (4 full 16-frame jitter cycles) completely stationary.
+        for (int f = 0; f < 64; ++f) {
+            drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+            r.draw(cam, nullptr, false, 1.0f / 60.0f);
+        }
+
+        // Capture 64 consecutive still frames; crop 360x360 covering left silhouette, bang tips, and loose wisps.
+        const uint32_t cx = 740u, cy = 260u, cw = 420u, ch = 420u;
+        std::vector<uint8_t> minPx(size_t(cw) * ch * 3u, 255u), maxPx(size_t(cw) * ch * 3u, 0u);
+        std::vector<uint8_t> prevCrop;
+        std::vector<std::vector<uint8_t>> stripCells;
+        std::vector<uint32_t> stripFnums;
+        double maxStepHair = 0.0, sumStepHair = 0.0;
+        uint64_t stepSamples = 0;
+        for (uint32_t f = 0; f < 64u; ++f) {
+            drv.stepTick(rig.pose(glm::mat4(1.0f), float(65u + f) / 60.0f), wind, sim);
+            r.draw(cam, nullptr, true, 1.0f / 60.0f);
+            std::vector<uint8_t> rgba;
+            r.copyCapturedRgba(rgba);
+            auto sub = cropAndZoom(rgba, 1920u, 1080u, cx, cy, cw, ch, 1u);
+            for (size_t p = 0; p < size_t(cw) * ch; ++p) {
+                for (int c = 0; c < 3; ++c) {
+                    const uint8_t v = sub[p * 4u + c];
+                    minPx[p * 3u + c] = std::min(minPx[p * 3u + c], v);
+                    maxPx[p * 3u + c] = std::max(maxPx[p * 3u + c], v);
+                    if (!prevCrop.empty()) {
+                        const double d = std::abs(int(v) - int(prevCrop[p * 4u + c]));
+                        maxStepHair = std::max(maxStepHair, d);
+                        sumStepHair += d;
+                        ++stepSamples;
+                    }
+                }
+            }
+            if ((f % 4u) == 0u) {
+                stripCells.push_back(resizeBilinear(sub, cw, ch, 320u, 320u));
+                stripFnums.push_back(f);
+            }
+            prevCrop = std::move(sub);
+        }
+        uint32_t maxSwing = 0u, pxSwingGt8 = 0u, pxSwingGt16 = 0u;
+        double sumSwing = 0.0;
+        for (size_t p = 0; p < size_t(cw) * ch; ++p) {
+            uint32_t pSw = 0u;
+            for (int c = 0; c < 3; ++c) {
+                const uint32_t sw = uint32_t(maxPx[p * 3u + c]) - uint32_t(minPx[p * 3u + c]);
+                pSw = std::max(pSw, sw);
+                sumSwing += sw;
+            }
+            maxSwing = std::max(maxSwing, pSw);
+            if (pSw > 8u) ++pxSwingGt8;
+            if (pSw > 16u) ++pxSwingGt16;
+        }
+        double stripMean = 0.0, stripMax = 0.0;
+        saveContactStripAndDiff8x(outDir / "finding2_still64.png", outDir / "finding2_still64_diff8x.png",
+                                  stripCells, stripFnums, 320u, 320u, 4u, stripMean, stripMax);
+        const double meanStep = stepSamples ? sumStepHair / double(stepSamples) : 0.0;
+        const double meanSwing = sumSwing / double(size_t(cw) * ch * 3u);
+        std::cout << "Finding 2 (still 64f): max1FrameStep=" << maxStepHair << "/255, mean1FrameStep="
+                  << std::setprecision(4) << meanStep << "/255, max64fSwing=" << maxSwing
+                  << "/255, mean64fSwing=" << meanSwing << "/255, pxSwing>8=" << pxSwingGt8
+                  << ", pxSwing>16=" << pxSwingGt16 << "\n";
+        out["finding2_still64"] = {
+            {"max_1frame_step", maxStepHair}, {"mean_1frame_step", meanStep},
+            {"max_64f_swing", maxSwing}, {"mean_64f_swing", meanSwing},
+            {"px_swing_gt_8", pxSwingGt8}, {"px_swing_gt_16", pxSwingGt16},
+        };
+    }
+
+    // --- Finding 4: domSize = 0 (proxy ray shadows beyond 8 m) vs domSize = 256 / 512 ---
+    {
+        auto renderDomMode = [&](float dist, float fov, uint32_t strands, uint32_t domSz,
+                                 std::vector<uint8_t>& outImg, glm::uvec4& outCrop) {
+            Scene sc = buildHairTestScene(sideSun, false, nullptr);
+            Options opt = makeCaptureOptions(1280u, 720u);
+            Renderer r(gpu, sc, opt);
+            HairSimGpu sim(gpu, bundle.groom);
+            RenderRig rig;
+            ScriptWind wind;
+            FixedStepDriver drv;
+            drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+            r.attachHair(&sim, bundle.localMin, bundle.localMax);
+            HairFrameConfig cfg{};
+            cfg.activeStrandCount = strands;
+            cfg.domSize = domSz;
+            r.setHairConfig(cfg);
+            Camera cam;
+            cam.eye = {0.06f * dist, kHeadBindY - 0.02f, dist};
+            cam.verticalFov = fov;
+            cam.aimAt({0.0f, kHeadBindY - 0.03f, 0.0f});
+            for (int f = 0; f < 20; ++f) {
+                drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+                r.draw(cam, nullptr, f == 19, 1.0f / 60.0f);
+            }
+            r.copyCapturedRgba(outImg);
+            outCrop = r.hairRenderer()->lastCropRect();
+        };
+
+        std::vector<uint8_t> close512, close0, far79, far81;
+        glm::uvec4 c512{}, c0{}, c79{}, c81{};
+        renderDomMode(0.70f, 37.0f, 35000u, 512u, close512, c512);
+        renderDomMode(0.70f, 37.0f, 35000u, 0u, close0, c0);
+        saveSideBySide(outDir / "finding4_close_dom512_vs_dom0.png", close512, close0, 1280u, 720u);
+
+        renderDomMode(7.90f, 48.0f, 10000u, 256u, far79, c79);
+        renderDomMode(8.10f, 48.0f, 10000u, 0u, far81, c81);
+        auto z79 = cropAndZoom(far79, 1280u, 720u, 580u, 290u, 120u, 140u, 4u);
+        auto z81 = cropAndZoom(far81, 1280u, 720u, 580u, 290u, 120u, 140u, 4u);
+        saveSideBySide(outDir / "finding4_switch_7.9m_dom256_vs_8.1m_dom0.png", z79, z81, 480u, 560u);
+
+        // Compare mean brightness on the shaded left side of the close-up hair (x in 470..620, y in 160..420).
+        auto meanLuma = [](const std::vector<uint8_t>& img, uint32_t w, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+            double s = 0.0;
+            uint64_t n = 0;
+            for (uint32_t y = y0; y < y1; ++y)
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const size_t i = (size_t(y) * w + x) * 4u;
+                    s += 0.2126 * img[i] + 0.7152 * img[i + 1] + 0.0722 * img[i + 2];
+                    ++n;
+                }
+            return n ? s / double(n) : 0.0;
+        };
+        const double l512 = meanLuma(close512, 1280u, 490u, 180u, 610u, 420u);
+        const double l0 = meanLuma(close0, 1280u, 490u, 180u, 610u, 420u);
+        std::cout << "Finding 4 (domSize=0 self-shadow): shaded-side mean luma dom512=" << l512
+                  << ", dom0=" << l0 << " (delta=" << (l0 - l512) << ")\n";
+        out["finding4_dom0"] = {{"shaded_luma_dom512", l512}, {"shaded_luma_dom0", l0}};
+    }
+
+    // --- Finding 8: DOM resolution dependence (same 0.7 m hair at domSize=512 vs domSize=256) ---
+    {
+        auto renderDomRes = [&](uint32_t domSz, std::vector<uint8_t>& outImg) {
+            Scene sc = buildHairTestScene(sideSun, false, nullptr);
+            Options opt = makeCaptureOptions(1280u, 720u);
+            Renderer r(gpu, sc, opt);
+            HairSimGpu sim(gpu, bundle.groom);
+            RenderRig rig;
+            ScriptWind wind;
+            FixedStepDriver drv;
+            drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+            r.attachHair(&sim, bundle.localMin, bundle.localMax);
+            HairFrameConfig cfg{};
+            cfg.activeStrandCount = 35000u;
+            cfg.domSize = domSz;
+            r.setHairConfig(cfg);
+            Camera cam;
+            cam.eye = {0.06f, kHeadBindY - 0.01f, 0.70f};
+            cam.verticalFov = 37.0f;
+            cam.aimAt({0.0f, kHeadBindY - 0.03f, 0.0f});
+            for (int f = 0; f < 20; ++f) {
+                drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+                r.draw(cam, nullptr, f == 19, 1.0f / 60.0f);
+            }
+            r.copyCapturedRgba(outImg);
+        };
+        std::vector<uint8_t> d512, d256;
+        renderDomRes(512u, d512);
+        renderDomRes(256u, d256);
+        saveSideBySide(outDir / "finding8_dom512_vs_dom256.png", d512, d256, 1280u, 720u);
+        double l512 = 0.0, l256 = 0.0, absD = 0.0;
+        double h512 = 0.0, h256 = 0.0, hAbsD = 0.0;
+        uint64_t n = 0, hn = 0;
+        for (uint32_t y = 120u; y < 560u; ++y) {
+            for (uint32_t x = 440u; x < 840u; ++x) {
+                const size_t i = (size_t(y) * 1280u + x) * 4u;
+                const double a = 0.2126 * d512[i] + 0.7152 * d512[i + 1] + 0.0722 * d512[i + 2];
+                const double b = 0.2126 * d256[i] + 0.7152 * d256[i + 1] + 0.0722 * d256[i + 2];
+                l512 += a; l256 += b; absD += std::abs(a - b); ++n;
+                if (a < 110.0 && b < 110.0) {
+                    h512 += a; h256 += b; hAbsD += std::abs(a - b); ++hn;
+                }
+            }
+        }
+        l512 /= double(n); l256 /= double(n); absD /= double(n);
+        if (hn) { h512 /= double(hn); h256 /= double(hn); hAbsD /= double(hn); }
+        std::cout << "Finding 8 (DOM 512 vs 256): head-crop luma 512=" << l512 << ", 256=" << l256
+                  << " (signed delta=" << (l256 - l512) << ", meanAbs=" << absD
+                  << "); dark-hair-only 512=" << h512 << ", 256=" << h256
+                  << " (signed delta=" << (h256 - h512) << ", meanAbs=" << hAbsD << ")\n";
+        out["finding8_dom_res"] = {
+            {"luma_512", l512}, {"luma_256", l256}, {"signed_delta", l256 - l512}, {"mean_abs_diff", absD},
+            {"hair_luma_512", h512}, {"hair_luma_256", h256}, {"hair_signed_delta", h256 - h512}, {"hair_mean_abs_diff", hAbsD},
+        };
+    }
+
+    // --- Finding 15: visible=true, activeStrandCount=0 leaves proxy frozen when head turns ---
+    {
+        Scene sc = buildHairTestScene(sideSun, true, nullptr);
+        Options opt = makeCaptureOptions(960u, 540u);
+        Renderer r(gpu, sc, opt);
+        HairSimGpu sim(gpu, bundle.groom);
+        RenderRig rig;
+        ScriptWind wind;
+        FixedStepDriver drv;
+        drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+        r.attachHair(&sim, bundle.localMin, bundle.localMax);
+        HairFrameConfig cfg{};
+        cfg.activeStrandCount = 0u;
+        cfg.domSize = 0u;
+        cfg.visible = true;
+        r.setHairConfig(cfg);
+        Camera cam;
+        cam.eye = {-0.08f, kHeadBindY - 0.01f, 0.70f};
+        cam.verticalFov = 42.0f;
+        cam.aimAt({0.10f, kHeadBindY - 0.03f, -0.02f});
+
+        for (int f = 0; f < 10; ++f) {
+            const float yaw = glm::radians(6.5f * float(f));
+            const glm::mat4 rot = glm::rotate(glm::mat4(1.0f), yaw, glm::vec3(0, 1, 0));
+            rig.setHeadRotation(rot);
+            const glm::mat4 headM = glm::translate(glm::mat4(1.0f), {0.0f, kHeadBindY, 0.0f}) * rot;
+            sc.objects[1].previous = sc.objects[1].transform;
+            sc.objects[1].transform = headM;
+            drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+            r.draw(cam, nullptr, f == 9, 1.0f / 60.0f);
+        }
+        r.save((outDir / "finding15_zero_strands_head_turn.png").string());
+        const glm::mat4 expectedHead = rig.modelJoints[RenderRig::kHeadJoint];
+        const glm::mat4 actualHead = sim.headTransform();
+        float maxMatDiff = 0.0f;
+        for (int c = 0; c < 4; ++c)
+            for (int row = 0; row < 4; ++row)
+                maxMatDiff = std::max(maxMatDiff, std::abs(expectedHead[c][row] - actualHead[c][row]));
+        std::cout << "Finding 15 (activeStrandCount=0 head turn): headTransform maxMatDiff=" << maxMatDiff << "\n";
+        out["finding15_zero_strands_head_diff"] = maxMatDiff;
+    }
+
+    // --- For Astra on Monday reference captures: Finding 9 (50k/20k/10k follow), Finding 16 (2 deg vs 3.5 deg), Finding 20 (lantern behind head) ---
+    {
+        // Finding 9: 4.0 m follow at 50k vs 20k vs 10k (showing 1.8x cap thinning).
+        auto renderFollowCount = [&](uint32_t cnt) {
+            Scene sc = buildHairTestScene(sideSun, false, nullptr);
+            Options opt = makeCaptureOptions(1920u, 1080u);
+            Renderer r(gpu, sc, opt);
+            HairSimGpu sim(gpu, bundle.groom);
+            RenderRig rig;
+            ScriptWind wind;
+            FixedStepDriver drv;
+            drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+            r.attachHair(&sim, bundle.localMin, bundle.localMax);
+            HairFrameConfig cfg{};
+            cfg.activeStrandCount = cnt;
+            cfg.domSize = 256u;
+            r.setHairConfig(cfg);
+            Camera cam;
+            cam.eye = {0.22f, kHeadBindY - 0.04f, 4.00f};
+            cam.verticalFov = 48.0f;
+            cam.aimAt({0.0f, kHeadBindY - 0.05f, 0.0f});
+            for (int f = 0; f < 20; ++f) {
+                drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+                r.draw(cam, nullptr, f == 19, 1.0f / 60.0f);
+            }
+            std::vector<uint8_t> rgba;
+            r.copyCapturedRgba(rgba);
+            return cropAndZoom(rgba, 1920u, 1080u, 870u, 450u, 180u, 180u, 3u);
+        };
+        auto f50 = renderFollowCount(50000u);
+        auto f20 = renderFollowCount(20000u);
+        auto f10 = renderFollowCount(10000u);
+        saveSideBySide(outDir / "astra_finding9_follow_50k_vs_20k.png", f50, f20, 540u, 540u);
+        saveSideBySide(outDir / "astra_finding9_follow_50k_vs_10k.png", f50, f10, 540u, 540u);
+
+        // Finding 16: cuticleTilt 2 deg (cooked default) vs 3.5 deg (hair.hlsli scalp default).
+        auto renderTilt = [&](float tiltRad) {
+            auto bCopy = bundle;
+            for (auto& st : bCopy.groom.strands) st.cuticleTiltRad = tiltRad;
+            Scene sc = buildHairTestScene(sideSun, false, nullptr);
+            Options opt = makeCaptureOptions(1280u, 720u);
+            Renderer r(gpu, sc, opt);
+            HairSimGpu sim(gpu, bCopy.groom);
+            RenderRig rig;
+            ScriptWind wind;
+            FixedStepDriver drv;
+            drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+            r.attachHair(&sim, bCopy.localMin, bCopy.localMax);
+            HairFrameConfig cfg{};
+            cfg.activeStrandCount = 35000u;
+            cfg.domSize = 512u;
+            r.setHairConfig(cfg);
+            Camera cam;
+            cam.eye = {0.06f, kHeadBindY - 0.01f, 0.70f};
+            cam.verticalFov = 37.0f;
+            cam.aimAt({0.0f, kHeadBindY - 0.03f, 0.0f});
+            for (int f = 0; f < 20; ++f) {
+                drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+                r.draw(cam, nullptr, f == 19, 1.0f / 60.0f);
+            }
+            std::vector<uint8_t> rgba;
+            r.copyCapturedRgba(rgba);
+            return rgba;
+        };
+        auto t2 = renderTilt(0.034906585f);
+        auto t35 = renderTilt(0.06108652f);
+        saveSideBySide(outDir / "astra_finding16_tilt_2deg_vs_3.5deg.png", t2, t35, 1280u, 720u);
+
+        // Finding 20: Lantern behind head at night lighting front bangs (no hair self-shadow on local lights).
+        {
+            Scene sc = buildHairTestScene(sideSun, false, nullptr);
+            sc.sun.strength = 0.0f;
+            Light lantern{};
+            lantern.position = {0.0f, kHeadBindY + 0.08f, -0.45f};
+            lantern.intensity = {12.0f, 7.5f, 3.2f};
+            lantern.range = 4.0f;
+            lantern.radius = 0.04f;
+            sc.lights.push_back(lantern);
+            Options opt = makeCaptureOptions(1280u, 720u);
+            opt.settings.hours = 22.0f;
+            Renderer r(gpu, sc, opt);
+            HairSimGpu sim(gpu, bundle.groom);
+            RenderRig rig;
+            ScriptWind wind;
+            FixedStepDriver drv;
+            drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+            r.attachHair(&sim, bundle.localMin, bundle.localMax);
+            HairFrameConfig cfg{};
+            cfg.activeStrandCount = 35000u;
+            cfg.domSize = 512u;
+            r.setHairConfig(cfg);
+            Camera cam;
+            cam.eye = {0.06f, kHeadBindY - 0.01f, 0.70f};
+            cam.verticalFov = 37.0f;
+            cam.aimAt({0.0f, kHeadBindY - 0.03f, 0.0f});
+            for (int f = 0; f < 20; ++f) {
+                drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+                r.draw(cam, nullptr, f == 19, 1.0f / 60.0f);
+            }
+            r.save((outDir / "astra_finding20_lantern_behind_head.png").string());
+        }
+        // Finding 18 (Astra): close 4x zoom of thin loose wisp fringe showing 0.5 px vis ribbon vs 1.0 px optical-depth skirt.
+        {
+            glm::vec3 wMin{}, wMax{};
+            GroomAsset wGroom = makeWispCrossingLockGroom(wMin, wMax);
+            Scene sc = buildHairTestScene(sideSun, false, nullptr);
+            Options opt = makeCaptureOptions(1280u, 720u);
+            Renderer r(gpu, sc, opt);
+            HairSimGpu sim(gpu, wGroom);
+            RenderRig rig;
+            ScriptWind wind;
+            FixedStepDriver drv;
+            drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+            r.attachHair(&sim, wMin, wMax);
+            HairFrameConfig cfg{};
+            cfg.activeStrandCount = static_cast<uint32_t>(wGroom.strands.size());
+            cfg.domSize = 512u;
+            r.setHairConfig(cfg);
+            Camera cam;
+            cam.eye = {0.0f, kHeadBindY - 0.02f, 1.40f};
+            cam.verticalFov = 36.0f;
+            cam.aimAt({0.0f, kHeadBindY - 0.02f, 0.11f});
+            for (int f = 0; f < 20; ++f) {
+                drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+                r.draw(cam, nullptr, f == 19, 1.0f / 60.0f);
+            }
+            std::vector<uint8_t> rgba;
+            r.copyCapturedRgba(rgba);
+            auto zWisp = cropAndZoom(rgba, 1280u, 720u, 520u, 240u, 240u, 240u, 3u);
+            savePng(outDir / "astra_finding18_vis_halfwidth_wisp_3x.png", 720u, 720u, zWisp.data());
+        }
+
+        // Finding 19 (Astra): backlit close-up showing fwdPhase multiple-scatter and deep bulk residual formula.
+        {
+            const glm::vec3 backSun = glm::normalize(glm::vec3(-0.18f, 0.62f, -0.76f));
+            Scene sc = buildHairTestScene(backSun, false, nullptr);
+            Options opt = makeCaptureOptions(1280u, 720u);
+            Renderer r(gpu, sc, opt);
+            HairSimGpu sim(gpu, bundle.groom);
+            RenderRig rig;
+            ScriptWind wind;
+            FixedStepDriver drv;
+            drv.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wind, sim);
+            r.attachHair(&sim, bundle.localMin, bundle.localMax);
+            HairFrameConfig cfg{};
+            cfg.activeStrandCount = 35000u;
+            cfg.domSize = 512u;
+            r.setHairConfig(cfg);
+            Camera cam;
+            cam.eye = {0.04f, kHeadBindY - 0.01f, 0.85f};
+            cam.verticalFov = 37.0f;
+            cam.aimAt({0.0f, kHeadBindY - 0.03f, 0.0f});
+            for (int f = 0; f < 20; ++f) {
+                drv.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1) / 60.0f), wind, sim);
+                r.draw(cam, nullptr, f == 19, 1.0f / 60.0f);
+            }
+            r.save((outDir / "astra_finding19_backlit_fwdphase_bulk.png").string());
+        }
+
+        std::cout << "Saved Astra reference captures (Findings 9, 16, 18, 19, 20)\n";
+    }
+
+    return out;
 }
 } // namespace
 
@@ -1911,6 +2697,9 @@ nlohmann::json runHairRenderSuite(Gpu& gpu, const BenchOptions& opt, const std::
     }
     if (mode == "all" || mode == "cost") {
         report["cost_1080p"] = runCleanCostTable(gpu, opt);
+    }
+    if (mode == "audit") {
+        report["audit"] = runReviewAuditSuite(gpu, opt.outDir / "audit");
     }
     return report;
 }

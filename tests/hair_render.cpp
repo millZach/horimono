@@ -9,7 +9,12 @@
 
 using namespace tatara;
 
-TEST_CASE("hair_render: coverage weighting prevents thin bright wisp 40x over-weighting") {
+// Unit tests for CPU policy helpers and CPU reference formulas in engine/src/hair_render.cpp.
+// Note: resolveHairCoverage / hairDomBinIndex / hairDomStrandOpticalDepth / hairDomTransmittance
+// are C++ reference implementations of the ADR 0014 math; live HLSL shader behavior is checked via
+// GPU readback tests in tools/sim_bench/strip_hair_render.cpp.
+
+TEST_CASE("hair_render: coverage weighting reference prevents thin bright wisp 40x over-weighting") {
     // ADR 0014 / C6: an 80 um wisp at 4.0 m covers 0.024 px in front of a dense dark lock (tau = 4.0).
     // Naive normalization (frontColor * A) gives ~0.98 (over 22x-40x too bright).
     const glm::vec3 brightWisp{1.0f, 0.90f, 0.80f};
@@ -210,4 +215,49 @@ TEST_CASE("hair_render: screen crop is 8x8 aligned, tighter at follow distance, 
     const auto cAway = computeHairScreenCrop(camAway.viewProjection(16.0f / 9.0f), head, lo, hi, 1920u, 1080u);
     CHECK(cAway.z == 0u);
     CHECK(cAway.w == 0u);
+}
+
+TEST_CASE("hair_render: DOM radius quantization steps cleanly with shrink hysteresis") {
+    // Initial quantization rounds up to fixed 4 cm steps.
+    const float r0 = quantizeHairDomRadius(0.31f, 0.0f);
+    CHECK(r0 == doctest::Approx(0.32f));
+
+    // Small wind/bounds fluctuations within [r0 - 0.055, r0] keep the exact same radius (0 texel-size swim).
+    CHECK(quantizeHairDomRadius(0.319f, r0) == doctest::Approx(r0));
+    CHECK(quantizeHairDomRadius(0.295f, r0) == doctest::Approx(r0));
+    CHECK(quantizeHairDomRadius(0.270f, r0) == doctest::Approx(r0)); // 0.32 - 0.27 = 0.050 < 0.055
+
+    // Exceeding current step grows immediately to the next 4 cm step.
+    const float r1 = quantizeHairDomRadius(0.33f, r0);
+    CHECK(r1 == doctest::Approx(0.36f));
+
+    // Oscillating 3 cm down and back up stays locked at r1.
+    CHECK(quantizeHairDomRadius(0.31f, r1) == doctest::Approx(r1));
+    CHECK(quantizeHairDomRadius(0.35f, r1) == doctest::Approx(r1));
+
+    // Shrinking past step + hysteresis (0.36 - 0.055 = 0.305) steps back down cleanly.
+    const float r2 = quantizeHairDomRadius(0.29f, r1);
+    CHECK(r2 == doctest::Approx(0.32f));
+
+    // Non-finite input stays safe and clamped.
+    CHECK(std::isfinite(quantizeHairDomRadius(std::numeric_limits<float>::quiet_NaN(), r2)));
+}
+
+TEST_CASE("hair_render: stratified strand prefix preserves region mix across LOD counts") {
+    // Verify that when dense strands are interleaved across regions (as required by ADR 0014),
+    // any active prefix resolved by resolveHairLod preserves every region's share within 1%.
+    constexpr uint32_t kTotal = 50000u;
+    constexpr uint32_t kRegions = 5u;
+    std::vector<uint32_t> regionOf(kTotal);
+    for (uint32_t i = 0; i < kTotal; ++i) regionOf[i] = i % kRegions;
+
+    for (uint32_t target : {35000u, 20000u, 10000u}) {
+        const auto lod = resolveHairLod({kTotal, target, 256u, 8u});
+        std::array<uint32_t, kRegions> counts{};
+        for (uint32_t i = 0; i < lod.activeStrands; ++i) ++counts[regionOf[i]];
+        const double expected = static_cast<double>(lod.activeStrands) / static_cast<double>(kRegions);
+        for (uint32_t c : counts) {
+            CHECK(std::abs(static_cast<double>(c) - expected) <= 1.0);
+        }
+    }
 }

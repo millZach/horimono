@@ -163,7 +163,7 @@ Simulated strand hair exports as a JSON descriptor plus a flat little-endian bin
 
 ### Space, units and rules
 
-- **Space:** All guide points, render strand points, tie coordinates and custom proxy vertices are in **head-local metres** (the bind-pose local frame of `root_joint`, +Y up, +Z forward, right-handed).
+- **Space:** All guide points, render strand points, tie coordinates and custom proxy vertices are in **head-local metres** (the bind-pose local frame of `root_joint` using the joint's own bind axes, whichever way they point; for example, on a rig whose `head` bind transform is rotated 180° around Y, local `+Z` points toward the back of the head and local `+X` toward the character's right).
 - **Units:** Lengths and radii in metres, frequencies in Hz, angles in degrees, gravity in m/s².
 - **Zero-length / non-finite rule:** Every point must be finite and every consecutive segment on every guide and render strand must have length `>= 1e-5` m (`0.01` mm).
 - **Tie sides:** Guide and render strand `flags` partition curves into three tie sides: `pinned_at_tie` (bit `0`, value `1`: gathered crown locks anchored to scalp and tie), `brush_tail` (bit `1`, value `2`: tail strands exiting behind the tie), and free/untied (`0` or `hero_wisp` bit `2`, value `4`). Bits `0` and `1` are mutually exclusive. Every render strand must bind exclusively to guides of its own `clump_id` and its own tie side.
@@ -226,6 +226,8 @@ All values are little-endian IEEE-754 `float32` (`<f`) or unsigned `uint32` (`<I
 
 ### Example (`arata-groom.json`)
 
+*(Coordinates below use `head`'s own bind axes, where local `+Z` points behind the neck and `bind_gravity` is rotated into the head joint's bind frame.)*
+
 ```json
 {
   "version": 1,
@@ -234,11 +236,11 @@ All values are little-endian IEEE-754 `float32` (`<f`) or unsigned `uint32` (`<I
   "tie_joint": "head",
   "fallback_part": "arata-hair.glb",
   "proxy": null,
-  "bind_gravity": [0.0, -9.81, 0.0],
+  "bind_gravity": [0.0, -9.808592, 0.166247],
   "frequency_tip_falloff": 0.55,
   "tie": {
-    "position": [0.0, -0.090, -0.092],
-    "radius": 0.025
+    "position": [0.003, -0.004, 0.101],
+    "radius": 0.016
   },
   "guide_count": 3000,
   "guide_points_per_strand": 16,

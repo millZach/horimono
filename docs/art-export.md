@@ -178,7 +178,7 @@ Simulated strand hair exports as a JSON descriptor plus a flat little-endian bin
 | `version` | int | no | `1` | Must be `1`. |
 | `buffer` | string | yes | — | Local relative filename of the binary curve file beside this JSON (no `..` or root path). |
 | `root_joint` | string | yes | — | Attachment joint name (typically `"head"`). Must exist in the character's skeleton. |
-| `tie_joint` | string or `null` | no | `null` | Optional secondary joint name for low-tied styles (e.g. `"neck"`). Must exist if non-null. |
+| `tie_joint` | string or `null` | no | `null` | Optional tie joint name. While the strand solver assumes the tie is rigid in `root_joint` (`docs/adr/0014-simulated-strand-hair.md`), `tie_joint` must be `null` or equal to `root_joint`; any other joint is refused. |
 | `joints` | array of strings | no | omitted | Optional skeleton joint-name manifest. When present, must match the character's skeleton joint names exactly (order-independent set equality, no duplicates). |
 | `fallback_part` | string or `null` | no | `null` | Optional drawable `.glb` filename in this export folder holding the hair-card fallback mesh (selects its masked mesh if present, else solid). When `null`, searches for the first mesh with a material matching `fallback_material_prefix`. |
 | `fallback_material_prefix` | string | no | `"m.hair-"` | Material name prefix used to locate `fallbackMeshIndex` when `fallback_part` is `null`. |
@@ -231,7 +231,7 @@ All values are little-endian IEEE-754 `float32` (`<f`) or unsigned `uint32` (`<I
   "version": 1,
   "buffer": "arata-groom.bin",
   "root_joint": "head",
-  "tie_joint": "neck",
+  "tie_joint": "head",
   "fallback_part": "arata-hair.glb",
   "proxy": null,
   "bind_gravity": [0.0, -9.81, 0.0],

@@ -634,13 +634,19 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
     const std::string binCtx = binPath.string();
 
     require(doc.contains("root_joint") && doc.at("root_joint").is_string(), jsonCtx + ": Missing root_joint");
-    const uint32_t rootJoint = findJointIndex(skeleton, doc.at("root_joint").get<std::string>(), jsonCtx + " root_joint");
+    const std::string rootJointName = doc.at("root_joint").get<std::string>();
+    const uint32_t rootJoint = findJointIndex(skeleton, rootJointName, jsonCtx + " root_joint");
 
     uint32_t tieJoint = UINT32_MAX;
     if (doc.contains("tie_joint") && !doc.at("tie_joint").is_null()) {
         require(doc.at("tie_joint").is_string(), jsonCtx + ": tie_joint must be a string or null");
         const std::string tj = doc.at("tie_joint").get<std::string>();
-        if (!tj.empty()) tieJoint = findJointIndex(skeleton, tj, jsonCtx + " tie_joint");
+        if (!tj.empty()) {
+            tieJoint = findJointIndex(skeleton, tj, jsonCtx + " tie_joint");
+            require(tieJoint == rootJoint,
+                    jsonCtx + ": tie_joint '" + tj + "' differs from root_joint '" + rootJointName +
+                    "' (a tie that moves independently of root_joint is not supported; leave tie_joint null or match root_joint)");
+        }
     }
 
     // Resolve optional hair-card fallback mesh index.

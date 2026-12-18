@@ -520,7 +520,7 @@ def write_groom_sources(export_dir: Path, character: str, num_guides: int, guide
         version=1,
         buffer=bin_name,
         root_joint="head",
-        tie_joint="neck",
+        tie_joint="neck" if break_mode == "groom_moving_tie" else "head",
         joints=joints_manifest,
         fallback_part=f"{character}-body.glb",
         proxy=proxy_name,
@@ -903,7 +903,7 @@ def main():
         "cloth_crease_branch", "cloth_crease_isolated",
         "cloth_unbound_render",
         "collider_bad_joint",
-        "cloth_bad_skeleton", "groom_bad_skeleton",
+        "cloth_bad_skeleton", "groom_bad_skeleton", "groom_moving_tie",
     ))
     args = p.parse_args()
 

@@ -29,8 +29,9 @@ private:
     void clearEyes(VkCommandBuffer cmd);
     void composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final);
     void readback(VkCommandBuffer cmd);
-    void poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView indirectImg, VkExtent2D indExt,
-                       ImageView shadowImg, bool readback);
+    void poisonHistory(ImageView resolvedImg, VkExtent2D resExt, Access resAccess,
+                       ImageView indirectImg, VkExtent2D indExt, Access indAccess,
+                       ImageView shadowImg, Access shadowAccess, bool readback);
     void dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor = 1);
     Gpu& gpu_;
     Scene& scene_;
@@ -49,6 +50,8 @@ private:
     VkPipeline skinLightPass{}, skinBlurXPass{}, eyePass{};
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
+    VkPipeline shadowHairPass{}, shadowRefHairPass{}, indirectHairPass{}, reflectionHairPass{};
+    VkPipeline skinLightHairPass{}, eyeHairPass{}, lightHairPass{};
     VkFormat displayFormat{};
     Buffer frame, pixels, hdrPixels, indirectPixels, air, skinLut, shadowState, shadowDirty;
     Buffer hairDummyParams, hairDummyDomFront, hairDummyDomBins;
@@ -61,6 +64,10 @@ private:
     glm::uvec4 clearRect{}, skinRect{};
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory, shadowHistory, shadowGuide;
+    std::array<Access, 2> historyLayout_{Access::undefined, Access::undefined};
+    std::array<Access, 2> indirectLayout_{Access::undefined, Access::undefined};
+    std::array<Access, 2> shadowHistoryLayout_{Access::undefined, Access::undefined};
+    std::array<Access, 2> shadowGuideLayout_{Access::undefined, Access::undefined};
     Settings previousSettings{};
     glm::mat4 previousVP{1};
     glm::vec3 previousSunDir{0, 1, 0};

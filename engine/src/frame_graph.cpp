@@ -76,6 +76,15 @@ ImageView FrameGraph::image(const std::string& name) const {
     if (it == images.end()) throw std::logic_error("Image has no binding: " + name);
     return it->second;
 }
+Access FrameGraph::finalAccess(const std::string& name) const {
+    for (size_t i = plan.steps.size(); i-- > 0;) {
+        for (const auto& use : graph.pass(plan.steps[i].pass).uses) {
+            if (use.resource == name) return use.access;
+        }
+    }
+    auto it = initialStates.find(name);
+    return it != initialStates.end() ? it->second : Access::undefined;
+}
 void FrameGraph::add(std::string name, std::vector<Use> uses, std::function<void(VkCommandBuffer)> recordPass) {
     graph.add(std::move(name), std::move(uses));
     callbacks.push_back(std::move(recordPass));

@@ -27,6 +27,7 @@ public:
     void record(VkCommandBuffer cmd);
     void collect();
     VkExtent2D size() const { return extent; }
+    Access finalAccess(const std::string& name) const;
     void dump(const std::filesystem::path& path) const;
 
     std::vector<PassTime> timings;

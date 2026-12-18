@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <set>
 
@@ -2016,28 +2017,67 @@ nlohmann::json runRealGroomCheckSuite(Gpu& gpu, const BenchOptions& opt) {
 
         float maxDriftMm = 0.f, maxStepLast60Mm = 0.f;
         uint32_t cpuNonFinite = 0u;
+        std::vector<float> guideMaxDrift(groom.guides.size(), 0.f);
+        std::vector<float> guideEndDrift(groom.guides.size(), 0.f);
         std::vector<glm::vec4> prevPts(cpu.guidePositions().begin(), cpu.guidePositions().end());
         for (uint32_t tick = 1u; tick <= restTicks; ++tick) {
             driver.stepTick(rig.pose(glm::mat4(1.f), static_cast<float>(tick) * dt), wind, cpu);
             const auto cur = cpu.guidePositions();
-            for (size_t i = 0; i < cur.size(); ++i) {
-                glm::vec3 p = glm::vec3(cur[i]);
-                if (!std::isfinite(p.x + p.y + p.z)) ++cpuNonFinite;
-                maxDriftMm = std::max(maxDriftMm, glm::distance(p, groom.guidePoints[i].restPosition) * 1000.f);
-                if (restTicks >= 60u && tick > restTicks - 60u) {
-                    maxStepLast60Mm = std::max(maxStepLast60Mm, glm::distance(p, glm::vec3(prevPts[i])) * 1000.f);
+            for (size_t gi = 0; gi < groom.guides.size(); ++gi) {
+                const auto& g = groom.guides[gi];
+                float gCurMax = 0.f;
+                for (uint32_t k = 0; k < g.pointCount; ++k) {
+                    const uint32_t i = g.firstPoint + k;
+                    glm::vec3 p = glm::vec3(cur[i]);
+                    if (!std::isfinite(p.x + p.y + p.z)) ++cpuNonFinite;
+                    float dMm = glm::distance(p, groom.guidePoints[i].restPosition) * 1000.f;
+                    gCurMax = std::max(gCurMax, dMm);
+                    maxDriftMm = std::max(maxDriftMm, dMm);
+                    if (restTicks >= 60u && tick > restTicks - 60u) {
+                        maxStepLast60Mm = std::max(maxStepLast60Mm, glm::distance(p, glm::vec3(prevPts[i])) * 1000.f);
+                    }
                 }
+                guideMaxDrift[gi] = std::max(guideMaxDrift[gi], gCurMax);
+                if (tick == restTicks) guideEndDrift[gi] = gCurMax;
             }
             prevPts.assign(cur.begin(), cur.end());
         }
+        uint32_t over005 = 0u, over050 = 0u;
+        std::vector<size_t> order(groom.guides.size());
+        std::iota(order.begin(), order.end(), 0u);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return guideMaxDrift[a] > guideMaxDrift[b]; });
+        for (float d : guideMaxDrift) {
+            if (d > 0.05f) ++over005;
+            if (d > 0.50f) ++over050;
+        }
         std::cout << "CPU " << restTicks << "-tick rest holds: maxDrift=" << std::fixed << std::setprecision(6)
                   << maxDriftMm << " mm (2A threshold <0.05), last60Step=" << maxStepLast60Mm
-                  << " mm (2A threshold <0.001), nonFinite=" << cpuNonFinite << "\n";
+                  << " mm (2A threshold <0.001), nonFinite=" << cpuNonFinite
+                  << " (guides >0.05mm: " << over005 << ", >0.5mm: " << over050 << ")\n";
+        if (over005 > 0u) {
+            for (size_t rank = 0; rank < std::min<size_t>(10, over005); ++rank) {
+                const size_t gi = order[rank];
+                const auto& g = groom.guides[gi];
+                float minSegMm = 1e9f, totalMm = 0.f;
+                for (uint32_t k = 0; k + 1u < g.pointCount; ++k) {
+                    float s = glm::distance(groom.guidePoints[g.firstPoint + k + 1u].restPosition,
+                                            groom.guidePoints[g.firstPoint + k].restPosition) * 1000.f;
+                    minSegMm = std::min(minSegMm, s);
+                    totalMm += s;
+                }
+                std::cout << "  drift[" << rank << "] guide=" << gi << " clump=" << g.clumpId
+                          << " flags=" << g.flags << " minSeg=" << std::setprecision(2) << minSegMm
+                          << "mm len=" << totalMm << "mm maxDrift=" << std::setprecision(3)
+                          << guideMaxDrift[gi] << "mm endDrift=" << guideEndDrift[gi] << "mm\n";
+            }
+        }
         out["cpu_rest"] = {
             {"ticks", restTicks},
             {"max_drift_mm", maxDriftMm},
             {"max_step_last60_mm", maxStepLast60Mm},
             {"non_finite", cpuNonFinite},
+            {"guides_over_0_05mm", over005},
+            {"guides_over_0_50mm", over050},
         };
     }
 
@@ -2057,6 +2097,7 @@ nlohmann::json runRealGroomCheckSuite(Gpu& gpu, const BenchOptions& opt) {
         rb.create(gpu, sim.guidePositions().bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
         float maxDriftMm = 0.f, maxStepLast60Mm = 0.f;
         uint32_t gpuNonFinite = 0u;
+        std::vector<float> guideMaxDrift(groom.guides.size(), 0.f);
         std::vector<glm::vec4> prevPts;
         for (uint32_t tick = 1u; tick <= restTicks; ++tick) {
             driver.stepTick(rig.pose(glm::mat4(1.f), static_cast<float>(tick) * dt), wind, sim);
@@ -2071,25 +2112,39 @@ nlohmann::json runRealGroomCheckSuite(Gpu& gpu, const BenchOptions& opt) {
             runner.finish("real groom gpu rest tick " + std::to_string(tick));
             if (sampleTick) {
                 const auto* cur = static_cast<const glm::vec4*>(rb.read());
-                for (uint32_t i = 0; i < sim.guidePointCount(); ++i) {
-                    glm::vec3 p = glm::vec3(cur[i]);
-                    if (!std::isfinite(p.x + p.y + p.z)) ++gpuNonFinite;
-                    maxDriftMm = std::max(maxDriftMm, glm::distance(p, groom.guidePoints[i].restPosition) * 1000.f);
-                    if (restTicks >= 60u && tick > restTicks - 60u && !prevPts.empty()) {
-                        maxStepLast60Mm = std::max(maxStepLast60Mm, glm::distance(p, glm::vec3(prevPts[i])) * 1000.f);
+                for (size_t gi = 0; gi < groom.guides.size(); ++gi) {
+                    const auto& g = groom.guides[gi];
+                    for (uint32_t k = 0; k < g.pointCount; ++k) {
+                        const uint32_t i = g.firstPoint + k;
+                        glm::vec3 p = glm::vec3(cur[i]);
+                        if (!std::isfinite(p.x + p.y + p.z)) ++gpuNonFinite;
+                        float dMm = glm::distance(p, groom.guidePoints[i].restPosition) * 1000.f;
+                        guideMaxDrift[gi] = std::max(guideMaxDrift[gi], dMm);
+                        maxDriftMm = std::max(maxDriftMm, dMm);
+                        if (restTicks >= 60u && tick > restTicks - 60u && !prevPts.empty()) {
+                            maxStepLast60Mm = std::max(maxStepLast60Mm, glm::distance(p, glm::vec3(prevPts[i])) * 1000.f);
+                        }
                     }
                 }
                 if (restTicks >= 60u && tick >= restTicks - 60u) prevPts.assign(cur, cur + sim.guidePointCount());
             }
         }
+        uint32_t gpuOver005 = 0u, gpuOver050 = 0u;
+        for (float d : guideMaxDrift) {
+            if (d > 0.05f) ++gpuOver005;
+            if (d > 0.50f) ++gpuOver050;
+        }
         std::cout << "GPU " << restTicks << "-tick rest holds: maxDrift=" << std::fixed << std::setprecision(6)
                   << maxDriftMm << " mm (2A threshold <0.05), last60Step=" << maxStepLast60Mm
-                  << " mm (2A threshold <0.001), nonFinite=" << gpuNonFinite << "\n";
+                  << " mm (2A threshold <0.001), nonFinite=" << gpuNonFinite
+                  << " (guides >0.05mm: " << gpuOver005 << ", >0.5mm: " << gpuOver050 << ")\n";
         out["gpu_rest"] = {
             {"ticks", restTicks},
             {"max_drift_mm", maxDriftMm},
             {"max_step_last60_mm", maxStepLast60Mm},
             {"non_finite", gpuNonFinite},
+            {"guides_over_0_05mm", gpuOver005},
+            {"guides_over_0_50mm", gpuOver050},
         };
     }
 

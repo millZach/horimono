@@ -46,6 +46,8 @@ std::function<tatara::Input(uint32_t)> readScript(const std::filesystem::path& p
             else if (button == "Space") input.primary = true;
             else if (button == "RMB") input.secondary = true;
             else if (button == "F2") input.toggleCamera = true;
+            else if (button == "[") input.timeChange -= 2.35f / 60.f;
+            else if (button == "]") input.timeChange += 2.35f / 60.f;
             else throw std::runtime_error("Unknown script button " + button);
         }
         input.digital = !key.contains("move") && input.move != glm::vec2(0);

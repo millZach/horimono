@@ -21,7 +21,9 @@ Json document(const fs::path& file) {
 
 glm::vec3 vector3(const Json& v) {
     require(v.is_array() && v.size() == 3, "Expected a three-component vector");
-    return {v.at(0).get<float>(), v.at(1).get<float>(), v.at(2).get<float>()};
+    glm::vec3 r{v.at(0).get<float>(), v.at(1).get<float>(), v.at(2).get<float>()};
+    require(std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.z), "Expected a finite three-component vector");
+    return r;
 }
 
 glm::vec3 color(const Json& value) {
@@ -172,7 +174,8 @@ void Cache::scene(const fs::path& path) {
         total += assets[index].triangles;
         require(total <= triangleLimit, id + " placement exceeds scene triangle budget");
         auto scale = vector3(p.at("scale"));
-        require(scale.x && scale.y && scale.z, id + " has zero placement scale");
+        require(scale.x && scale.y && scale.z && std::isfinite(scale.x * scale.y * scale.z) &&
+                std::abs(scale.x * scale.y * scale.z) > 1e-12f, id + " has zero placement scale");
         const auto matrix = glm::translate(glm::mat4(1), vector3(p.at("position"))) *
                             glm::mat4_cast(rotation(p.at("rotation")));
         data.placements.push_back({index, glm::scale(matrix, scale)});
@@ -242,9 +245,23 @@ void Cache::folderTree(const fs::path& path) {
 int main(int argc, char** argv) try {
     namespace fs = std::filesystem;
     size_t jobs = 4;
+    cook::TextureQuality quality = cook::TextureQuality::quick;
     std::vector<fs::path> paths;
     for (int i = 1; i < argc; ++i) {
-        if (std::string_view(argv[i]) != "--jobs") {
+        const std::string_view arg(argv[i]);
+        if (arg == "--quick") {
+            quality = cook::TextureQuality::quick;
+            continue;
+        }
+        if (arg == "--high") {
+            quality = cook::TextureQuality::standard;
+            continue;
+        }
+        if (arg == "--thorough") {
+            quality = cook::TextureQuality::thorough;
+            continue;
+        }
+        if (arg != "--jobs") {
             paths.emplace_back(argv[i]);
             continue;
         }
@@ -255,11 +272,12 @@ int main(int argc, char** argv) try {
         cook::require(error == std::errc{} && ptr == end && jobs > 0, "--jobs needs a positive integer");
     }
     if (paths.size() != 2) {
-        std::cerr << "Usage: tatara-cook [--jobs N] <art-root-or-export-folder> <cooked-folder>\n";
+        std::cerr << "Usage: tatara-cook [--jobs N] [--quick|--high|--thorough] <art-root-or-export-folder> <cooked-folder>\n";
         return 2;
     }
     cook::Cache cache{paths[1]};
     cache.jobs = jobs;
+    cache.quality = quality;
     fs::create_directories(cache.folder);
     cache.folderTree(paths[0]);
     std::cout << "Built " << cache.newModels << " meshes, " << cache.newTextures << " textures, "

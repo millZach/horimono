@@ -3,9 +3,12 @@
 #include "neutral.h"
 [[vk::binding(22)]] Texture2D<float4> resolved;
 [[vk::binding(26)]] Texture2D<float4> bloom;
+#ifdef TATARA_COOKED
+[[vk::binding(47)]] Texture2D<float4> opticsGlint;
+#endif
 
 float3 tonemap(float3 x) {
-    return pbrNeutral(max(0, x) * frame.jitter.w);
+    return pbrNeutral(select(isfinite(dot(x, x)), clamp(x, 0, maxHalf) * frame.jitter.w, 0.0));
 }
 
 float3 encodeSRGB(float3 x) {
@@ -14,10 +17,11 @@ float3 encodeSRGB(float3 x) {
 
 // During travel, a thin silhouette may be visible for only one sample.
 // Reconstruct along the edge in display light, keeping stable pixels intact.
-float3 displayColor(float2 position, int2 p, float3 glow) {
-    float3 center = tonemap(resolved[p].rgb + glow);
+float3 displayColor(float2 position, int2 p, float3 glow, float3 glint) {
+    float3 center = tonemap(resolved[p].rgb + glint + glow);
     float speed = saturate(length(motionMap[p].xy * frame.size.xy));
-    if (speed < .05 || (frame.controls.y & Effect::filter) == 0 || frame.controls.z != View::lit) return center;
+    if (any(glint > 1e-4) || speed < .05 || (frame.controls.y & Effect::filter) == 0 || frame.controls.z != View::lit)
+        return center;
 
     int2 limit = int2(frame.size.xy)-1;
     float3 a = tonemap(resolved[max(p-int2(1,0),0)].rgb + glow);
@@ -48,11 +52,22 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     uint view = frame.controls.z;
     float2 size = ceil(frame.size.xy*.25);
     float2 uv = clamp(position.xy*.25,.5,size-.5)/size;
-    float3 c = displayColor(position.xy,p,.13*bloom.SampleLevel(repeatSampler,uv,0).rgb);
+    float3 glint = 0;
+#ifdef TATARA_COOKED
+    if (view == View::lit && inClearBounds(p)) {
+        float3 g = opticsGlint[p].rgb;
+        if (isFinite3(g)) glint = max(0, g);
+    }
+#endif
+    float3 c = displayColor(position.xy,p,.13*bloom.SampleLevel(repeatSampler,uv,0).rgb,glint);
     if (view == View::albedo) c = baseMap[p].rgb;
     if (view == View::normals) c = .5 + .5 * normalMap[p].xyz;
     if (view == View::roughness) c = normalMap[p].www;
-    if (view == View::shadow) c = shadowMap[p];
+    if (view == View::shadow) {
+        float s = shadowMap[p];
+        float decoded = -s - 2.0 * floor(-s * 0.5);
+        c = select(isfinite(s), saturate(s < 0 ? decoded : s), 1.0);
+    }
     if (view == View::indirect) c = tonemap(resolved[p].rgb);
     if (view == View::reflection) c = tonemap(filteredReflection(p, normalMap[p]));
     if (view == View::motion) {

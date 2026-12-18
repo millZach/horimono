@@ -37,7 +37,15 @@ In the art repo, each place or character has an `export/` folder:
 - Emissive colour and texture where something gives light, such as a lantern. A strength above 1 is carried by glTF's `KHR_materials_emissive_strength`, in the units Blender's emission strength uses. The cooker makes a light from each emissive surface (`docs/adr/0011-indirect-light-is-one-traced-bounce.md`).
 - A material whose name begins `m.lantern-` is a lamp: the game lights it from dusk to dawn and leaves it dark by day. Export it with its night strength.
 - **Cut-outs** (needles, hair cards, cloth edges) use alpha mode MASK with a cutoff of 0.5, and are marked double-sided. Alpha blending is not used.
-- Material names are stable and say what the surface is: `m.cedar-post`, `m.plaster-white`, `m.roof-tile`.
+- Material names are stable and say what the surface is: `m.cedar-post`, `m.plaster-white`, `m.roof-tile`. The cooker chooses the engine's shading kind from the material's name prefix (`docs/adr/0020-character-materials-and-wind.md`):
+
+| Prefix or name | Surface kind | Behaviour |
+|---|---|---|
+| `m.skin-` | Skin | Subsurface scattering, backlit ear/finger transmission, dual-lobe specular (`m.skin-head` uses facial scale; other `m.skin-` uses body scale) |
+| `m.eye-` | Eye | `m.eye-cornea` (refractive clear dome) and `m.eye-wet` (clear tear line) render as forward clear layers without casting shadows; other `m.eye-` (`m.eye-white`) is opaque sclera and recessed iris with subtle scattering |
+| `m.hair-` | Hair | Anisotropic fiber shading (`hair.hlsli`) and soft fractional-transmission shadows (`m.hair-brow` uses short-fiber parameters; opaque `m.hair-tie` uses cloth shading) |
+| `m.cloth-` | Cloth | Soft grazing sheen with no plastic highlight and weave normal preserved; double-sided single-layer sheets and thin garment edges transmit light against the sun |
+| Any other `m.` name | Ordinary surface | Standard metallic-roughness shading |
 
 ## Skinned characters
 

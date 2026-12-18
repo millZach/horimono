@@ -2,7 +2,7 @@
 
 Horimono is a single-player, open-world action game: far-future samurai whose power comes from living ink tattooed into the skin. It runs on Tatara, a C++20 and Vulkan engine built in this repo. The design is finished and milestone 1, the engine's first lit scene, is merged. The current target is milestone 2 of the first slice: `docs/milestones/02-arata-in-the-training-yard.md`.
 
-Astra 6.3 builders write the code. Claude oversees and reviews. Zach, the owner, plays each milestone build before the next one starts.
+Gemini 4 Neon agents write the engine and game code and consult Astra 6.3 on the difficult ideas behind it. Astra 6.3 builders make the art. Claude oversees and reviews. Zach, the owner, plays each milestone build before the next one starts.
 
 ## Expensive to get wrong
 
@@ -29,7 +29,7 @@ Astra 6.3 builders write the code. Claude oversees and reviews. Zach, the owner,
 
 - `python3 tools/render_bible.py` renders the bible to web pages in `review/bible/`.
 - `python tools/build.py` installs pinned dependencies, builds the engine, game and cooker, cooks `tests/assets/` and runs the CPU tests. Use `--package` for the standalone archive. The merge bar in `.github/workflows/ci.yml` is **Windows (MSVC)** and **Linux (GCC)**.
-- Cook the yard, character and clips together with `build/release/bin/tatara-cook --jobs 4 ../horimono-art ../horimono-art/cooked`. Four workers are the default. Repeat after changing exports or the cooked format. Run `build/release/bin/horimono --art ../horimono-art --scene yard`. Without arguments it opens the cooked yard if available, otherwise the bundled playground.
+- Cook the yard, character and clips together with `build/release/bin/tatara-cook --jobs 4 ../horimono-art ../horimono-art/cooked`. Four workers and `--quick` BC7 compression are the default (pass `--high` for full DirectXTex BC7 quality on final bakes, or `--thorough` for 3-subset BC7; each mode keeps separate cache keys). Repeat after changing exports or the cooked format. Run `build/release/bin/horimono --art ../horimono-art --scene yard`. Without arguments it opens the cooked yard if available, otherwise the bundled playground.
 - Inspect `--scene yard --camera ref-yard --time 7.5` and repeat at `--time 22`. Use `--view indirect` under the eaves and on the covered walk. After lighting changes, repeat the [Blender card, sky and closed-box check](README.md#compare-with-blender). Keep the scene exposure fixed through the day and night.
 - On a ray-tracing GPU run `python tools/build.py --frame-check` for the seven `--scene test`, two `--scene fixture` and four `--scene playground` views. Run `python tools/perf.py` for five milestone 1 timing checks and two scripted gameplay runs. Use `build/release/bin/horimono --scene playground --selftest window --validate` for window and resize validation.
 - Test movement in a window with `--validate`. Check foot contact, shadow and reflection through a whole stride. To replay a frame, use `--scene playground --camera stride --script tests/scripts/walk.json --frames 52 --size 960x540 --capture build/stride.png`. The [README](README.md) lists controls and the recording format.

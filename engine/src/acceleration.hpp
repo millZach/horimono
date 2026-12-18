@@ -22,6 +22,7 @@ private:
         VkAccelerationStructureGeometryKHR geometry{};
         VkAccelerationStructureBuildGeometryInfoKHR build{};
         VkAccelerationStructureBuildRangeInfoKHR range{};
+        VkDeviceSize updateScratchSize{};
         VkDeviceSize allocate(Gpu& gpu, VkAccelerationStructureTypeKHR type, uint32_t count, bool update);
         void record(VkCommandBuffer cmd, VkDeviceAddress scratch, bool refit);
     };
@@ -29,6 +30,9 @@ private:
     Gpu& gpu_;
     Structure top;
     std::vector<std::unique_ptr<Structure>> bottoms;
+    std::vector<size_t> dynamicBottoms;
+    std::vector<VkAccelerationStructureBuildGeometryInfoKHR> batchBuilds;
+    std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> batchRanges;
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     Buffer instanceData, scratch;
     VkDeviceSize alignment{}, refitBytes{};

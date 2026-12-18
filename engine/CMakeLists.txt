@@ -8,7 +8,7 @@ target_link_libraries(tatara_physics PRIVATE Jolt::Jolt glm::glm-header-only)
 add_library(tatara STATIC
     src/assets.cpp src/animation.cpp src/allocator.cpp src/application.cpp src/camera.cpp src/device.cpp src/gpu.cpp src/swapchain.cpp
     src/frame_graph.cpp src/render_graph.cpp src/image.cpp src/buffer.cpp src/programs.cpp src/world.cpp src/lights.cpp
-    src/acceleration.cpp src/renderer.cpp src/resolution.cpp src/png.cpp src/flight.cpp src/timings.cpp src/overlay.cpp
+    src/acceleration.cpp src/renderer.cpp src/resolution.cpp src/png.cpp src/flight.cpp src/timings.cpp src/overlay.cpp src/skin_lut.cpp
     src/sim.cpp)
 target_compile_definitions(tatara PRIVATE VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 target_include_directories(tatara PUBLIC include)
@@ -29,7 +29,8 @@ function(tatara_shader source entry profile)
                 ${defines} -T "${profile}_6_6" -E "${entry}" -O3 -Ges -WX -Fo "${out}"
                 -I "${sky_dir}" -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include" "${code}/${source}.hlsl"
         DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli"
-                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/controls.h" ${ARGN} "${DIRECTX_DXC_TOOL}"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/controls.h"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/wind.h" ${ARGN} "${DIRECTX_DXC_TOOL}"
         VERBATIM)
     set(outputs ${outputs} "${out}" PARENT_SCOPE)
 endfunction()
@@ -40,19 +41,29 @@ function(tatara_shader_set shader_dir)
     set(code "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/shaders")
     set(rays "${code}/ray.hlsli")
     set(filter "${code}/filter.hlsli")
-    set(light ${rays} "${code}/light.hlsli" "${sky_dir}/sky_data.h" "${sky_dir}/sky.hlsli")
+    set(light ${rays} "${code}/hair.hlsli" "${code}/light.hlsli" "${sky_dir}/sky_data.h" "${sky_dir}/sky.hlsli")
+    set(indirect ${light} "${code}/indirect.hlsli")
+    set(skin "${code}/skin.hlsli")
     tatara_shader(surface surfaceVS vs)
     tatara_shader(surface surfacePS ps)
+    tatara_shader(wind windCS cs)
     if(defines)
         tatara_shader(skin skinCS cs)
         tatara_shader(surface maskedPS ps)
+        tatara_shader(skin_light skinLightCS cs ${indirect} ${filter} ${skin})
+        tatara_shader(skin_sss skinBlurXCS cs ${skin})
+        tatara_shader(eye_optics eyeVS vs ${indirect})
+        tatara_shader(eye_optics eyePS ps ${indirect})
     endif()
-    tatara_shader(shadow shadowCS cs ${rays})
-    set(indirect ${light} "${code}/indirect.hlsli")
+    set(shadow_common "${code}/shadow_common.hlsli")
+    tatara_shader(shadow shadowCS cs ${rays} ${shadow_common})
+    tatara_shader(shadow_resolve shadowResolveCS cs ${shadow_common})
+    tatara_shader(shadow_filter shadowFilterCS cs ${shadow_common})
+    tatara_shader(shadow_ref shadowRefCS cs ${rays})
     tatara_shader(indirect indirectCS cs ${indirect})
     tatara_shader(reconstruct reconstructCS cs ${rays})
     tatara_shader(reflection reflectionCS cs ${indirect})
-    tatara_shader(lighting lightingCS cs ${indirect} ${filter})
+    tatara_shader(lighting lightingCS cs ${indirect} ${filter} ${skin})
     tatara_shader(temporal temporalCS cs)
     tatara_shader(bloom bloomCS cs)
     tatara_shader(display displayVS vs ${filter} "${code}/neutral.h")

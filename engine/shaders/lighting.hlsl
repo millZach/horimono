@@ -1,64 +1,48 @@
 #include "indirect.hlsli"
 #include "filter.hlsli"
+#include "skin.hlsli"
 [[vk::binding(11)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> hdrOut;
 
-// Two rays that disagree mark partial sun coverage. Reconstruct it before
-// shading, especially on moving edges where temporal history is rejected.
-// A fully lit or blocked neighbourhood keeps even a hard contact edge.
-float filteredSun(int2 p) {
-    float center = shadowMap[p];
-    if ((frame.controls.y & Effect::filter) == 0) return center;
-    // On a static receiver the temporal pass already integrates the sun
-    // disc. Keep that sharper result. The moving and skinned paths have
-    // much shorter histories, or none at a newly exposed silhouette.
-    float3 motion = motionMap[p].xyz;
-    float z = motion.z;
-    float travel = length(motion.xy * frame.size.xy);
-    float blend = z < 0 || !frame.controls.w ? 1 : smoothstep(.035, .5, travel);
-    if (blend == 0) return center;
-    float tolerance = max(.01, .02 * abs(z));
-    float sum = 0, total = 0, splits = 0;
-    [unroll] for (int y = -2; y <= 2; ++y) {
-        [unroll] for (int x = -2; x <= 2; ++x) {
-            int2 q = clamp(p + int2(x,y),0,int2(frame.size.xy)-1);
-            float s = shadowMap[q];
-            // Signed depth separates a skinned mesh from its background.
-            float w = saturate(1 - abs(motionMap[q].z - z) / tolerance);
-            w *= 1 - .07 * (x*x+y*y);
-            sum += w*s;
-            total += w;
-            if (s == .5) splits += w;
-        }
-    }
-    return lerp(center, sum / total, blend * saturate(8 * splits / total));
+#ifdef TATARA_COOKED
+// Short-range thin-edge backlit translucency for closed two-sided garments (e.g. free
+// collar lapels and lower hem flaps) without lighting opaque cloth backed by skin/torso.
+float3 clothEdgeBacklight(float3 P, float3 Gp, float3 albedo) {
+    float3 L = frame.sun.xyz;
+    float muP = -dot(Gp, L);
+    if (muP <= 0.04) return 0;
+    RayDesc chord;
+    chord.Origin = P;
+    chord.Direction = L;
+    chord.TMin = 0.00018;
+    chord.TMax = 0.0075;
+    Hit hit = trace(chord, RAY_FLAG_NONE);
+    if (!hit.found || hit.distance < 0.0002) return 0;
+    Object obj = objects[hit.instance];
+    if (!isCharacterHistory(obj)) return 0;
+    uint first = obj.range.x + hit.primitive * 3u;
+    Vertex a = vertices[indices[first]];
+    if ((materials[a.material].flags & MaterialFlag::kindMask) != SurfaceKind::cloth) return 0;
+    Vertex b = vertices[indices[first + 1u]];
+    Vertex c = vertices[indices[first + 2u]];
+    float3 bw = float3(1 - hit.bary.x - hit.bary.y, hit.bary.x, hit.bary.y);
+    float3 nVert = a.normal * bw.x + b.normal * bw.y + c.normal * bw.z;
+    float4 dummyT = float4(1, 0, 0, 1);
+    transformBasis((float3x3)obj.transform, nVert, dummyT);
+    float3 Gq = safeNormalize(nVert, -Gp);
+    float muQ = dot(Gq, L);
+    if (muQ <= 0.05 || dot(Gp, Gq) > -0.35) return 0;
+    RayDesc ext;
+    ext.Origin = P;
+    ext.Direction = L;
+    ext.TMin = hit.distance + 0.00035 / max(0.1, muQ);
+    ext.TMax = rayLimit;
+    if (trace(ext, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).found) return 0;
+    float thickFade = exp(-hit.distance / 0.0045) * (1.0 - smoothstep(0.0055, 0.0075, hit.distance));
+    float gate = smoothstep(0.04, 0.22, muP) * smoothstep(0.35, 0.75, -dot(Gp, Gq));
+    float3 transColor = albedo * float3(1.0, 0.96, 0.90);
+    return frame.sunTint.rgb * frame.sun.w * transColor * (0.26 * thickFade * gate * muQ / PI);
 }
-
-// Reconstruct the half-size ray samples using full-size depth and normal.
-float3 indirectAt(int2 p, float3 position) {
-    if ((frame.controls.y & Effect::indirect) == 0) return 0;
-    int2 cell = p / 2;
-    if ((frame.controls.y & Effect::filter) == 0) return indirectMap[cell].rgb;
-    float3 n = normalize(normalMap[p].xyz);
-    float depth = depthMap[p];
-    float3 total = 0;
-    float weight = 0;
-    [unroll] for (int y = -1; y <= 1; ++y) {
-        [unroll] for (int x = -1; x <= 1; ++x) {
-            int2 tap = clamp(cell + int2(x,y), 0, (int2(frame.size.xy) - 1) / 2);
-            int2 q = indirectPixel(tap);
-            float2 distance = q - p;
-            float delta = abs(depthMap[q] - depth);
-            float w = saturate(dot(n, normalMap[q].xyz));
-            w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
-            total += indirectMap[tap].rgb * w;
-            weight += w;
-        }
-    }
-    // Thin surfaces may have no matching neighbour. Trace their own
-    // radiance instead of borrowing the background or leaving a black gap.
-    if (weight < .025) return traceIndirect(p,position,n,normalize(frame.eyeHours.xyz - position));
-    return total / weight;
-}
+#endif
 
 [numthreads(8, 8, 1)]
 void lightingCS(uint3 id : SV_DispatchThreadID) {
@@ -67,21 +51,67 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
     float depth = depthMap[pixel];
     float2 uv = (pixel + .5) * frame.size.zw;
     if (depth == 0) {
-        hdrOut[pixel] = frame.controls.z == View::indirect ? 0 : float4(sky(normalize(worldRay(uv))), 0);
+        float3 skyColor = sky(safeNormalize(worldRay(uv), float3(0, 1, 0)));
+        hdrOut[pixel] = frame.controls.z == View::indirect ? 0
+                      : float4(all(isfinite(skyColor)) ? clamp(skyColor, 0, maxHalf) : 0, 0);
         return;
     }
     float3 p = worldPoint(uv, depth);
-    float3 v = normalize(frame.eyeHours.xyz - p);
+    float3 v = safeNormalize(frame.eyeHours.xyz - p, float3(0, 0, 1));
     Surface s = loadSurface(pixel);
+#ifdef TATARA_COOKED
+    if (isScatterProfile(s.profile)) {
+        if (frame.controls.z == View::indirect) {
+            hdrOut[pixel] = float4(clampHalfPos3(s.albedo * s.glow.a * indirectAt(pixel, p)), 0);
+            return;
+        }
+        float viewZ = mul(frame.vp, float4(p, 1)).w;
+        float3 D = skinDMap[pixel].rgb;
+        float3 color;
+        if (isEyeGlobeProfile(s.profile)) {
+            float3 Dss = s.scleraMask > 0.25
+                       ? skinBurleyAxis(skinXMap, pixel, int2(0, 1), s.profile, p, s.normal, viewZ)
+                       : D;
+            float w = 0.072 * s.scleraMask;
+            float nv = max(.001, dot(s.normal, v));
+            float smith = 1 - nv * log(1 + 1 / nv);
+            float spec = lerp(1, smith, s.roughness * s.roughness);
+            color = skinSharpMap[pixel].rgb + s.albedo * (1.0 - spec * s.reflectance) * lerp(D, Dss, w);
+        } else {
+            float3 Dss = skinBurleyAxis(skinXMap, pixel, int2(0, 1), s.profile, p, s.smoothNormal, viewZ);
+            float e1v, e2v, ev, ebar;
+            skinDirAlbedo(saturate(dot(s.normal, v)), s.roughness, s.reflectance, e1v, e2v, ev, ebar);
+            float w = skinScatterWeight(s.profile);
+            color = skinSharpMap[pixel].rgb + s.albedo * (1.0 - ev) * lerp(D, Dss, w);
+        }
+        float distance = length(frame.eyeHours.xyz - p);
+        float3 outColor = aerial(color, -v, distance);
+        hdrOut[pixel] = float4(clampHalfPos3(outColor), isfinite(viewZ) ? clamp(viewZ, -maxHalf, maxHalf) : 0);
+        return;
+    }
+#endif
     float3 indirect = indirectAt(pixel,p);
     if (frame.controls.z == View::indirect) {
-        hdrOut[pixel] = float4(indirectDiffuse(s,indirect,v),0);
+        float3 ind = indirectDiffuse(s, indirect, v);
+        hdrOut[pixel] = float4(all(isfinite(ind)) ? clamp(ind, 0, maxHalf) : 0, 0);
         return;
     }
     float3 color = illuminate(s, p, v, filteredSun(pixel), indirect, pixel);
-    float3 reflected = filteredReflection(pixel, normalMap[pixel]);
-    float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(s.normal, v));
-    color += F * reflected * (1 - smoothstep(.32, .65, s.roughness));
+#ifdef TATARA_COOKED
+    [branch] if (s.profile == Profile::cloth && frame.sun.w > 0 &&
+                 (frame.controls.y & Effect::shadows) != 0 && dot(s.geoNormal, frame.sun.xyz) < -0.04) {
+        color += clothEdgeBacklight(p, s.geoNormal, s.albedo);
+    }
+    if (!isHairProfile(s.profile) && !isClothProfile(s.profile))
+#endif
+    {
+        float3 reflected = filteredReflection(pixel, normalMap[pixel]);
+        float3 F = fresnel(lerp(s.reflectance, s.albedo, s.metallic), dot(s.normal, v));
+        if (isFinite3(reflected)) color += F * reflected * (1 - smoothstep(.32, .65, s.roughness));
+    }
     float distance = length(frame.eyeHours.xyz - p);
-    hdrOut[pixel] = float4(aerial(color, -v, distance), mul(frame.vp, float4(p, 1)).w);
+    float3 outColor = aerial(color, -v, distance);
+    float outW = mul(frame.vp, float4(p, 1)).w;
+    hdrOut[pixel] = float4(all(isfinite(outColor)) ? clamp(outColor, 0, maxHalf) : 0,
+                           isfinite(outW) ? clamp(outW, -maxHalf, maxHalf) : 0);
 }

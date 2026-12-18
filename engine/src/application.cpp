@@ -109,6 +109,8 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
     for (uint32_t i = 0; i < options.warmup + options.frames; ++i) {
         const float seconds = (static_cast<float>(i) - static_cast<float>(options.warmup)) / 60.f;
         auto input = options.script && i >= options.warmup ? options.script(i - options.warmup) : Input{};
+        if (input.timeChange != 0)
+            renderer.settings.hours = std::fmod(renderer.settings.hours + input.timeChange + 24.f, 24.f);
         auto camera = navigation.advance(scene, input, 1.f / 60, seconds, false, renderer.settings.hours);
         const auto prepared = Clock::now();
         renderer.draw(camera, nullptr, i + 1 == options.warmup + options.frames);

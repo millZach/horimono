@@ -35,7 +35,8 @@ struct Options {
     bool validate = false;
     bool testWindow = false;
     std::string dumpGraph{}, capture{}, timings{}, camera{};
-    uint32_t width = 1920, height = 1080, frames = 64, warmup = 0;
+    uint32_t width = 1920, height = 1080, frames = 64, warmup = 0, poisonFrame = 0;
+    uint32_t referenceShadowSamples = 0, referenceShadowSeed = 0;
     Settings settings{};
     RenderScale renderScale{};
     std::function<Input(uint32_t)> script{};

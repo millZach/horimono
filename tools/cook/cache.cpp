@@ -64,7 +64,7 @@ void Cache::save(const fs::path& path, Bytes bytes) const {
 
 Key Cache::asset(const fs::path& path, Model& data) {
     auto source = read(path);
-    Key key = hash(source, 10);
+    Key key = hash(source, 10u + static_cast<uint32_t>(quality));
     std::lock_guard lock(modelLocks[key.low % modelLocks.size()]);
     auto file = folder / (key.hex() + ".mesh");
     if (fs::exists(file)) {
@@ -80,7 +80,7 @@ Key Cache::asset(const fs::path& path, Model& data) {
             // An incomplete cache can be regenerated from the original GLB.
         }
     }
-    data = importModel(source);
+    data = importModel(source, path.filename().string());
     Writer output;
     model(output, data);
     save(file, output.bytes);

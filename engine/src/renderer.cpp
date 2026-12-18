@@ -1,7 +1,10 @@
 #include "renderer.hpp"
+#include "skin_lut.hpp"
+#include <tatara/wind.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include "daylight.hpp"
 
 namespace tatara {
@@ -18,7 +21,36 @@ struct FrameData {
     glm::vec4 lights[LightPicker::capacity], intensity[LightPicker::capacity];
     glm::uvec4 sources[LightPicker::capacity / 4];
     glm::vec4 air;
+    glm::vec4 projInfo;
+    glm::uvec4 clearBounds;
+    WindField wind;
 };
+static_assert(sizeof(WindField) == 64);
+
+struct ShadowStateData {
+    glm::vec4 previousSun;
+    glm::vec4 projInfo;
+    glm::vec4 prevSizeJitter;
+    glm::uvec4 flags;
+};
+
+struct ShadowCasterBoxData {
+    glm::vec4 minPos;
+    glm::vec4 maxPos;
+};
+
+constexpr uint32_t maxShadowDirtyBoxes = 128;
+static_assert(sizeof(ShadowStateData) == 64 && sizeof(ShadowCasterBoxData) == 32);
+
+void expandBox(const glm::mat4& transform, const glm::vec3& lo, const glm::vec3& hi,
+               glm::vec3& outLo, glm::vec3& outHi) {
+    for (int i = 0; i < 8; ++i) {
+        glm::vec3 corner{i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z};
+        glm::vec3 world = glm::vec3(transform * glm::vec4(corner, 1.f));
+        outLo = glm::min(outLo, world);
+        outHi = glm::max(outHi, world);
+    }
+}
 
 VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
     auto a = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -59,9 +91,18 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
         programs.buffer(Binding::palette, world.palette);
         skinPass = programs.compute("skinCS");
     }
+    if (world.windCount) {
+        programs.buffer(Binding::windRest, world.windRest);
+        programs.buffer(Binding::windPlacements, world.windPlacements);
+        windPass = programs.compute("windCS");
+    } else {
+        programs.buffer(Binding::windRest, world.vertices);
+        programs.buffer(Binding::windPlacements, world.vertices);
+    }
     // The cooked shader also runs on fully rigid scenes. It skips this
     // binding for static meshes, but the descriptor must still be valid.
-    programs.buffer(Binding::previousPositions, world.skinCount ? world.previousPositions : world.vertices);
+    programs.buffer(Binding::previousPositions,
+                    (world.skinCount || world.windCount) ? world.previousPositions : world.vertices);
     programs.buffer(Binding::indices, world.indices);
     programs.buffer(Binding::materials, world.materials);
     programs.buffer(Binding::sky, world.sky);
@@ -71,10 +112,31 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     if (stops.empty()) stops = {&clear, 1};
     air.upload(gpu, std::as_bytes(stops), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     programs.buffer(Binding::air, air);
+    if (world.hasSkin) {
+        auto lut = buildSkinLut();
+        skinLut.upload(gpu, std::as_bytes(std::span(lut)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        skinLightPass = programs.compute("skinLightCS");
+        skinBlurXPass = programs.compute("skinBlurXCS");
+    } else {
+        const glm::vec4 zero{};
+        skinLut.upload(gpu, std::as_bytes(std::span(&zero, 1)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    }
+    programs.buffer(Binding::skinLut, skinLut);
     for (uint32_t i = 0; i < world.textures.size(); ++i)
         programs.image(Binding::textures, *world.textures[i], i);
     programs.sampler(Binding::sampler, world.sampler);
     shadowPass = programs.compute("shadowCS");
+    if (options_.referenceShadowSamples) {
+        shadowRefPass = programs.compute("shadowRefCS");
+    } else {
+        shadowState.create(gpu, sizeof(ShadowStateData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
+        shadowDirty.create(gpu, sizeof(ShadowCasterBoxData) * maxShadowDirtyBoxes,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
+        programs.buffer(Binding::shadowState, shadowState);
+        programs.buffer(Binding::shadowDirty, shadowDirty);
+        shadowResolvePass = programs.compute("shadowResolveCS");
+        shadowFilterPass = programs.compute("shadowFilterCS");
+    }
     indirectPass = programs.compute("indirectCS");
     reconstructPass = programs.compute("reconstructCS");
     reflectionPass = programs.compute("reflectionCS");
@@ -82,6 +144,8 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     surfacePass = programs.graphics("surfaceVS", "surfacePS", formats, depthFormat);
     if (std::ranges::any_of(world.ranges, &MeshRange::masked))
         maskedPass = programs.graphics("surfaceVS", "maskedPS", formats, depthFormat);
+    if (world.hasClear)
+        eyePass = programs.graphics("eyeVS", "eyePS", std::array{half4, half4}, depthFormat, false, false, true);
     lightPass = programs.compute("lightingCS");
     temporalPass = programs.compute("temporalCS");
     bloomPass = programs.compute("bloomCS");
@@ -96,28 +160,69 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         if (inspector) inspector->configure(format);
         displayFormat = format;
     }
+    windowed_ = windowed;
     graph = std::make_unique<FrameGraph>(gpu_);
+    VkImageUsageFlags historyUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    if (!windowed) historyUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (options_.poisonFrame) historyUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (auto& image : history) {
         image = std::make_unique<Image>(gpu_);
-        image->create(size, half4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+        image->create(size, half4, historyUsage);
     }
     for (auto& image : indirectHistory) {
         image = std::make_unique<Image>(gpu_);
         VkExtent2D half{(size.width + 1) / 2, (size.height + 1) / 2};
-        image->create(half, half4, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+        image->create(half, half4, historyUsage);
+    }
+    if (!options_.referenceShadowSamples) {
+        VkImageUsageFlags shadowUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        if (options_.poisonFrame) shadowUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        for (auto& image : shadowHistory) {
+            image = std::make_unique<Image>(gpu_);
+            image->create(size, half4, shadowUsage);
+        }
+        for (auto& image : shadowGuide) {
+            image = std::make_unique<Image>(gpu_);
+            image->create(size, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+        }
+        graph->input("Previous shadow guide", Access::undefined);
+        graph->input("Previous shadow history", Access::undefined);
+        graph->input("Shadow state", Access::buffer);
+        graph->input("Shadow dirty", Access::buffer);
     }
     graph->input("History", Access::undefined);
     graph->input("Previous indirect", Access::undefined);
     graph->input("Camera", Access::buffer);
-    if (world.skinCount) {
-        graph->input("Bind pose", Access::buffer);
-        graph->input("Joints", Access::buffer);
-        graph->add("Skinning", {{"Camera", Access::buffer}, {"Bind pose", Access::buffer},
-                                {"Joints", Access::buffer}, {"Geometry", Access::bufferWrite}},
+    if (world.skinCount || world.windCount) {
+        std::vector<Use> deformUses{{"Camera", Access::buffer}, {"Geometry", Access::bufferWrite}};
+        if (world.skinCount) {
+            graph->input("Bind pose", Access::buffer);
+            graph->input("Joints", Access::buffer);
+            deformUses.push_back({"Bind pose", Access::buffer});
+            deformUses.push_back({"Joints", Access::buffer});
+        }
+        if (world.windCount) {
+            graph->input("Wind rest", Access::buffer);
+            graph->input("Wind placements", Access::buffer);
+            deformUses.push_back({"Wind rest", Access::buffer});
+            deformUses.push_back({"Wind placements", Access::buffer});
+        }
+        graph->add("Deform", std::move(deformUses),
             [this](auto cmd) {
-                programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skinPass);
-                vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(world.skinCount), &world.skinCount);
-                vkCmdDispatch(cmd, (world.skinCount + 63) / 64, 1, 1);
+                if (world.skinCount) {
+                    programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skinPass);
+                    vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(world.skinCount), &world.skinCount);
+                    vkCmdDispatch(cmd, (world.skinCount + 63) / 64, 1, 1);
+                }
+                if (world.windCount) {
+                    programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, windPass);
+                    for (uint32_t i = 0; i < static_cast<uint32_t>(world.windDispatchCounts.size()); ++i) {
+                        const uint32_t n = world.windDispatchCounts[i];
+                        if (!n) continue;
+                        vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
+                        vkCmdDispatch(cmd, (n + 63) / 64, 1, 1);
+                    }
+                }
             });
     } else graph->input("Geometry", Access::buffer);
     graph->input("Objects", Access::buffer);
@@ -131,6 +236,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Optics", surfaceFormats[3]);
     graph->transient("Depth", depthFormat);
     graph->transient("Shadow", VK_FORMAT_R32_SFLOAT);
+    if (!options_.referenceShadowSamples) graph->transient("Shadow raw", VK_FORMAT_R32_UINT);
     graph->transient("Bounce", half4, 2);
     graph->transient("Reflection", half4);
     graph->transient("Mirror", VK_FORMAT_R32G32B32A32_UINT);
@@ -143,8 +249,15 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         if (!pixels.handle)
             pixels.create(gpu_, VkDeviceSize(outputSize.width) * outputSize.height * 4,
                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        if (!hdrPixels.handle) {
+            hdrPixels.create(gpu_, VkDeviceSize(outputSize.width) * outputSize.height * 8,
+                             VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+            indirectPixels.create(gpu_, VkDeviceSize((outputSize.width + 1) / 2) * ((outputSize.height + 1) / 2) * 8,
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        }
         graph->transient("Display", format, 1, outputSize);
-        graph->add("Readback", {{"Display", Access::copyFrom}, {"Pixels", Access::readback}},
+        graph->add("Readback", {{"Display", Access::copyFrom}, {"Resolved", Access::copyFrom},
+                                {"Indirect", Access::copyFrom}, {"Pixels", Access::readback}},
                    [this](auto cmd) { readback(cmd); });
         // Make copy writes available to the host before the submission
         // fence is signalled. The mapped allocation is invalidated on read.
@@ -152,8 +265,9 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     }
     const bool scaled = size.width != outputSize.width || size.height != outputSize.height;
     std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
-        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::sample},
+        {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::depthRead},
         {"Reflection", Access::sample}, {"Mirror", Access::sample}, {"Bloom", Access::sample}};
+    if (world.hasClear) displayUses.push_back({"Optics glint", Access::sample});
     if (scaled) {
         graph->transient("Picture", rgba);
         displayUses.push_back({"Picture", Access::color});
@@ -169,16 +283,17 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     }
     graph->add("Display", std::move(displayUses),
                [this, scaled](auto cmd) { composite(cmd, scaled ? scalePass : displayPass, true); });
-    graph->add("Bloom", {{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}},
-        [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
-    graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
-        {"Indirect", Access::sample},
-        {"Reflection", Access::sample}, {"Mirror", Access::sample},
-        {"History", Access::sample}, {"Resolved", Access::storage}},
-        [this](auto cmd) { dispatch(cmd, temporalPass); });
+    std::vector<Use> bloomUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}};
+    if (world.hasClear) bloomUses.push_back({"Optics glint", Access::sample});
+    graph->add("Bloom", std::move(bloomUses), [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
+    std::vector<Use> temporalUses{{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
+        {"Shadow", Access::sample}, {"Indirect", Access::sample}, {"Reflection", Access::sample},
+        {"Mirror", Access::sample}, {"History", Access::sample}, {"Resolved", Access::storage}};
+    if (world.hasClear) temporalUses.push_back({"Optics trans", Access::sample});
+    graph->add("Temporal AA", std::move(temporalUses), [this](auto cmd) { dispatch(cmd, temporalPass); });
     // Candidate triangles in every ray pass can now read geometry, UVs and alpha.
     auto rayInputs = [](std::vector<Use> uses) {
-        uses.insert(uses.end(), {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
+        uses.insert(uses.end(), {{"Camera", Access::buffer}, {"Depth", Access::depthRead}, {"Normal", Access::sample},
             {"Scene", Access::query}, {"Geometry", Access::buffer}, {"Objects", Access::buffer},
             {"Materials", Access::buffer}, {"Textures", Access::sample}});
         return uses;
@@ -194,18 +309,91 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         surfaceUses.push_back({"Emission", Access::color});
         lightUses.push_back({"Emission", Access::sample});
     }
+    if (world.hasSkin) {
+        graph->input("Skin LUT", Access::buffer);
+        graph->transient("Skin D", half4);
+        graph->transient("Skin X", half4);
+        graph->transient("Skin sharp", half4);
+        auto skinLightUses = rayInputs({{"Base", Access::sample}, {"Motion", Access::sample},
+            {"Shadow", Access::sample}, {"Optics", Access::sample}, {"Indirect", Access::sample},
+            {"Reflection", Access::sample}, {"Mirror", Access::sample}, {"Sky", Access::buffer},
+            {"Air", Access::buffer}, {"Previous indirect", Access::sample}, {"Emission", Access::sample},
+            {"Skin LUT", Access::buffer}, {"Skin D", Access::storage}, {"Skin sharp", Access::storage}});
+        auto dispatchSkin = [this](VkCommandBuffer cmd, VkPipeline pipeline) {
+            if (skinRect.x >= skinRect.z || skinRect.y >= skinRect.w) return;
+            programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            const uint32_t rect[4]{skinRect.x, skinRect.y, skinRect.z, skinRect.w};
+            vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(rect), rect);
+            vkCmdDispatch(cmd, (skinRect.z - skinRect.x + 7u) / 8u, (skinRect.w - skinRect.y + 7u) / 8u, 1u);
+        };
+        graph->add("Skin light", std::move(skinLightUses),
+            [this, dispatchSkin](auto cmd) { dispatchSkin(cmd, skinLightPass); });
+        graph->add("Skin X", {{"Camera", Access::buffer}, {"Depth", Access::depthRead}, {"Base", Access::sample},
+            {"Normal", Access::sample}, {"Motion", Access::sample}, {"Optics", Access::sample},
+            {"Emission", Access::sample}, {"Skin LUT", Access::buffer}, {"Skin D", Access::sample},
+            {"Skin X", Access::storage}},
+            [this, dispatchSkin](auto cmd) { dispatchSkin(cmd, skinBlurXPass); });
+        lightUses.push_back({"Skin LUT", Access::buffer});
+        lightUses.push_back({"Skin D", Access::sample});
+        lightUses.push_back({"Skin X", Access::sample});
+        lightUses.push_back({"Skin sharp", Access::sample});
+    }
     graph->add("Lighting", std::move(lightUses), [this](auto cmd) { dispatch(cmd, lightPass); });
-    graph->add("Sun shadows", rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}}),
-        [this](auto cmd) { dispatch(cmd, shadowPass); });
+    if (world.hasClear) {
+        graph->transient("Optics trans", half4);
+        graph->transient("Optics glint", half4);
+        auto clearUses = rayInputs({{"HDR", Access::sample}, {"Motion", Access::sample}, {"Base", Access::sample},
+            {"Optics", Access::sample}, {"Indirect", Access::sample}, {"Emission", Access::sample},
+            {"Sky", Access::buffer}, {"Air", Access::buffer}, {"Previous indirect", Access::sample},
+            {"Optics trans", Access::color}, {"Optics glint", Access::color}});
+        graph->add("Clear eyes", std::move(clearUses), [this](auto cmd) { clearEyes(cmd); });
+    }
+    if (options_.referenceShadowSamples) {
+        graph->add("Sun shadows", rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}}),
+            [this](auto cmd) {
+                const uint32_t total = options_.referenceShadowSamples;
+                constexpr uint32_t chunk = 256;
+                for (uint32_t first = 0; first < total; first += chunk) {
+                    if (first > 0) {
+                        auto barrier = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+                        barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                        barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                        auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+                        dep.memoryBarrierCount = 1;
+                        dep.pMemoryBarriers = &barrier;
+                        vkCmdPipelineBarrier2(cmd, &dep);
+                    }
+                    const uint32_t push[4]{total, options_.referenceShadowSeed, first, std::min(chunk, total - first)};
+                    vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(push), push);
+                    dispatch(cmd, shadowRefPass);
+                }
+            });
+    } else {
+        auto shadowUses = rayInputs({{"Optics", Access::sample}, {"Motion", Access::sample},
+            {"Shadow state", Access::buffer}, {"Shadow raw", Access::storage}, {"Shadow guide", Access::storage}});
+        if (world.compressedBytes) shadowUses.push_back({"Base", Access::sample});
+        graph->add("Sun shadows", std::move(shadowUses), [this](auto cmd) { dispatch(cmd, shadowPass); });
+        graph->add("Shadow resolve", {{"Camera", Access::buffer}, {"Shadow state", Access::buffer},
+            {"Shadow dirty", Access::buffer}, {"Motion", Access::sample}, {"Shadow raw", Access::sample},
+            {"Shadow guide", Access::sample}, {"Previous shadow guide", Access::sample},
+            {"Previous shadow history", Access::sample}, {"Shadow history", Access::storage}},
+            [this](auto cmd) { dispatch(cmd, shadowResolvePass); });
+        graph->add("Shadow filter", {{"Camera", Access::buffer}, {"Shadow state", Access::buffer},
+            {"Shadow guide", Access::sample}, {"Shadow history", Access::sample}, {"Shadow", Access::storage}},
+            [this](auto cmd) { dispatch(cmd, shadowFilterPass); });
+    }
     graph->add("Indirect", rayInputs({{"Sky", Access::buffer}, {"Motion", Access::sample},
         {"Previous indirect", Access::sample}, {"Bounce", Access::storage}}),
         [this](auto cmd) { dispatch(cmd, indirectPass, 2); });
-    graph->add("Reconstruct", {{"Camera", Access::buffer}, {"Depth", Access::sample}, {"Normal", Access::sample},
+    graph->add("Reconstruct", {{"Camera", Access::buffer}, {"Depth", Access::depthRead}, {"Normal", Access::sample},
         {"Motion", Access::sample}, {"Previous indirect", Access::sample}, {"Bounce", Access::sample},
         {"Indirect", Access::storage}}, [this](auto cmd) { dispatch(cmd, reconstructPass, 2); });
-    graph->add("Reflections", rayInputs({{"Sky", Access::buffer}, {"Air", Access::buffer}, {"Reflection", Access::storage},
-        {"Previous indirect", Access::sample}, {"Mirror", Access::storage}}),
-        [this](auto cmd) { dispatch(cmd, reflectionPass); });
+    auto reflectionUses = rayInputs({{"Sky", Access::buffer}, {"Air", Access::buffer},
+        {"Reflection", Access::storage}, {"Previous indirect", Access::sample}, {"Mirror", Access::storage}});
+    if (world.compressedBytes) reflectionUses.push_back({"Motion", Access::sample});
+    graph->add("Reflections", std::move(reflectionUses), [this](auto cmd) { dispatch(cmd, reflectionPass); });
     graph->add("Instances", {{"Objects", Access::buffer}, {"Geometry", Access::buffer}, {"Scene", Access::build}},
         [this](auto cmd) { acceleration.update(cmd, world); });
     graph->add("Surfaces", std::move(surfaceUses), [this](auto cmd) { surfaces(cmd); });
@@ -220,6 +408,10 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::depth, graph->image("Depth"));
     programs.image(Binding::shadowWrite, graph->image("Shadow"));
     programs.image(Binding::shadow, graph->image("Shadow"));
+    if (!options_.referenceShadowSamples) {
+        programs.image(Binding::shadowRawWrite, graph->image("Shadow raw"));
+        programs.image(Binding::shadowRaw, graph->image("Shadow raw"));
+    }
     programs.image(Binding::bounceWrite, graph->image("Bounce"));
     programs.image(Binding::bounce, graph->image("Bounce"));
     programs.image(Binding::reflectionWrite, graph->image("Reflection"));
@@ -230,6 +422,28 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::hdr, graph->image("HDR"));
     programs.image(Binding::bloomWrite, graph->image("Bloom"));
     programs.image(Binding::bloom, graph->image("Bloom"));
+    if (world.hasSkin) {
+        programs.image(Binding::skinDWrite, graph->image("Skin D"));
+        programs.image(Binding::skinD, graph->image("Skin D"));
+        programs.image(Binding::skinXWrite, graph->image("Skin X"));
+        programs.image(Binding::skinX, graph->image("Skin X"));
+        programs.image(Binding::skinSharpWrite, graph->image("Skin sharp"));
+        programs.image(Binding::skinSharp, graph->image("Skin sharp"));
+    } else {
+        // Bind valid sampled images so cooked shaders never reference an unbound descriptor.
+        auto dummy = graph->image("Base");
+        programs.image(Binding::skinD, dummy);
+        programs.image(Binding::skinX, dummy);
+        programs.image(Binding::skinSharp, dummy);
+    }
+    if (world.hasClear) {
+        programs.image(Binding::opticsTrans, graph->image("Optics trans"));
+        programs.image(Binding::opticsGlint, graph->image("Optics glint"));
+    } else {
+        auto dummy = graph->image("Base");
+        programs.image(Binding::opticsTrans, dummy);
+        programs.image(Binding::opticsGlint, dummy);
+    }
 }
 
 void Renderer::parameters(const Camera& camera, float dt) {
@@ -262,6 +476,88 @@ void Renderer::parameters(const Camera& camera, float dt) {
     data.skyLight = {glm::mix(env.skyNight, env.skyDay, day), daylight.radius};
     data.groundLight = {glm::mix(env.groundNight, env.groundDay, day), daylight.reference};
     data.air = {scene_.air.color, static_cast<float>(scene_.air.stops.size())};
+    const float projScale = 1.f / std::tan(.5f * glm::radians(camera.verticalFov));
+    const float fy = .5f * h * projScale;
+    const float fx = .5f * w * projScale / (outW / outH);
+    data.projInfo = {fy, fx, .045f, scene_.wind.time};
+    data.wind = makeWindField(scene_.wind.direction, scene_.wind.strength, scene_.wind.origin, scene_.wind.time);
+    clearRect = {size.width, size.height, 0u, 0u};
+    if (world.hasClear && settings.view == View::lit) {
+        float minX = w, minY = h, maxX = 0.f, maxY = 0.f;
+        for (const auto& draw : world.draws) {
+            const auto& range = world.ranges[draw.meshIndex()];
+            if (!range.clear) continue;
+            for (const auto& bound : range.clearBounds) {
+                glm::mat4 xform = draw.transform;
+                if (bound.joint != UINT32_MAX && bound.joint < scene_.joints.size())
+                    xform = xform * scene_.joints[bound.joint];
+                const glm::vec3 center = glm::vec3(xform * glm::vec4(bound.center, 1.f));
+                const float scaleMax = std::max({glm::length(glm::vec3(xform[0])),
+                                                 glm::length(glm::vec3(xform[1])),
+                                                 glm::length(glm::vec3(xform[2]))});
+                const float rWorld = bound.radius * scaleMax;
+                const glm::vec4 clip = data.vp * glm::vec4(center, 1.f);
+                if (clip.w <= -rWorld) continue;
+                const float z = std::max(.05f, clip.w);
+                const float cx = (.5f * clip.x / z + .5f) * w;
+                const float cy = (.5f * clip.y / z + .5f) * h;
+                const float rx = rWorld * fx / z + 6.f;
+                const float ry = rWorld * fy / z + 6.f;
+                minX = std::min(minX, cx - rx);
+                minY = std::min(minY, cy - ry);
+                maxX = std::max(maxX, cx + rx);
+                maxY = std::max(maxY, cy + ry);
+            }
+        }
+        const uint32_t x0 = static_cast<uint32_t>(std::clamp(std::floor(minX), 0.f, w));
+        const uint32_t y0 = static_cast<uint32_t>(std::clamp(std::floor(minY), 0.f, h));
+        const uint32_t x1 = static_cast<uint32_t>(std::clamp(std::ceil(maxX), 0.f, w));
+        const uint32_t y1 = static_cast<uint32_t>(std::clamp(std::ceil(maxY), 0.f, h));
+        if (x0 < x1 && y0 < y1) clearRect = {x0, y0, x1, y1};
+    }
+    data.clearBounds = clearRect;
+    skinRect = {size.width, size.height, 0u, 0u};
+    if (world.hasSkin && settings.view == View::lit) {
+        float sMinX = w, sMinY = h, sMaxX = 0.f, sMaxY = 0.f;
+        bool fullScreen = false;
+        for (const auto& draw : world.draws) {
+            const auto& range = world.ranges[draw.meshIndex()];
+            if (!range.hasSkin || range.clear || !draw.indexCount) continue;
+            glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
+            expandBox(draw.transform, range.minBounds, range.maxBounds, lo, hi);
+            if (!std::isfinite(lo.x)) continue;
+            const float pad = range.skinned ? 0.65f : 0.05f;
+            lo -= glm::vec3(pad);
+            hi += glm::vec3(pad);
+            int front = 0;
+            for (int ci = 0; ci < 8; ++ci) {
+                const glm::vec3 pt{ci & 1 ? hi.x : lo.x, ci & 2 ? hi.y : lo.y, ci & 4 ? hi.z : lo.z};
+                const glm::vec4 clip = data.vp * glm::vec4(pt, 1.f);
+                if (clip.w > 0.05f) {
+                    ++front;
+                    const float sx = (.5f * clip.x / clip.w + .5f) * w;
+                    const float sy = (.5f * clip.y / clip.w + .5f) * h;
+                    sMinX = std::min(sMinX, sx - 40.f);
+                    sMinY = std::min(sMinY, sy - 40.f);
+                    sMaxX = std::max(sMaxX, sx + 40.f);
+                    sMaxY = std::max(sMaxY, sy + 40.f);
+                }
+            }
+            if (front > 0 && front < 8) {
+                fullScreen = true;
+                break;
+            }
+        }
+        if (fullScreen) {
+            skinRect = {0u, 0u, size.width, size.height};
+        } else {
+            const uint32_t sx0 = static_cast<uint32_t>(std::clamp(std::floor(sMinX), 0.f, w));
+            const uint32_t sy0 = static_cast<uint32_t>(std::clamp(std::floor(sMinY), 0.f, h));
+            const uint32_t sx1 = static_cast<uint32_t>(std::clamp(std::ceil(sMaxX), 0.f, w));
+            const uint32_t sy1 = static_cast<uint32_t>(std::clamp(std::ceil(sMaxY), 0.f, h));
+            if (sx0 < sx1 && sy0 < sy1) skinRect = {sx0, sy0, sx1, sy1};
+        }
+    }
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
     uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.indirect ? Effect::indirect : 0u) |
@@ -282,6 +578,121 @@ void Renderer::parameters(const Camera& camera, float dt) {
         ++i;
     }
     frame.write(&data, sizeof(data));
+    if (!options_.referenceShadowSamples) {
+        ShadowStateData sdata{};
+        const float aspect = outW / outH;
+        const float sunDelta = frameNumber
+            ? 2.f * std::asin(std::min(1.f, .5f * glm::length(daylight.direction - previousSunDir))) : 0.f;
+        const bool sunMoved = frameNumber && (delta > 1e-6f || sunDelta > 1e-4f);
+        const bool scaleChanged = frameNumber &&
+            (previousRenderSize.width != size.width || previousRenderSize.height != size.height);
+        std::array<ShadowCasterBoxData, maxShadowDirtyBoxes> boxes{};
+        uint32_t boxCount = 0;
+        if (daylight.irradiance > 0.f) {
+            // Project the camera frustum [0.045, 90 m] into the light basis so casters that
+            // cannot cast a shadow into the visible frustum are culled conservatively.
+            const glm::vec3 lightL = glm::normalize(daylight.direction);
+            const glm::vec3 lightRef = std::abs(lightL.y) > 0.99f ? glm::vec3(0.f, 0.f, 1.f) : glm::vec3(0.f, 1.f, 0.f);
+            const glm::vec3 lightU = glm::normalize(glm::cross(lightRef, lightL));
+            const glm::vec3 lightV = glm::cross(lightL, lightU);
+            const glm::mat4 invProj = glm::inverse(projection);
+            const float tanSunRadius = std::tan(daylight.radius);
+            float frustUMin = std::numeric_limits<float>::infinity(), frustUMax = -std::numeric_limits<float>::infinity();
+            float frustVMin = std::numeric_limits<float>::infinity(), frustVMax = -std::numeric_limits<float>::infinity();
+            float frustLMin = std::numeric_limits<float>::infinity();
+            for (int ci = 0; ci < 8; ++ci) {
+                const glm::vec4 clip{ci & 1 ? 1.f : -1.f, ci & 2 ? 1.f : -1.f, ci & 4 ? (0.045f / 90.f) : 1.f, 1.f};
+                const glm::vec4 wp = invProj * clip;
+                const glm::vec3 corner = glm::vec3(wp) / wp.w;
+                frustUMin = std::min(frustUMin, glm::dot(corner, lightU));
+                frustUMax = std::max(frustUMax, glm::dot(corner, lightU));
+                frustVMin = std::min(frustVMin, glm::dot(corner, lightV));
+                frustVMax = std::max(frustVMax, glm::dot(corner, lightV));
+                frustLMin = std::min(frustLMin, glm::dot(corner, lightL));
+            }
+            const bool frustValid = std::isfinite(frustUMin) && std::isfinite(frustUMax) &&
+                                    std::isfinite(frustVMin) && std::isfinite(frustVMax) && std::isfinite(frustLMin);
+            auto inSunCorridor = [&](const glm::vec3& bLo, const glm::vec3& bHi) {
+                if (!frustValid) return true;
+                float uLo = std::numeric_limits<float>::infinity(), uHi = -std::numeric_limits<float>::infinity();
+                float vLo = std::numeric_limits<float>::infinity(), vHi = -std::numeric_limits<float>::infinity();
+                float lHi = -std::numeric_limits<float>::infinity();
+                for (int ci = 0; ci < 8; ++ci) {
+                    const glm::vec3 pt{ci & 1 ? bHi.x : bLo.x, ci & 2 ? bHi.y : bLo.y, ci & 4 ? bHi.z : bLo.z};
+                    uLo = std::min(uLo, glm::dot(pt, lightU));
+                    uHi = std::max(uHi, glm::dot(pt, lightU));
+                    vLo = std::min(vLo, glm::dot(pt, lightV));
+                    vHi = std::max(vHi, glm::dot(pt, lightV));
+                    lHi = std::max(lHi, glm::dot(pt, lightL));
+                }
+                const float conePad = std::max(0.f, lHi - frustLMin) * tanSunRadius + 0.35f;
+                return !(lHi < frustLMin - 0.1f || uHi + conePad < frustUMin || uLo - conePad > frustUMax ||
+                         vHi + conePad < frustVMin || vLo - conePad > frustVMax);
+            };
+            // Coalesce multi-range draws (e.g. solid + masked ranges of one tree or character)
+            // sharing a placement origin so every active moving/windy caster stays within budget.
+            std::array<glm::vec3, maxShadowDirtyBoxes> boxOrigins{};
+            std::array<uint8_t, maxShadowDirtyBoxes> boxKinds{};
+            for (const auto& draw : world.draws) {
+                const auto& range = world.ranges[draw.meshIndex()];
+                if (range.clear || !draw.indexCount) continue;
+                const bool skinned = range.skinned;
+                const bool windy = range.wind && scene_.wind.strength > 0.f;
+                const bool moved = draw.transform != draw.previous;
+                if (!skinned && !windy && !moved) continue;
+                glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
+                expandBox(draw.transform, range.minBounds, range.maxBounds, lo, hi);
+                expandBox(draw.previous, range.minBounds, range.maxBounds, lo, hi);
+                if (!std::isfinite(lo.x)) continue;
+                if (skinned) {
+                    // Conservative envelope for posed limb swing without per-joint rebuild.
+                    const float pad = 0.65f;
+                    lo -= glm::vec3(pad);
+                    hi += glm::vec3(pad);
+                } else if (windy) {
+                    // Conservative envelope for vertex wind displacement on foliage crowns and cloth.
+                    const float pad = 0.25f;
+                    lo -= glm::vec3(pad);
+                    hi += glm::vec3(pad);
+                }
+                if (!inSunCorridor(lo, hi)) continue;
+                const glm::vec3 origin = glm::vec3(draw.transform[3]);
+                const uint8_t kind = skinned ? 1u : (windy ? 2u : 3u);
+                uint32_t mergeIdx = UINT32_MAX;
+                if (skinned || windy) {
+                    for (uint32_t bi = 0; bi < boxCount; ++bi) {
+                        if (boxKinds[bi] == kind &&
+                            glm::dot(boxOrigins[bi] - origin, boxOrigins[bi] - origin) < 1e-6f) {
+                            mergeIdx = bi;
+                            break;
+                        }
+                    }
+                }
+                if (mergeIdx != UINT32_MAX) {
+                    const glm::vec3 mergedLo = glm::min(glm::vec3(boxes[mergeIdx].minPos), lo);
+                    const glm::vec3 mergedHi = glm::max(glm::vec3(boxes[mergeIdx].maxPos), hi);
+                    boxes[mergeIdx] = {{mergedLo, 0.5f * glm::length(mergedHi - mergedLo)}, {mergedHi, 0.f}};
+                } else if (boxCount < maxShadowDirtyBoxes) {
+                    boxOrigins[boxCount] = origin;
+                    boxKinds[boxCount] = kind;
+                    boxes[boxCount++] = {{lo, 0.5f * glm::length(hi - lo)}, {hi, 0.f}};
+                }
+            }
+        }
+        sdata.previousSun = {frameNumber ? previousSunDir : daylight.direction, sunDelta};
+        sdata.projInfo = {0.5f * w * projScale / aspect, 0.5f * h * projScale, std::tan(daylight.radius), 0.f};
+        sdata.prevSizeJitter = {
+            static_cast<float>(frameNumber ? previousRenderSize.width : size.width),
+            static_cast<float>(frameNumber ? previousRenderSize.height : size.height),
+            previousJitterPx.x, previousJitterPx.y
+        };
+        sdata.flags = {boxCount, sunMoved ? 1u : 0u, scaleChanged ? 1u : 0u, 0u};
+        shadowState.write(&sdata, sizeof(sdata));
+        if (boxCount) shadowDirty.write(boxes.data(), sizeof(ShadowCasterBoxData) * boxCount);
+        previousSunDir = daylight.direction;
+        previousRenderSize = size;
+        previousJitterPx = {data.jitter.x * w, data.jitter.y * h};
+    }
 }
 
 void Renderer::surfaces(VkCommandBuffer cmd) {
@@ -295,11 +706,45 @@ void Renderer::surfaces(VkCommandBuffer cmd) {
     vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
     for (uint32_t i = 0; i < world.draws.size(); ++i) {
         auto& draw = world.draws[i];
-        auto pipeline = world.ranges[draw.mesh].masked ? maskedPass : surfacePass;
+        const auto& range = world.ranges[draw.meshIndex()];
+        if (range.clear || !draw.indexCount) continue;
+        auto pipeline = range.masked ? maskedPass : surfacePass;
         if (pipeline != bound) {
             programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             bound = pipeline;
         }
+        vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
+        vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
+    }
+    vkCmdEndRendering(cmd);
+}
+
+void Renderer::clearEyes(VkCommandBuffer cmd) {
+    if (clearRect.x >= clearRect.z || clearRect.y >= clearRect.w) return;
+    auto size = graph->size();
+    std::array colors{attachment(graph->image("Optics trans"), false),
+                      attachment(graph->image("Optics glint"), false)};
+    auto depth = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    depth.imageView = graph->image("Depth").view;
+    depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+    auto info = vkInfo<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    info.renderArea = {{static_cast<int32_t>(clearRect.x), static_cast<int32_t>(clearRect.y)},
+                       {clearRect.z - clearRect.x, clearRect.w - clearRect.y}};
+    info.layerCount = 1;
+    info.colorAttachmentCount = static_cast<uint32_t>(colors.size());
+    info.pColorAttachments = colors.data();
+    info.pDepthAttachment = &depth;
+    vkCmdBeginRendering(cmd, &info);
+    VkViewport viewport{0, 0, static_cast<float>(size.width), static_cast<float>(size.height), 0, 1};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &info.renderArea);
+    programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eyePass);
+    vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
+    for (uint32_t i = 0; i < world.draws.size(); ++i) {
+        const auto& draw = world.draws[i];
+        if (!world.ranges[draw.meshIndex()].clear) continue;
         vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
         vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
     }
@@ -324,11 +769,108 @@ void Renderer::composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final) {
 
 void Renderer::readback(VkCommandBuffer cmd) {
     if (!copying) return;
-    VkBufferImageCopy copy{};
-    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = {outputSize.width, outputSize.height, 1};
-    vkCmdCopyImageToBuffer(cmd, graph->image("Display").image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           pixels.handle, 1, &copy);
+    auto copyImage = [&](const char* name, const Buffer& dst, VkExtent2D extent) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {extent.width, extent.height, 1};
+        vkCmdCopyImageToBuffer(cmd, graph->image(name).image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dst.handle, 1, &copy);
+    };
+    copyImage("Display", pixels, outputSize);
+    copyImage("Resolved", hdrPixels, hdrExtent);
+    copyImage("Indirect", indirectPixels, indirectExtent);
+}
+
+void Renderer::poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView indirectImg, VkExtent2D indExt,
+                             ImageView shadowImg, bool readbackPoisoned) {
+    // Test-only path: overwrite the center quarter of both history images with
+    // non-finite fp16 values (qNaN, +Inf, -Inf, qNaN) to verify self-healing.
+    auto patchOf = [](VkExtent2D e) {
+        return VkRect2D{{static_cast<int32_t>(e.width / 4), static_cast<int32_t>(e.height / 4)},
+                        {std::max(1u, e.width / 2), std::max(1u, e.height / 2)}};
+    };
+    const VkRect2D resPatch = patchOf(resExt), indPatch = patchOf(indExt);
+    const size_t pixelsNeeded = std::max(size_t(resPatch.extent.width) * resPatch.extent.height,
+                                         size_t(indPatch.extent.width) * indPatch.extent.height);
+    std::vector<uint16_t> bad(pixelsNeeded * 4);
+    for (size_t i = 0; i < pixelsNeeded; ++i) {
+        bad[i * 4 + 0] = 0x7e00u; // qNaN
+        bad[i * 4 + 1] = 0x7c00u; // +Inf
+        bad[i * 4 + 2] = 0xfc00u; // -Inf
+        bad[i * 4 + 3] = 0x7e01u; // qNaN alpha
+    }
+    Buffer staging;
+    staging.create(gpu_, bad.size() * sizeof(uint16_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    staging.write(bad.data(), bad.size() * sizeof(uint16_t));
+    const VkImageLayout restLayout = windowed_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    auto barrier = [](VkImage img, VkImageLayout oldL, VkImageLayout newL, VkAccessFlags2 srcA, VkAccessFlags2 dstA) {
+        auto b = vkInfo<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.srcAccessMask = srcA;
+        b.dstAccessMask = dstA;
+        b.oldLayout = oldL;
+        b.newLayout = newL;
+        b.image = img;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        return b;
+    };
+    auto submitBarriers = [](VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> bs,
+                             const VkMemoryBarrier2* mem = nullptr) {
+        auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        dep.imageMemoryBarrierCount = static_cast<uint32_t>(bs.size());
+        dep.pImageMemoryBarriers = bs.data();
+        dep.memoryBarrierCount = mem ? 1u : 0u;
+        dep.pMemoryBarriers = mem;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    };
+    VkCommandBuffer cmd = gpu_.begin();
+    std::vector<VkImageMemoryBarrier2> toDst{
+        barrier(resolvedImg.image, restLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT),
+        barrier(indirectImg.image, restLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT)};
+    if (shadowImg.image)
+        toDst.push_back(barrier(shadowImg.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT));
+    submitBarriers(cmd, toDst);
+    auto writePatch = [&](VkImage img, VkRect2D patch) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageOffset = {patch.offset.x, patch.offset.y, 0};
+        copy.imageExtent = {patch.extent.width, patch.extent.height, 1};
+        vkCmdCopyBufferToImage(cmd, staging.handle, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    };
+    writePatch(resolvedImg.image, resPatch);
+    writePatch(indirectImg.image, indPatch);
+    if (shadowImg.image) writePatch(shadowImg.image, resPatch);
+    std::vector<VkImageMemoryBarrier2> toRest{
+        barrier(resolvedImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, restLayout,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
+        barrier(indirectImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, restLayout,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT)};
+    if (shadowImg.image)
+        toRest.push_back(barrier(shadowImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT));
+    submitBarriers(cmd, toRest);
+    if (readbackPoisoned) {
+        auto copyBack = [&](VkImage img, const Buffer& dst, VkExtent2D ext) {
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {ext.width, ext.height, 1};
+            vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.handle, 1, &copy);
+        };
+        copyBack(resolvedImg.image, hdrPixels, resExt);
+        copyBack(indirectImg.image, indirectPixels, indExt);
+        auto host = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+        host.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        submitBarriers(cmd, {}, &host);
+    }
+    gpu_.submit();
+    gpu_.wait();
 }
 
 void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, float dt) {
@@ -337,7 +879,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     VkExtent2D output = target ? target->extent : VkExtent2D{options_.width, options_.height};
     auto size = resolution.select(output, scale);
     VkFormat format = target ? target->format : rgba;
-    std::unique_ptr<Image> previousHistory, previousIndirect;
+    std::unique_ptr<Image> previousHistory, previousIndirect, previousShadowHistory, previousShadowGuide;
     const bool displayChanged = outputSize.width != output.width || outputSize.height != output.height ||
                                 format != displayFormat;
     if (!graph || displayChanged || graph->size().width != size.width || graph->size().height != size.height) {
@@ -347,6 +889,10 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
         else if (frameNumber) {
             previousHistory = std::move(history[1 - (frameNumber & 1)]);
             previousIndirect = std::move(indirectHistory[1 - (frameNumber & 1)]);
+            if (!options_.referenceShadowSamples) {
+                previousShadowHistory = std::move(shadowHistory[1 - (frameNumber & 1)]);
+                previousShadowGuide = std::move(shadowGuide[1 - (frameNumber & 1)]);
+            }
         }
         outputSize = output;
         resize(size, format, target != nullptr);
@@ -356,18 +902,36 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     // Swap the physical images without copying or reading uninitialised data.
     auto& current = *history[frameNumber & 1];
     auto& last = previousHistory ? *previousHistory : *history[1 - (frameNumber & 1)];
-    graph->bind("History", last, frameNumber ? Access::sample : Access::undefined);
+    const Access historyState = frameNumber ? (windowed_ ? Access::sample : Access::copyFrom) : Access::undefined;
+    graph->bind("History", last, historyState);
     graph->bind("Resolved", current);
     programs.image(Binding::history, last);
     programs.image(Binding::resolved, current);
     programs.image(Binding::resolvedWrite, current);
     auto& indirect = *indirectHistory[frameNumber & 1];
     auto& prior = previousIndirect ? *previousIndirect : *indirectHistory[1 - (frameNumber & 1)];
-    graph->bind("Previous indirect", prior, frameNumber ? Access::sample : Access::undefined);
+    graph->bind("Previous indirect", prior, historyState);
     graph->bind("Indirect", indirect);
     programs.image(Binding::previousIndirect, prior);
     programs.image(Binding::indirect, indirect);
     programs.image(Binding::indirectWrite, indirect);
+    if (!options_.referenceShadowSamples) {
+        auto& currShadow = *shadowHistory[frameNumber & 1];
+        auto& prevShadow = previousShadowHistory ? *previousShadowHistory : *shadowHistory[1 - (frameNumber & 1)];
+        graph->bind("Previous shadow history", prevShadow, frameNumber ? Access::sample : Access::undefined);
+        graph->bind("Shadow history", currShadow);
+        programs.image(Binding::previousShadowHistory, prevShadow);
+        programs.image(Binding::shadowHistory, currShadow);
+        programs.image(Binding::shadowHistoryWrite, currShadow);
+
+        auto& currGuide = *shadowGuide[frameNumber & 1];
+        auto& prevGuide = previousShadowGuide ? *previousShadowGuide : *shadowGuide[1 - (frameNumber & 1)];
+        graph->bind("Previous shadow guide", prevGuide, frameNumber ? Access::sample : Access::undefined);
+        graph->bind("Shadow guide", currGuide);
+        programs.image(Binding::previousShadowGuide, prevGuide);
+        programs.image(Binding::shadowGuide, currGuide);
+        programs.image(Binding::shadowGuideWrite, currGuide);
+    }
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
     if (auto capacity = world.update(scene_)) {
@@ -377,6 +941,18 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     }
     if (inspector) inspector->update(output, size, dt, timing, world, settings, scale);
     copying = readPixels;
+    if (copying) {
+        hdrExtent = size;
+        indirectExtent = {(size.width + 1) / 2, (size.height + 1) / 2};
+        auto ensure = [&](Buffer& buffer, VkDeviceSize need) {
+            if (!buffer.handle || buffer.bytes < need) {
+                buffer.reset();
+                buffer.create(gpu_, need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+            }
+        };
+        ensure(hdrPixels, VkDeviceSize(hdrExtent.width) * hdrExtent.height * 8);
+        ensure(indirectPixels, VkDeviceSize(indirectExtent.width) * indirectExtent.height * 8);
+    }
     parameters(camera, dt);
     graph->record(gpu_.begin());
     if (target) gpu_.submit(target->acquired, target->rendered());
@@ -389,5 +965,11 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     timing.passes = graph->timings;
     resolution.observe(timing.gpuMs);
     ++frameNumber;
+    if (options_.poisonFrame && frameNumber == options_.poisonFrame) {
+        VkExtent2D half{(size.width + 1) / 2, (size.height + 1) / 2};
+        ImageView shadowImg{};
+        if (!options_.referenceShadowSamples) shadowImg = *shadowHistory[(frameNumber - 1) & 1];
+        poisonHistory(current, size, indirect, half, shadowImg, copying);
+    }
 }
 } // namespace tatara

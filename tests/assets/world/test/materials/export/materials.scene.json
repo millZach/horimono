@@ -1,0 +1,251 @@
+{
+  "name": "materials",
+  "assets": {
+    "floor": "mat-floor.glb",
+    "skin": "mat-skin.glb",
+    "eye": "mat-eye.glb",
+    "hair": "mat-hair.glb",
+    "cloth": "mat-cloth.glb",
+    "branch": "mat-branch.glb"
+  },
+  "placements": [
+    {
+      "asset": "floor",
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "skin",
+      "position": [
+        -2.4,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "eye",
+      "position": [
+        -1.2,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0,
+        -0.1736,
+        0,
+        0.9848
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "hair",
+      "position": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "cloth",
+      "position": [
+        1.2,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "asset": "branch",
+      "position": [
+        2.4,
+        0.0,
+        0.0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ],
+      "scale": [
+        1,
+        1,
+        1
+      ]
+    }
+  ],
+  "cameras": [
+    {
+      "name": "overview",
+      "position": [
+        0.0,
+        1.35,
+        4.1
+      ],
+      "rotation": [
+        -0.1193307613670306,
+        -0.0,
+        -0.0,
+        0.9928545560108816
+      ],
+      "vertical_fov_degrees": 42.0
+    },
+    {
+      "name": "skin",
+      "position": [
+        -2.26,
+        0.25,
+        0.42
+      ],
+      "rotation": [
+        -0.03210438170536428,
+        0.20095785931140758,
+        0.00658967161151754,
+        0.9790514918452171
+      ],
+      "vertical_fov_degrees": 34.0
+    },
+    {
+      "name": "eye",
+      "position": [
+        -1.182,
+        0.034,
+        0.072
+      ],
+      "rotation": [
+        -0.014895259608940222,
+        0.13663933467992065,
+        0.0020547849715211756,
+        0.9905067396631543
+      ],
+      "vertical_fov_degrees": 26.0
+    },
+    {
+      "name": "hair",
+      "position": [
+        0.06,
+        0.32,
+        0.72
+      ],
+      "rotation": [
+        -0.04036763512715736,
+        0.026975447699372303,
+        0.001090221383143677,
+        0.9988200992536118
+      ],
+      "vertical_fov_degrees": 40.0
+    },
+    {
+      "name": "cloth",
+      "position": [
+        1.48,
+        0.44,
+        0.96
+      ],
+      "rotation": [
+        -0.02965848481916168,
+        0.14135787369176786,
+        0.004236926402737384,
+        0.9895051158423749
+      ],
+      "vertical_fov_degrees": 42.0
+    },
+    {
+      "name": "branch",
+      "position": [
+        2.45,
+        0.65,
+        1.65
+      ],
+      "rotation": [
+        -0.04585728424083519,
+        0.009191604717135936,
+        0.000421963817181064,
+        0.9989056240863379
+      ],
+      "vertical_fov_degrees": 44.0
+    }
+  ],
+  "markers": [
+    {
+      "name": "player-start",
+      "position": [
+        0.0,
+        0.0,
+        3.0
+      ],
+      "rotation": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "sun": {
+    "hour": 7.5,
+    "direction_to_sun": [
+      -0.62,
+      0.42,
+      -0.66
+    ],
+    "color": [
+      1.0,
+      0.84,
+      0.66
+    ],
+    "strength": 11.0,
+    "angle_degrees": 0.52
+  },
+  "exposure_stops": 0.6
+}

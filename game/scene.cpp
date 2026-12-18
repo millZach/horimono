@@ -56,7 +56,8 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
     if (name.empty())
         name = automatic && !fs::exists(art / "cooked" / "yard.scene") ? "playground" : "yard";
     if (fs::path(name).filename() != name) throw std::runtime_error("Expected a scene name, not a path");
-    auto folder = automatic && (name == "fixture" || name == "playground") ? base / "fixtures" : art / "cooked";
+    auto folder = automatic && (name == "fixture" || name == "playground" || name == "materials")
+                ? base / "fixtures" : art / "cooked";
     auto path = folder / (name + ".scene");
     if (!fs::exists(path)) throw std::runtime_error("Missing " + path.string() + ". Run tatara-cook first.");
     std::cout << "Loading " << path.string() << '\n';
@@ -78,6 +79,11 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
     }
     if (!scene.camera) scene.camera = [view = camera(scene, options.camera)](float) { return view; };
     lightYard(scene);
+    if (name != "fixture" && name != "playground") {
+        auto start = std::ranges::find(scene.markers, "player-start", &tatara::Pose::name);
+        const glm::vec3 origin = start != scene.markers.end() ? start->position : glm::vec3(0.f);
+        scene.wind = {glm::normalize(glm::vec3(0.8f, 0.f, 0.6f)), 0.75f, origin, 35.6f, 29.f, 36.5f, 0.f};
+    }
     if (!timeSet) options.settings.hours = scene.sun.hour;
     return scene;
 }

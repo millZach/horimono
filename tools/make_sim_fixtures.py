@@ -35,7 +35,7 @@ CLOTH_BIND_HEM_EDGE = 1 << 0
 CLOTH_HEM_EDGE_SHIFT = 2
 
 MODEL_MAGIC = 0x48534D54  # TMSH
-COOKED_VERSION = 5
+COOKED_VERSION = 7
 
 
 def v_add(a, b):
@@ -1417,7 +1417,7 @@ def generate_outfit_cloth():
 
 
 def write_render_model(path: Path, verts, indices):
-    """Write a cooked TMSH v5 model containing the thickened cloth render mesh (solid mesh only)."""
+    """Write a cooked TMSH v7 model containing the thickened cloth render mesh (solid mesh only)."""
     def pack_mesh(vs, idxs):
         out = bytearray(struct.pack("<I", len(vs)))
         for v in vs:
@@ -1433,6 +1433,7 @@ def write_render_model(path: Path, verts, indices):
     buf.extend(struct.pack("<III", 0, 0, 0))  # textures, materials, names
     buf.extend(pack_mesh(verts, indices))     # solid
     buf.extend(pack_mesh([], []))             # masked
+    buf.extend(pack_mesh([], []))             # clear
     buf.extend(struct.pack("<II", 0, 0))      # skeleton, hulls
     path.write_bytes(buf)
 

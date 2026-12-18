@@ -12,13 +12,13 @@ namespace tatara {
 // Tuning and LOD controls for the prefactored global PD + one-sided extension-limited cloth solver (ADR 0015).
 struct ClothSimConfig {
     uint32_t substeps = 4;               // 4 close/follow, 3 mid-LOD, 2 far-LOD
-    uint32_t extensionLimitSweeps = 3;   // Unilateral contact-tangent one-sided extension sweeps per substep
-    float extensionLimit = 0.014f;       // One-sided warp/weft extension limit (+1.4% under +2% ceiling)
+    uint32_t extensionLimitSweeps = 2;   // One-sided extension-only colored sweeps per substep
+    float extensionLimit = 0.015f;       // One-sided warp/weft extension limit (+1.5% under +2% ceiling)
     float minAreaRatio = 0.55f;          // Material-frame area ratio floor (guards against >50% area loss / turnover)
     float gravity = 9.81f;               // Downward gravitational acceleration (m/s^2, along -Y)
     float damping = 1.6f;                // Active exponential velocity damping (1/s)
-    float quietDamping = 8.0f;           // Stationary settling damping (1/s, ramps after 0.05 s quiet inputs)
-    float strainDamping = 0.0f;          // Unused on hard one-sided limiter (kept for config compatibility)
+    float quietDamping = 6.0f;           // Stationary settling damping (1/s, ramps after 0.10 s quiet inputs)
+    float strainDamping = 0.05f;         // Dimensionless XPBD Rayleigh damping on extension limiter
     float hingeDamping = 0.08f;          // Dimensionless XPBD Rayleigh damping on dihedral hinges
     float windDragNormal = 0.35f;        // Normal aerodynamic pressure coefficient C_n (calibrated for pleated cylinders)
     float windDragTangent = 0.05f;       // Tangential skin-friction drag coefficient C_t
@@ -138,8 +138,8 @@ private:
     void evaluateSkinnedPose(const SimPose& pose, std::vector<glm::vec3>& outPos,
                              std::vector<glm::vec3>* outNormal) const;
     glm::vec3 simVertexNormal(uint32_t v, std::span<const glm::vec3> pos) const;
-    void solveCollideParticle(uint32_t i, float tau0, float tau1, float h, float extraMargin, bool recordContact);
-    void solveLayerProxies(uint32_t layer, float extraClearance, bool recordContact);
+    void solveCollideParticle(uint32_t i, float tau0, float tau1, float h);
+    void solveLayerProxies(uint32_t layer);
     float particleTravelBound(uint32_t i) const;
     void sampleRegionWind(const SimPose& pose, const WindField& wind);
 
@@ -181,7 +181,6 @@ private:
     std::vector<glm::vec3> posPred_;
     std::vector<glm::vec3> posPrevTick_;
     std::vector<glm::vec3> vel_;
-    std::vector<glm::vec4> contactN_; // xyz = unit outward contact normal, w = 1 if in body/layer contact
     std::vector<glm::vec3> skinnedStart_;
     std::vector<glm::vec3> skinnedEnd_;
     std::vector<glm::vec3> skinnedNormal_;
@@ -275,7 +274,7 @@ private:
     Buffer posCurrBuf_, posPredBuf_, posPrevTickBuf_, velBuf_;
     Buffer skinStartBuf_, skinEndBuf_, skinNormBuf_, faultBuf_;
     Buffer pdMetaBuf_, pdCoeffBuf_, fusedDataBuf_;
-    Buffer pdTriForceBuf_, pdWorkABuf_, pdWorkBBuf_, pdOutBuf_, contactNBuf_;
+    Buffer pdTriForceBuf_, pdWorkABuf_, pdWorkBBuf_, pdOutBuf_;
 
     // Host-visible upload buffers updated per tick / per displayed frame.
     Buffer simParamsBuf_, xferParamsBuf_;

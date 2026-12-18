@@ -118,7 +118,10 @@ bool waitForIdleGpu(tatara::Gpu& gpu, int selfPid, int maxWaitSeconds) {
 #endif
 } // namespace
 
-namespace bench { nlohmann::json runClothStripBench(Gpu& gpu, const BenchOptions& opt); }
+namespace bench {
+nlohmann::json runHairStripSuite(Gpu& gpu, const BenchOptions& opt);
+nlohmann::json runClothStripBench(Gpu& gpu, const BenchOptions& opt);
+} // namespace bench
 
 int main(int argc, char** argv) {
     std::cout << std::unitbuf;
@@ -219,6 +222,7 @@ int main(int argc, char** argv) {
         if (all || opt.only == "draw")   runSuite("strand_draw",  [&] { return bench::runStrandDrawBench(gpu, opt); });
         if (all || opt.only == "rt")     runSuite("hair_rt",      [&] { return bench::runHairRtBench(gpu, opt); });
         if (all || opt.only == "cloth")  runSuite("cloth_solve",  [&] { return bench::runClothSolveBench(gpu, opt); });
+        if (opt.only == "strip-hair")    runSuite("strip_hair",   [&] { return bench::runHairStripSuite(gpu, opt); });
         if (opt.only == "cloth_strip")   runSuite("cloth_strip",  [&] { return bench::runClothStripBench(gpu, opt); });
 
         uint64_t benchPeak = gpu.peakLocalBytes > guardBytes ? (gpu.peakLocalBytes - guardBytes) : gpu.peakLocalBytes;

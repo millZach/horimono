@@ -21,8 +21,8 @@ void skinCS(uint3 id : SV_DispatchThreadID) {
     Vertex v = input.rest;
     v.position = mul(pose, float4(v.position, 1)).xyz;
     transformBasis((float3x3)pose, v.normal, v.tangent);
-    v.normal = normalize(v.normal);
-    v.tangent.xyz = normalize(v.tangent.xyz);
+    v.normal = safeNormalize(v.normal);
+    v.tangent.xyz = safeNormalize(v.tangent.xyz - v.normal * dot(v.normal, v.tangent.xyz), orthogonal(v.normal));
     // Each thread owns one output. Save the last submitted pose before
     // overwriting it, even when several simulation steps ran this frame.
     float3 old = frame.controls.x ? vertices[input.outputVertex].position : v.position;

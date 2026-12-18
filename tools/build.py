@@ -103,13 +103,21 @@ def check_frames(build, env):
             "--script", ROOT / "tests/scripts" / f"{script}.json", "--frames", str(frames),
             "--capture", image, env=env)
         run(compare, ROOT / "tests/golden" / image.name, image, env=env)
+    for cam in ("skin", "eye", "hair", "cloth", "branch"):
+        image = out / f"materials-{cam}.png"
+        run(exe, "--scene", "materials", "--camera", cam, "--validate", "--size", "960x540",
+            "--frames", "60", "--capture", image, env=env)
+        run(compare, ROOT / "tests/golden" / image.name, image, env=env)
+    run(sys.executable, ROOT / "tools/check_invalid_numbers.py", exe, compare, build / "bin/fixtures",
+        out / "invalid-numbers", env=env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", "-j", type=int, default=4)
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--frame-check", action="store_true", help="check thirteen goldens, stability and a scale change")
+    parser.add_argument("--frame-check", action="store_true",
+                        help="check goldens (thirteen baseline plus five materials), stability and a scale change")
     parser.add_argument("--package", action="store_true", help="stage and archive the release")
     args = parser.parse_args()
     if args.jobs < 1:

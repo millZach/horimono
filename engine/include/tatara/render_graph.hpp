@@ -8,7 +8,7 @@ namespace tatara {
 // A graph name identifies one version of a resource. A read depends on
 // its unique writer, regardless of the order passes were registered in.
 enum class Access {
-    undefined, sample, storage, color, depth, copyFrom, copyTo, present,
+    undefined, sample, storage, color, depth, depthRead, copyFrom, copyTo, present,
     buffer, bufferWrite, build, query, readback, hostRead
 };
 bool writes(Access access);

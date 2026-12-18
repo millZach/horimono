@@ -181,7 +181,6 @@ struct ClothPush {
 [[vk::binding(35)]] RWStructuredBuffer<float4> pdWorkA;
 [[vk::binding(36)]] RWStructuredBuffer<float4> pdWorkB;
 [[vk::binding(37)]] RWStructuredBuffer<float4> pdOut;
-[[vk::binding(38)]] RWStructuredBuffer<float4> contactN; // xyz = outward unit contact normal, w = 1 if active body/layer contact
 
 // --- Helpers ---
 
@@ -310,9 +309,8 @@ float3 rotateBetweenAxes(float3 v, float3 fromAxis, float3 toAxis) {
     return v * c + cross(k, v) * s + k * (dot(k, v) * (1.0 - c));
 }
 
-bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, float tau0, float tau1,
-                                float margin, bool swept, out float3 outHitN) {
-    outHitN = float3(0.0, 0.0, 0.0);
+void resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, float tau0, float tau1,
+                                float margin, bool swept) {
     CapsuleState c0 = lerpCapsule(wc, tau0);
     CapsuleState c1 = lerpCapsule(wc, tau1);
 
@@ -323,7 +321,6 @@ bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, floa
         if (phi1 < -1e-6) {
             float pen = -phi1;
             p += n1 * pen;
-            outHitN = n1;
             float3 dxCap = lerp(c1.a - c0.a, c1.b - c0.b, sHat1);
             float3 dpRel = (p - x0) - dxCap;
             float3 tang = dpRel - dot(dpRel, n1) * n1;
@@ -335,11 +332,10 @@ bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, floa
                 float phiPost, sPost;
                 float3 nPost, axPost;
                 evalTaperedCapsuleSDF(p, c1, margin, phiPost, sPost, nPost, axPost);
-                if (phiPost < -1e-6) { p += nPost * (-phiPost); outHitN = nPost; }
+                if (phiPost < -1e-6) p += nPost * (-phiPost);
             }
-            return true;
         }
-        return false;
+        return;
     }
 
     float3 dp = p - x0;
@@ -357,7 +353,6 @@ bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, floa
         if (phi1 < -1e-6) {
             float pen = -phi1;
             p += n1 * pen;
-            outHitN = n1;
             float3 dpRel = p - x0;
             float3 tang = dpRel - dot(dpRel, n1) * n1;
             float tLen = length(tang);
@@ -367,18 +362,17 @@ bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, floa
                 float phiPost, sPost;
                 float3 nPost, axPost;
                 evalTaperedCapsuleSDF(p, c1, margin, phiPost, sPost, nPost, axPost);
-                if (phiPost < -1e-6) { p += nPost * (-phiPost); outHitN = nPost; }
+                if (phiPost < -1e-6) p += nPost * (-phiPost);
             }
-            return true;
         }
-        return false;
+        return;
     }
 
     float phi0, sHat0;
     float3 n0, ax0;
     evalTaperedCapsuleSDF(x0, c0, margin, phi0, sHat0, n0, ax0);
     // Single-test Lipschitz early-out (prunes >95% of particle-capsule pairs).
-    if (phi0 > Lmax) return false;
+    if (phi0 > Lmax) return;
 
     bool hit = false;
     float uToi = 0.0;
@@ -394,7 +388,7 @@ bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, floa
         float3 n1, ax1;
         evalTaperedCapsuleSDF(p, c1, margin, phi1, sHat1, n1, ax1);
         // Necessary condition for any zero crossing in [0, 1]: phi0 + phi1 <= Lmax.
-        if (phi1 > 0.0 && (phi0 + phi1) > Lmax) return false;
+        if (phi1 > 0.0 && (phi0 + phi1) > Lmax) return;
 
         float uLo = clamp(phi0 / Lmax, 0.0, 1.0);
         float uHi = (phi1 <= 0.0) ? 1.0 : clamp(1.0 - phi1 / Lmax, uLo, 1.0);
@@ -463,7 +457,7 @@ bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, floa
         }
     }
 
-    if (!hit) return false;
+    if (!hit) return;
 
     // Transport entry-side outward normal from C(uToi) to C(1) and project onto exact entry-side supporting hyperplane.
     float3 ab1 = c1.b - c1.a;
@@ -476,12 +470,9 @@ bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, floa
 
     float signedH = dot(p - center1, nEntry);
     float pen = 0.0;
-    bool moved = false;
     if (signedH < target) {
         pen = target - signedH;
         p += nEntry * pen;
-        outHitN = nEntry;
-        moved = true;
     }
 
     // Apply relative position-level Coulomb tangential friction against the moving capsule contact station.
@@ -502,10 +493,7 @@ bool resolveSweptTaperedCapsule(inout float3 p, float3 x0, WorldCapsule wc, floa
     evalTaperedCapsuleSDF(p, c1, margin, phiEnd, sEnd, nEnd, axEnd);
     if (phiEnd < -1e-6) {
         p += nEnd * (-phiEnd);
-        outHitN = nEnd;
-        moved = true;
     }
-    return moved;
 }
 
 // --- Closest Point on Triangle (Voronoi regions) ---
@@ -881,11 +869,11 @@ void clothPdBackCS(uint3 id : SV_DispatchThreadID) {
 }
 
 // ============================================================================
-// 3. Unilateral Contact-Tangent One-Sided Extension Limiter + Capped Anti-Collapse Guard
-//    (Acts on warp/weft extension > 1+extensionLimit only; NEVER pulls contacting verts into body/layer!)
+// 3. One-Sided Extension-Only Membrane Limiter + Anti-Collapse Area Guard
+//    (Acts on warp/weft extension > 1+extensionLimit only -> zero compression buckling lock!)
 // ============================================================================
 void solveOneSidedExtensionLimit(ClothTriangle tri, inout float4 p0, inout float4 p1, inout float4 p2,
-                                 float4 cn0, float4 cn1, float4 cn2, float extLim, float minArea) {
+                                 float3 x0, float3 x1, float3 x2, float extLim, float minArea, float gamma) {
     float w0 = p0.w, w1 = p1.w, w2 = p2.w;
     if (w0 + w1 + w2 <= 0.0) return;
 
@@ -904,19 +892,15 @@ void solveOneSidedExtensionLimit(ClothTriangle tri, inout float4 p0, inout float
         if (len1 > maxLen) {
             float3 a1 = f1 / len1;
             float C = len1 - maxLen;
-            float3 g0 = q00 * a1, g1 = q10 * a1, g2 = q20 * a1;
-            float wFull = w0 * q00 * q00 + w1 * q10 * q10 + w2 * q20 * q20;
-            // Unilateral exterior half-space projection: dp = -w*(C/denom)*g; prevent dot(dp, n) < 0 <=> dot(g, n) > 0.
-            if (cn0.w > 0.5) { float gn = dot(g0, cn0.xyz); if (gn > 0.0) g0 -= gn * cn0.xyz; }
-            if (cn1.w > 0.5) { float gn = dot(g1, cn1.xyz); if (gn > 0.0) g1 -= gn * cn1.xyz; }
-            if (cn2.w > 0.5) { float gn = dot(g2, cn2.xyz); if (gn > 0.0) g2 -= gn * cn2.xyz; }
-            float wProj = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2);
-            float denom = max(wProj, 0.25 * wFull);
-            if (denom > 1e-8 && wProj > 1e-10) {
-                float dl = -C / denom;
-                p0.xyz += (w0 * dl) * g0;
-                p1.xyz += (w1 * dl) * g1;
-                p2.xyz += (w2 * dl) * g2;
+            float3 df1 = q00 * (p0.xyz - x0) + q10 * (p1.xyz - x1) + q20 * (p2.xyz - x2);
+            float velTerm = max(0.0, dot(a1, df1));
+            float wSum = w0 * q00 * q00 + w1 * q10 * q10 + w2 * q20 * q20;
+            float denom = (1.0 + gamma) * wSum;
+            if (denom > 1e-8) {
+                float dl = (-C - gamma * velTerm) / denom;
+                p0.xyz += (w0 * q00 * dl) * a1;
+                p1.xyz += (w1 * q10 * dl) * a1;
+                p2.xyz += (w2 * q20 * dl) * a1;
             }
         }
     }
@@ -927,22 +911,19 @@ void solveOneSidedExtensionLimit(ClothTriangle tri, inout float4 p0, inout float
         if (len2 > maxLen) {
             float3 a2 = f2 / len2;
             float C = len2 - maxLen;
-            float3 g0 = q01 * a2, g1 = q11 * a2, g2 = q21 * a2;
-            float wFull = w0 * q01 * q01 + w1 * q11 * q11 + w2 * q21 * q21;
-            if (cn0.w > 0.5) { float gn = dot(g0, cn0.xyz); if (gn > 0.0) g0 -= gn * cn0.xyz; }
-            if (cn1.w > 0.5) { float gn = dot(g1, cn1.xyz); if (gn > 0.0) g1 -= gn * cn1.xyz; }
-            if (cn2.w > 0.5) { float gn = dot(g2, cn2.xyz); if (gn > 0.0) g2 -= gn * cn2.xyz; }
-            float wProj = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2);
-            float denom = max(wProj, 0.25 * wFull);
-            if (denom > 1e-8 && wProj > 1e-10) {
-                float dl = -C / denom;
-                p0.xyz += (w0 * dl) * g0;
-                p1.xyz += (w1 * dl) * g1;
-                p2.xyz += (w2 * dl) * g2;
+            float3 df2 = q01 * (p0.xyz - x0) + q11 * (p1.xyz - x1) + q21 * (p2.xyz - x2);
+            float velTerm = max(0.0, dot(a2, df2));
+            float wSum = w0 * q01 * q01 + w1 * q11 * q11 + w2 * q21 * q21;
+            float denom = (1.0 + gamma) * wSum;
+            if (denom > 1e-8) {
+                float dl = (-C - gamma * velTerm) / denom;
+                p0.xyz += (w0 * q01 * dl) * a2;
+                p1.xyz += (w1 * q11 * dl) * a2;
+                p2.xyz += (w2 * q21 * dl) * a2;
             }
         }
     }
-    // 3. Smooth step-capped anti-collapse area guard (only when ||f1 x f2|| < minArea)
+    // 3. Anti-collapse material-frame area guard (only when ||f1 x f2|| < minArea)
     if (minArea > 0.0) {
         float3 f1 = q00 * p0.xyz + q10 * p1.xyz + q20 * p2.xyz;
         float3 f2 = q01 * p0.xyz + q11 * p1.xyz + q21 * p2.xyz;
@@ -955,19 +936,12 @@ void solveOneSidedExtensionLimit(ClothTriangle tri, inout float4 p0, inout float
             float3 g0 = q00 * df1 + q01 * df2;
             float3 g1 = q10 * df1 + q11 * df2;
             float3 g2 = q20 * df1 + q21 * df2;
-            // dp = +w * dl * g with dl > 0; prevent dot(dp, n) < 0 <=> dot(g, n) < 0.
-            if (cn0.w > 0.5) { float gn = dot(g0, cn0.xyz); if (gn < 0.0) g0 -= gn * cn0.xyz; }
-            if (cn1.w > 0.5) { float gn = dot(g1, cn1.xyz); if (gn < 0.0) g1 -= gn * cn1.xyz; }
-            if (cn2.w > 0.5) { float gn = dot(g2, cn2.xyz); if (gn < 0.0) g2 -= gn * cn2.xyz; }
             float wSum = w0 * dot(g0, g0) + w1 * dot(g1, g1) + w2 * dot(g2, g2);
             if (wSum > 1e-8) {
-                float dl = 0.5 * (minArea - areaR) / (wSum + 1e-3);
-                float3 d0 = (w0 * dl) * g0, d1 = (w1 * dl) * g1, d2 = (w2 * dl) * g2;
-                float mStep = max(length(d0), max(length(d1), length(d2)));
-                float cap = mStep > 0.005 ? (0.005 / mStep) : 1.0;
-                p0.xyz += d0 * cap;
-                p1.xyz += d1 * cap;
-                p2.xyz += d2 * cap;
+                float dl = (minArea - areaR) / wSum;
+                p0.xyz += (w0 * dl) * g0;
+                p1.xyz += (w1 * dl) * g1;
+                p2.xyz += (w2 * dl) * g2;
             }
         }
     }
@@ -985,15 +959,15 @@ void clothStrainCS(uint3 id : SV_DispatchThreadID) {
     float4 p1 = posPred[tri.i1];
     float4 p2 = posPred[tri.i2];
     solveOneSidedExtensionLimit(tri, p0, p1, p2,
-                                contactN[tri.i0], contactN[tri.i1], contactN[tri.i2],
-                                sp.extensionLimit, sp.minAreaRatio);
+                                posCurr[tri.i0].xyz, posCurr[tri.i1].xyz, posCurr[tri.i2].xyz,
+                                sp.extensionLimit, sp.minAreaRatio, sp.strainDamping);
     posPred[tri.i0] = p0;
     posPred[tri.i1] = p1;
     posPred[tri.i2] = p2;
 }
 
 groupshared float4 gsTriPred[384];
-groupshared float4 gsTriContact[384];
+groupshared float3 gsTriCurr[384];
 
 [numthreads(64, 1, 1)]
 void clothStrainFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -1010,7 +984,7 @@ void clothStrainFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     for (uint v = gtid.x; v < vertCount; v += 64u) {
         uint gv = fusedDataBuf[vertOff + v];
         gsTriPred[v] = posPred[gv];
-        gsTriContact[v] = contactN[gv];
+        gsTriCurr[v] = posCurr[gv].xyz;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -1030,8 +1004,8 @@ void clothStrainFusedCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float4 pp1 = gsTriPred[l1];
             float4 pp2 = gsTriPred[l2];
             solveOneSidedExtensionLimit(tri, pp0, pp1, pp2,
-                                        gsTriContact[l0], gsTriContact[l1], gsTriContact[l2],
-                                        sp.extensionLimit, sp.minAreaRatio);
+                                        gsTriCurr[l0], gsTriCurr[l1], gsTriCurr[l2],
+                                        sp.extensionLimit, sp.minAreaRatio, sp.strainDamping);
             gsTriPred[l0] = pp0;
             gsTriPred[l1] = pp1;
             gsTriPred[l2] = pp2;
@@ -1095,18 +1069,18 @@ void solveOneSignedHinge(ClothHinge hng, inout float4 pa, inout float4 pb, inout
         pd.xyz += (pd.w * dl) * gd;
     }
 
-    // Smooth unilateral sign floor ONLY for pressed knife pleats (skips 2nd eval on 86% non-crease hinges; no explosive PI-0.18 snap).
-    if ((hng.flags & HINGE_UNILATERAL_FOLD) != 0u && abs(hng.restAngle) > 0.05) {
-        if (evalSignedHinge(hng, pa.xyz, pb.xyz, pc_v.xyz, pd.xyz, ga, gb, gc, gd, phi, C)) {
-            float wUni = pa.w * dot(ga, ga) + pb.w * dot(gb, gb) + pc_v.w * dot(gc, gc) + pd.w * dot(gd, gd);
-            if (wUni > 1e-8) {
+    // Gentle unilateral sign floor for pressed knife pleats (prevents mountain<->valley flips without locking deep-squat opening).
+    if (evalSignedHinge(hng, pa.xyz, pb.xyz, pc_v.xyz, pd.xyz, ga, gb, gc, gd, phi, C)) {
+        float wUni = pa.w * dot(ga, ga) + pb.w * dot(gb, gb) + pc_v.w * dot(gc, gc) + pd.w * dot(gd, gd);
+        if (wUni > 1e-8) {
+            float targetC = 0.0;
+            bool clamped = false;
+            if ((hng.flags & HINGE_UNILATERAL_FOLD) != 0u && abs(hng.restAngle) > 0.05) {
                 float sgn = hng.restAngle >= 0.0 ? 1.0 : -1.0;
                 float absRest = abs(hng.restAngle);
-                float minFold = 0.15 * absRest;
-                float maxFold = min(PI - 0.25, absRest + 0.85);
+                float minFold = 0.08 * absRest;
+                float maxFold = min(PI - 0.18, absRest + 0.90);
                 float signedPhi = sgn * phi;
-                float targetC = 0.0;
-                bool clamped = false;
                 if (signedPhi < minFold) {
                     targetC = phi - sgn * minFold;
                     clamped = true;
@@ -1114,13 +1088,17 @@ void solveOneSignedHinge(ClothHinge hng, inout float4 pa, inout float4 pb, inout
                     targetC = phi - sgn * maxFold;
                     clamped = true;
                 }
-                if (clamped) {
-                    float dl = -0.65 * targetC / (wUni + 1e-4);
-                    pa.xyz += (pa.w * dl) * ga;
-                    pb.xyz += (pb.w * dl) * gb;
-                    pc_v.xyz += (pc_v.w * dl) * gc;
-                    pd.xyz += (pd.w * dl) * gd;
-                }
+            } else if (abs(phi) > PI - 0.18) {
+                float sgn = phi >= 0.0 ? 1.0 : -1.0;
+                targetC = phi - sgn * (PI - 0.18);
+                clamped = true;
+            }
+            if (clamped) {
+                float dl = -targetC / wUni;
+                pa.xyz += (pa.w * dl) * ga;
+                pb.xyz += (pb.w * dl) * gb;
+                pc_v.xyz += (pc_v.w * dl) * gc;
+                pd.xyz += (pd.w * dl) * gd;
             }
         }
     }
@@ -1224,25 +1202,18 @@ void clothCollideCS(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
     uint i = id.x;
     if (i >= sp.particleCount) return;
 
-    uint modeFlags = pc.tickSlot >> 16u;
-    bool applyTether = (modeFlags & 1u) != 0u;
-    bool recordContact = (modeFlags & 2u) != 0u;
-    bool cushion = (modeFlags & 6u) != 0u;
-
     ClothParticle pt = particles[i];
     float4 p = posPred[i];
-    if (p.w <= 0.0) {
-        if (recordContact) contactN[i] = float4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
+    if (p.w <= 0.0) return;
 
     float tau0 = float(pc.substep) / float(max(1u, sp.substeps));
     float tau1 = float(pc.substep + 1u) / float(max(1u, sp.substeps));
     float3 xOld = posCurr[i].xyz;
     float3 sRef = lerp(skinnedStart[i].xyz, skinnedEnd[i].xyz, tau1);
 
-    // 1. Max-distance tether & backstop sphere.
-    if (applyTether) {
+    // 1. Max-distance tether & backstop sphere (on post-strain pass).
+    bool postPass = (pc.tickSlot >> 16u) != 0u;
+    if (postPass) {
         if (pt.maxDistance > 0.0) {
             float3 off = p.xyz - sRef;
             float d = length(off);
@@ -1259,22 +1230,13 @@ void clothCollideCS(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
         }
     }
 
-    // 2. Swept linearly tapered body capsules + layer clearance floor (+0.3 mm cushion on pre/mid pass).
+    // 2. Swept linearly tapered body capsules + layer clearance floor.
     bool swept = (sp.flags & SIM_FLAG_SWEPT) != 0u;
-    float margin = pt.thickness + sp.collisionMargin + float(pt.layer) * 0.004 + (cushion ? 0.0003 : 0.0);
-    float3 nSum = float3(0.0, 0.0, 0.0);
-    bool anyHit = false;
+    float margin = pt.thickness + sp.collisionMargin + float(pt.layer) * 0.004;
     for (uint ci = 0u; ci < capCount; ++ci) {
-        float3 hitN;
-        if (resolveSweptTaperedCapsule(p.xyz, xOld, gsCaps[ci], tau0, tau1, margin, swept, hitN)) {
-            nSum += hitN;
-            anyHit = true;
-        }
+        resolveSweptTaperedCapsule(p.xyz, xOld, gsCaps[ci], tau0, tau1, margin, swept);
     }
 
-    if (recordContact) {
-        contactN[i] = anyHit ? float4(safeNormalize(nSum, float3(0.0, 1.0, 0.0)), 1.0) : float4(0.0, 0.0, 0.0, 0.0);
-    }
     posPred[i] = p;
 }
 
@@ -1304,10 +1266,6 @@ void clothProxyCS(uint3 id : SV_DispatchThreadID) {
     float4 p = posPred[pIdx];
     if (p.w <= 0.0) return;
     float3 xOld = posCurr[pIdx].xyz;
-    bool recordContact = ((pc.tickSlot >> 16u) & 2u) != 0u;
-    float extraClear = recordContact ? 0.0003 : 0.0;
-    float4 cn = recordContact ? contactN[pIdx] : float4(0.0, 0.0, 0.0, 0.0);
-    bool layerHit = false;
 
     for (uint k = 0u; k < span.y; ++k) {
         uint cIdx = span.x + k;
@@ -1391,15 +1349,9 @@ void clothProxyCS(uint3 id : SV_DispatchThreadID) {
         float3 delta = p.xyz - q;
         float dSigned = dot(delta, nPseudo);
         float dLat = length(delta - dSigned * nPseudo);
-        float targetClear = contact.clearance + extraClear;
-        if (dSigned < targetClear && dSigned > -0.08 && (!onOpenBoundary || dLat < 0.025)) {
-            float pen = targetClear - dSigned;
+        if (dSigned < contact.clearance && dSigned > -0.08 && (!onOpenBoundary || dLat < 0.025)) {
+            float pen = contact.clearance - dSigned;
             p.xyz += nPseudo * pen;
-            if (recordContact) {
-                cn.xyz = (cn.w > 0.5 || layerHit) ? safeNormalize(cn.xyz + nPseudo, nPseudo) : nPseudo;
-                cn.w = 1.0;
-                layerHit = true;
-            }
 
             // Gentle one-way relative cloth friction along inner triangle motion.
             float3 qPrev = b0 * posCurr[curTri.i0].xyz + b1 * posCurr[curTri.i1].xyz + b2 * posCurr[curTri.i2].xyz;
@@ -1413,7 +1365,6 @@ void clothProxyCS(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    if (recordContact && layerHit) contactN[pIdx] = cn;
     posPred[pIdx] = p;
 }
 
@@ -1460,11 +1411,6 @@ void clothIntegrateCS(uint3 id : SV_DispatchThreadID) {
     }
 
     float3 vNew = (p.xyz - xOld) / sp.h;
-    float4 cn = contactN[i];
-    if (cn.w > 0.5) {
-        float vn = dot(vNew, cn.xyz);
-        if (vn < 0.0) vNew -= vn * cn.xyz;
-    }
     float vLen = length(vNew);
     if (vLen > sp.maxSpeed) {
         vNew *= (sp.maxSpeed / vLen);

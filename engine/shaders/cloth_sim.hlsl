@@ -740,8 +740,10 @@ void clothPdRhsCS(uint3 id : SV_DispatchThreadID) {
     pdWorkA[f] = float4(acc, 0.0);
 }
 
+groupshared float3 gsPdWork[224];
+
 [numthreads(64, 1, 1)]
-void clothPdFwdCS(uint3 id : SV_DispatchThreadID) {
+void clothPdFwdCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint slot = pc.tickSlot & 3u;
     ClothSimParams sp = simParamsBuf[slot];
     if ((sp.flags & SIM_FLAG_FORCE_RESET) != 0u || faultBuf[2] != 0u) return;
@@ -751,41 +753,51 @@ void clothPdFwdCS(uint3 id : SV_DispatchThreadID) {
     uint offLevelMeta = pdMetaBuf[3];
     uint offBlocks = pdMetaBuf[4];
     uint offBlockVerts = pdMetaBuf[5];
-    uint offFwdRows = pdMetaBuf[6];
+    uint offBackTiles = pdMetaBuf[6];
     uint offRetained = pdMetaBuf[7];
     uint offGather = pdMetaBuf[8];
 
-    uint lBase = offLevelMeta + levelIdx * 6u;
-    uint fwdRowFirst = pdMetaBuf[lBase + 1u];
-    uint fwdRowCount = pdMetaBuf[lBase + 2u];
-    uint retainedFirst = pdMetaBuf[lBase + 3u];
-    uint retainedCount = pdMetaBuf[lBase + 4u];
-    uint isTopCore = pdMetaBuf[lBase + 5u];
+    uint lBase = offLevelMeta + levelIdx * 8u;
+    uint backTileFirst = pdMetaBuf[lBase + 2u];
+    uint backTileCount = pdMetaBuf[lBase + 3u];
+    uint retainedFirst = pdMetaBuf[lBase + 4u];
+    uint retainedCount = pdMetaBuf[lBase + 5u];
+    uint isTopCore = pdMetaBuf[lBase + 6u];
 
-    uint tid = id.x;
-    if (tid >= fwdRowCount + retainedCount) return;
     bool inWorkA = (levelIdx & 1u) == 0u;
 
-    if (tid < fwdRowCount) {
-        uint rowPair = offFwdRows + (fwdRowFirst + tid) * 2u;
-        uint blockIdx = pdMetaBuf[rowPair + 0u];
-        uint r = pdMetaBuf[rowPair + 1u];
+    if (gid.x < backTileCount) {
+        uint tilePair = offBackTiles + (backTileFirst + gid.x) * 2u;
+        uint blockIdx = pdMetaBuf[tilePair + 0u];
+        uint rowStart = pdMetaBuf[tilePair + 1u];
 
         uint bBase = offBlocks + blockIdx * 6u;
         uint nb = pdMetaBuf[bBase + 0u];
         uint vertOff = pdMetaBuf[bBase + 2u];
         uint qOff = pdMetaBuf[bBase + 4u];
 
-        uint u = pdMetaBuf[offBlockVerts + vertOff + r];
-        float3 acc = float3(0.0, 0.0, 0.0);
-        for (uint c = 0u; c < nb; ++c) {
-            uint rr = max(r, c);
-            uint cc = min(r, c);
-            float qrc = pdCoeffBuf[qOff + ((rr * (rr + 1u)) >> 1u) + cc];
-            uint vc = pdMetaBuf[offBlockVerts + vertOff + c];
-            float3 bv = inWorkA ? pdWorkA[vc].xyz : pdWorkB[vc].xyz;
-            acc += qrc * bv;
+        for (uint c = gtid.x; c < nb; c += 64u) {
+            uint u = pdMetaBuf[offBlockVerts + vertOff + c];
+            gsPdWork[c] = inWorkA ? pdWorkA[u].xyz : pdWorkB[u].xyz;
         }
+        GroupMemoryBarrierWithGroupSync();
+
+        uint r = rowStart + gtid.x;
+        if (r >= nb) return;
+
+        float3 acc = float3(0.0, 0.0, 0.0);
+        // Lower triangle + diagonal (c <= r): colBase + r is 100% unit-stride coalesced across adjacent threads r!
+        for (uint c = 0u; c <= r; ++c) {
+            uint colBase = qOff + ((c * (2u * nb - c - 1u)) >> 1u);
+            acc += pdCoeffBuf[colBase + r] * gsPdWork[c];
+        }
+        // Strict upper triangle (c > r): Q[r, c] == Q[c, r] = colBase(r) + c (sequential along c!)
+        uint rColBase = qOff + ((r * (2u * nb - r - 1u)) >> 1u);
+        for (uint c = r + 1u; c < nb; ++c) {
+            acc += pdCoeffBuf[rColBase + c] * gsPdWork[c];
+        }
+
+        uint u = pdMetaBuf[offBlockVerts + vertOff + r];
         pdOut[u] = float4(acc, 0.0);
         if (isTopCore != 0u) {
             uint pi = pdMetaBuf[offFreeToP + u];
@@ -794,39 +806,58 @@ void clothPdFwdCS(uint3 id : SV_DispatchThreadID) {
             posPred[pi] = pp;
         }
     } else {
-        uint ri = tid - fwdRowCount;
-        uint rBase = offRetained + (retainedFirst + ri) * 3u;
-        uint j = pdMetaBuf[rBase + 0u];
-        uint gFirst = pdMetaBuf[rBase + 1u];
-        uint gCount = pdMetaBuf[rBase + 2u];
+        // 2 retained vertices per 64-thread workgroup (32 threads per retained vertex, coalesced T_col reads).
+        uint halfIdx = gtid.x >> 5u;
+        uint lane = gtid.x & 31u;
+        uint ri = (gid.x - backTileCount) * 2u + halfIdx;
+        float3 sub = float3(0.0, 0.0, 0.0);
+        uint j = 0u;
+        if (ri < retainedCount) {
+            uint rBase = offRetained + (retainedFirst + ri) * 3u;
+            j = pdMetaBuf[rBase + 0u];
+            uint gFirst = pdMetaBuf[rBase + 1u];
+            uint gCount = pdMetaBuf[rBase + 2u];
+            for (uint g = 0u; g < gCount; ++g) {
+                uint gPair = offGather + (gFirst + g) * 2u;
+                uint blockIdx = pdMetaBuf[gPair + 0u];
+                uint col = pdMetaBuf[gPair + 1u];
 
-        float3 acc = inWorkA ? pdWorkA[j].xyz : pdWorkB[j].xyz;
-        for (uint g = 0u; g < gCount; ++g) {
-            uint gPair = offGather + (gFirst + g) * 2u;
-            uint blockIdx = pdMetaBuf[gPair + 0u];
-            uint col = pdMetaBuf[gPair + 1u];
+                uint bBase = offBlocks + blockIdx * 6u;
+                uint nb = pdMetaBuf[bBase + 0u];
+                uint vertOff = pdMetaBuf[bBase + 2u];
+                uint tOff = pdMetaBuf[bBase + 5u];
+                uint colOff = tOff + col * nb;
 
-            uint bBase = offBlocks + blockIdx * 6u;
-            uint nb = pdMetaBuf[bBase + 0u];
-            uint nn = pdMetaBuf[bBase + 1u];
-            uint vertOff = pdMetaBuf[bBase + 2u];
-            uint tOff = pdMetaBuf[bBase + 5u];
-
-            float3 sub = float3(0.0, 0.0, 0.0);
-            for (uint r = 0u; r < nb; ++r) {
-                uint vr = pdMetaBuf[offBlockVerts + vertOff + r];
-                float3 bv = inWorkA ? pdWorkA[vr].xyz : pdWorkB[vr].xyz;
-                sub += pdCoeffBuf[tOff + r * nn + col] * bv;
+                for (uint r = lane; r < nb; r += 32u) {
+                    uint vr = pdMetaBuf[offBlockVerts + vertOff + r];
+                    float3 bv = inWorkA ? pdWorkA[vr].xyz : pdWorkB[vr].xyz;
+                    sub += pdCoeffBuf[colOff + r] * bv;
+                }
             }
-            acc -= sub;
         }
-        if (inWorkA) pdWorkB[j] = float4(acc, 0.0);
-        else pdWorkA[j] = float4(acc, 0.0);
+        gsPdWork[gtid.x] = sub;
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 16u) gsPdWork[gtid.x] += gsPdWork[gtid.x + 16u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 8u) gsPdWork[gtid.x] += gsPdWork[gtid.x + 8u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 4u) gsPdWork[gtid.x] += gsPdWork[gtid.x + 4u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 2u) gsPdWork[gtid.x] += gsPdWork[gtid.x + 2u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == 0u && ri < retainedCount) {
+            float3 subSum = gsPdWork[gtid.x] + gsPdWork[gtid.x + 1u];
+            float3 acc = (inWorkA ? pdWorkA[j].xyz : pdWorkB[j].xyz) - subSum;
+            if (inWorkA) pdWorkB[j] = float4(acc, 0.0);
+            else pdWorkA[j] = float4(acc, 0.0);
+        }
     }
 }
 
+groupshared float3 gsPdNbr[256];
+
 [numthreads(64, 1, 1)]
-void clothPdBackCS(uint3 id : SV_DispatchThreadID) {
+void clothPdBackCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint slot = pc.tickSlot & 3u;
     ClothSimParams sp = simParamsBuf[slot];
     if ((sp.flags & SIM_FLAG_FORCE_RESET) != 0u || faultBuf[2] != 0u) return;
@@ -836,36 +867,52 @@ void clothPdBackCS(uint3 id : SV_DispatchThreadID) {
     uint offLevelMeta = pdMetaBuf[3];
     uint offBlocks = pdMetaBuf[4];
     uint offBlockVerts = pdMetaBuf[5];
-    uint offFwdRows = pdMetaBuf[6];
+    uint offBackTiles = pdMetaBuf[6];
 
-    uint lBase = offLevelMeta + levelIdx * 6u;
-    uint fwdRowFirst = pdMetaBuf[lBase + 1u];
-    uint fwdRowCount = pdMetaBuf[lBase + 2u];
+    uint lBase = offLevelMeta + levelIdx * 8u;
+    uint backTileFirst = pdMetaBuf[lBase + 2u];
+    uint backTileCount = pdMetaBuf[lBase + 3u];
+    if (gid.x >= backTileCount) return;
 
-    uint tid = id.x;
-    if (tid >= fwdRowCount) return;
-
-    uint rowPair = offFwdRows + (fwdRowFirst + tid) * 2u;
-    uint blockIdx = pdMetaBuf[rowPair + 0u];
-    uint r = pdMetaBuf[rowPair + 1u];
+    uint tilePair = offBackTiles + (backTileFirst + gid.x) * 2u;
+    uint blockIdx = pdMetaBuf[tilePair + 0u];
+    uint rowStart = pdMetaBuf[tilePair + 1u];
 
     uint bBase = offBlocks + blockIdx * 6u;
+    uint nb = pdMetaBuf[bBase + 0u];
     uint nn = pdMetaBuf[bBase + 1u];
     uint vertOff = pdMetaBuf[bBase + 2u];
     uint nbrOff = pdMetaBuf[bBase + 3u];
     uint tOff = pdMetaBuf[bBase + 5u];
 
-    uint u = pdMetaBuf[offBlockVerts + vertOff + r];
-    float3 val = pdOut[u].xyz;
-    for (uint c = 0u; c < nn; ++c) {
-        uint vn = pdMetaBuf[offBlockVerts + nbrOff + c];
-        val -= pdCoeffBuf[tOff + r * nn + c] * pdOut[vn].xyz;
+    uint r = rowStart + gtid.x;
+    bool activeRow = (r < nb);
+    uint u = activeRow ? pdMetaBuf[offBlockVerts + vertOff + r] : 0u;
+    float3 val = activeRow ? pdOut[u].xyz : float3(0.0, 0.0, 0.0);
+
+    for (uint cBase = 0u; cBase < nn; cBase += 256u) {
+        uint chunk = min(256u, nn - cBase);
+        for (uint k = gtid.x; k < chunk; k += 64u) {
+            uint vn = pdMetaBuf[offBlockVerts + nbrOff + cBase + k];
+            gsPdNbr[k] = pdOut[vn].xyz;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (activeRow) {
+            uint baseT = tOff + cBase * nb + r;
+            for (uint k = 0u; k < chunk; ++k) {
+                val -= pdCoeffBuf[baseT + k * nb] * gsPdNbr[k];
+            }
+        }
+        if (cBase + 256u < nn) GroupMemoryBarrierWithGroupSync();
     }
-    pdOut[u] = float4(val, 0.0);
-    uint pi = pdMetaBuf[offFreeToP + u];
-    float4 pp = posPred[pi];
-    pp.xyz += val;
-    posPred[pi] = pp;
+
+    if (activeRow) {
+        pdOut[u] = float4(val, 0.0);
+        uint pi = pdMetaBuf[offFreeToP + u];
+        float4 pp = posPred[pi];
+        pp.xyz += val;
+        posPred[pi] = pp;
+    }
 }
 
 // ============================================================================

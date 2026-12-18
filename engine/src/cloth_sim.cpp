@@ -552,10 +552,18 @@ void computeBarrier(VkCommandBuffer cmd,
 }
 
 void writeTimer(VkCommandBuffer cmd, const ClothGpuTimers* timers, uint32_t offset) {
-    if (!timers || !timers->pool) return;
+    if (!timers || !timers->pool || timers->dispatchLabels) return;
     const uint32_t idx = timers->firstQuery + offset;
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, timers->pool, idx);
     if (timers->writtenMask && idx < 64u) *timers->writtenMask |= (1ULL << idx);
+}
+
+void writeDispatchTimer(VkCommandBuffer cmd, const ClothGpuTimers* timers, const std::string& label,
+                        VkPipelineStageFlags2 stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) {
+    if (!timers || !timers->pool || !timers->dispatchLabels || !timers->nextQuery) return;
+    const uint32_t idx = timers->firstQuery + (*timers->nextQuery)++;
+    vkCmdWriteTimestamp2(cmd, stage, timers->pool, idx);
+    if (!label.empty()) timers->dispatchLabels->push_back(label);
 }
 
 bool choleskyInvertDouble(const std::vector<double>& A, size_t n, std::vector<double>& invOut) {
@@ -599,8 +607,9 @@ struct PackedPdFactor {
     uint32_t numLevels{};
     std::vector<uint32_t> meta;
     std::vector<float> coeff;
-    std::vector<uint32_t> levelFwdCounts;
-    std::vector<uint32_t> levelIntCounts;
+    std::vector<uint32_t> levelFwdGroups;
+    std::vector<uint32_t> levelBackGroups;
+    std::vector<ClothGpuPdLevelStats> levelStats;
 };
 
 PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
@@ -709,16 +718,17 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
         uint32_t nb{}, nn{}, vertOff{}, nbrOff{}, qOff{}, tOff{};
     };
     struct TmpLevel {
-        uint32_t blockFirst{}, fwdRowFirst{}, fwdRowCount{}, retainedFirst{}, retainedCount{}, isTopCore{};
+        uint32_t blockFirst{}, blockCount{}, backTileFirst{}, backTileCount{};
+        uint32_t retainedFirst{}, retainedCount{}, isTopCore{}, fwdRowCount{};
     };
 
     const std::array<int, 2> strides{4, 3};
-    constexpr size_t kMaxBlock = 220u;
+    constexpr size_t kMaxBlock = 220u; // Fits inside 7 * 32 = 224 rows/WG in clothPdFwdCS
     std::vector<bool> live(N, true);
     std::vector<TmpLevel> levels;
     std::vector<TmpBlock> blocks;
     std::vector<uint32_t> blockVerts;
-    std::vector<uint32_t> fwdRows;
+    std::vector<uint32_t> backTiles;
     std::vector<uint32_t> retained;
     std::vector<uint32_t> gather;
     std::vector<float> coeffs;
@@ -784,7 +794,8 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
 
         TmpLevel tl{};
         tl.blockFirst = static_cast<uint32_t>(blocks.size());
-        tl.fwdRowFirst = static_cast<uint32_t>(fwdRows.size() / 2u);
+        tl.blockCount = static_cast<uint32_t>(levelBlocks.size());
+        tl.backTileFirst = static_cast<uint32_t>(backTiles.size() / 2u);
         tl.retainedFirst = static_cast<uint32_t>(retained.size() / 3u);
 
         std::vector<int32_t> blkOf(N, -1);
@@ -852,17 +863,22 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
             blockVerts.insert(blockVerts.end(), b.begin(), b.end());
             tb.nbrOff = static_cast<uint32_t>(blockVerts.size());
             blockVerts.insert(blockVerts.end(), nbrs.begin(), nbrs.end());
+            // Pack Q lower-triangular column-major: col c stores Q[r, c] for r = c..nb-1 contiguously (0 extra bytes).
             tb.qOff = static_cast<uint32_t>(coeffs.size());
-            for (size_t r = 0; r < nb; ++r) {
-                for (size_t c = 0; c <= r; ++c) coeffs.push_back(static_cast<float>(Q[r * nb + c]));
+            for (size_t c = 0; c < nb; ++c) {
+                for (size_t r = c; r < nb; ++r) coeffs.push_back(static_cast<float>(Q[r * nb + c]));
             }
+            // Pack T column-major: col c stores T[r, c] for r = 0..nb-1 contiguously (0 extra bytes).
             tb.tOff = static_cast<uint32_t>(coeffs.size());
-            for (size_t idx = 0; idx < nb * nn; ++idx) coeffs.push_back(static_cast<float>(T[idx]));
+            for (size_t c = 0; c < nn; ++c) {
+                for (size_t r = 0; r < nb; ++r) coeffs.push_back(static_cast<float>(T[r * nn + c]));
+            }
             blocks.push_back(tb);
 
-            for (uint32_t r = 0; r < tb.nb; ++r) {
-                fwdRows.push_back(globalBi);
-                fwdRows.push_back(r);
+            tl.fwdRowCount += tb.nb;
+            for (uint32_t r0 = 0; r0 < tb.nb; r0 += 64u) {
+                backTiles.push_back(globalBi);
+                backTiles.push_back(r0);
             }
             for (uint32_t ci = 0; ci < tb.nn; ++ci) {
                 retGather[nbrs[ci]].push_back({globalBi, ci});
@@ -874,7 +890,7 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
                 A[u].clear();
             }
         }
-        tl.fwdRowCount = static_cast<uint32_t>(fwdRows.size() / 2u) - tl.fwdRowFirst;
+        tl.backTileCount = static_cast<uint32_t>(backTiles.size() / 2u) - tl.backTileFirst;
         for (const auto& kv : retGather) {
             const uint32_t gFirst = static_cast<uint32_t>(gather.size() / 2u);
             for (const auto& pr : kv.second) {
@@ -887,17 +903,31 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
         }
         tl.retainedCount = static_cast<uint32_t>(retained.size() / 3u) - tl.retainedFirst;
         levels.push_back(tl);
+        ClothGpuPdLevelStats ls{};
+        ls.numBlocks = tl.blockCount;
+        ls.fwdRows = tl.fwdRowCount;
+        ls.retainedRows = tl.retainedCount;
+        for (uint32_t bi = tl.blockFirst; bi < static_cast<uint32_t>(blocks.size()); ++bi) {
+            const auto& tb = blocks[bi];
+            ls.maxNb = std::max(ls.maxNb, tb.nb);
+            ls.maxNn = std::max(ls.maxNn, tb.nn);
+            ls.sumNb2 += static_cast<uint64_t>(tb.nb) * tb.nb;
+            ls.sumNbNn += static_cast<uint64_t>(tb.nb) * tb.nn;
+            ls.qFloats += (static_cast<uint64_t>(tb.nb) * (tb.nb + 1u)) / 2u;
+            ls.tFloats += static_cast<uint64_t>(tb.nb) * tb.nn;
+        }
+        out.levelStats.push_back(ls);
         ++lvlIdx;
     }
 
     if (!levels.empty()) levels.back().isTopCore = 1u;
     out.numLevels = static_cast<uint32_t>(levels.size());
     for (const auto& tl : levels) {
-        out.levelIntCounts.push_back(tl.fwdRowCount);
-        out.levelFwdCounts.push_back(tl.fwdRowCount + tl.retainedCount);
+        out.levelFwdGroups.push_back(tl.backTileCount + (tl.retainedCount + 1u) / 2u);
+        out.levelBackGroups.push_back(tl.backTileCount);
     }
 
-    // Pack metadata buffer: header[16] + freeToP + levelMeta + blocks + blockVerts + fwdRows + retained + gather
+    // Pack metadata buffer: header[16] + freeToP + levelMeta(8/lvl) + blocks(6/blk) + blockVerts + backTiles + retained + gather
     out.meta.assign(16u, 0u);
     out.meta[0] = N;
     out.meta[1] = out.numLevels;
@@ -906,11 +936,13 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
     out.meta[3] = static_cast<uint32_t>(out.meta.size());
     for (const auto& tl : levels) {
         out.meta.push_back(tl.blockFirst);
-        out.meta.push_back(tl.fwdRowFirst);
-        out.meta.push_back(tl.fwdRowCount);
+        out.meta.push_back(tl.blockCount);
+        out.meta.push_back(tl.backTileFirst);
+        out.meta.push_back(tl.backTileCount);
         out.meta.push_back(tl.retainedFirst);
         out.meta.push_back(tl.retainedCount);
         out.meta.push_back(tl.isTopCore);
+        out.meta.push_back(tl.fwdRowCount);
     }
     out.meta[4] = static_cast<uint32_t>(out.meta.size());
     for (const auto& tb : blocks) {
@@ -924,7 +956,7 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
     out.meta[5] = static_cast<uint32_t>(out.meta.size());
     out.meta.insert(out.meta.end(), blockVerts.begin(), blockVerts.end());
     out.meta[6] = static_cast<uint32_t>(out.meta.size());
-    out.meta.insert(out.meta.end(), fwdRows.begin(), fwdRows.end());
+    out.meta.insert(out.meta.end(), backTiles.begin(), backTiles.end());
     out.meta[7] = static_cast<uint32_t>(out.meta.size());
     out.meta.insert(out.meta.end(), retained.begin(), retained.end());
     out.meta[8] = static_cast<uint32_t>(out.meta.size());
@@ -938,6 +970,7 @@ struct FusedSuffixResult {
     uint32_t splitColor{};
     uint32_t groupCount{};
     uint32_t headerOffset{};
+    uint32_t totalGroupVerts{};
 };
 
 template <typename GetVertsFn>
@@ -1086,6 +1119,7 @@ FusedSuffixResult appendFusedSuffix(std::vector<uint32_t>& fusedBuf, uint32_t pa
         const uint32_t hOff = res.headerOffset + gi * 16u;
         fusedBuf[hOff + 0u] = vertOff;
         fusedBuf[hOff + 1u] = static_cast<uint32_t>(g.verts.size());
+        res.totalGroupVerts += static_cast<uint32_t>(g.verts.size());
         fusedBuf[hOff + 2u] = elemOff;
         fusedBuf[hOff + 3u] = subCount;
         for (uint32_t sc = 0; sc <= subCount; ++sc) fusedBuf[hOff + 4u + sc] = subOff[sc];
@@ -1374,7 +1408,6 @@ void ClothCpuSolver::solveGlobalMembrane() {
     const uint32_t offLevelMeta = pdMeta_[3];
     const uint32_t offBlocks = pdMeta_[4];
     const uint32_t offBlockVerts = pdMeta_[5];
-    const uint32_t offFwdRows = pdMeta_[6];
     const uint32_t offRetained = pdMeta_[7];
     const uint32_t offGather = pdMeta_[8];
 
@@ -1444,33 +1477,32 @@ void ClothCpuSolver::solveGlobalMembrane() {
 
     // 3. Forward block elimination (matches clothPdFwdCS levels 0 .. numLevels-1).
     for (uint32_t lvl = 0; lvl < numLevels; ++lvl) {
-        const uint32_t lBase = offLevelMeta + lvl * 6u;
-        const uint32_t fwdRowFirst = pdMeta_[lBase + 1u];
-        const uint32_t fwdRowCount = pdMeta_[lBase + 2u];
-        const uint32_t retainedFirst = pdMeta_[lBase + 3u];
-        const uint32_t retainedCount = pdMeta_[lBase + 4u];
-        const uint32_t isTopCore = pdMeta_[lBase + 5u];
+        const uint32_t lBase = offLevelMeta + lvl * 8u;
+        const uint32_t blockFirst = pdMeta_[lBase + 0u];
+        const uint32_t blockCount = pdMeta_[lBase + 1u];
+        const uint32_t retainedFirst = pdMeta_[lBase + 4u];
+        const uint32_t retainedCount = pdMeta_[lBase + 5u];
+        const uint32_t isTopCore = pdMeta_[lBase + 6u];
         const auto& workIn = ((lvl & 1u) == 0u) ? pdWorkA_ : pdWorkB_;
         auto& workOut = ((lvl & 1u) == 0u) ? pdWorkB_ : pdWorkA_;
 
-        for (uint32_t tid = 0; tid < fwdRowCount; ++tid) {
-            const uint32_t rowPair = offFwdRows + (fwdRowFirst + tid) * 2u;
-            const uint32_t blockIdx = pdMeta_[rowPair + 0u];
-            const uint32_t r = pdMeta_[rowPair + 1u];
-            const uint32_t bBase = offBlocks + blockIdx * 6u;
+        for (uint32_t bi = 0; bi < blockCount; ++bi) {
+            const uint32_t bBase = offBlocks + (blockFirst + bi) * 6u;
             const uint32_t nb = pdMeta_[bBase + 0u];
             const uint32_t vertOff = pdMeta_[bBase + 2u];
             const uint32_t qOff = pdMeta_[bBase + 4u];
-            const uint32_t u = pdMeta_[offBlockVerts + vertOff + r];
-            glm::vec3 acc{0.f};
-            for (uint32_t c = 0; c < nb; ++c) {
-                const uint32_t rr = std::max(r, c);
-                const uint32_t cc = std::min(r, c);
-                const float qrc = pdCoeff_[qOff + ((rr * (rr + 1u)) >> 1u) + cc];
-                acc += qrc * workIn[pdMeta_[offBlockVerts + vertOff + c]];
+            for (uint32_t r = 0; r < nb; ++r) {
+                const uint32_t u = pdMeta_[offBlockVerts + vertOff + r];
+                glm::vec3 acc{0.f};
+                for (uint32_t c = 0; c < nb; ++c) {
+                    const uint32_t cc = std::min(r, c);
+                    const uint32_t rr = std::max(r, c);
+                    const uint32_t colBase = qOff + ((cc * (2u * nb - cc - 1u)) >> 1u);
+                    acc += pdCoeff_[colBase + rr] * workIn[pdMeta_[offBlockVerts + vertOff + c]];
+                }
+                pdOut_[u] = acc;
+                if (isTopCore != 0u) posPred_[pdMeta_[offFreeToP + u]] += acc;
             }
-            pdOut_[u] = acc;
-            if (isTopCore != 0u) posPred_[pdMeta_[offFreeToP + u]] += acc;
         }
         for (uint32_t ri = 0; ri < retainedCount; ++ri) {
             const uint32_t rBase = offRetained + (retainedFirst + ri) * 3u;
@@ -1484,12 +1516,11 @@ void ClothCpuSolver::solveGlobalMembrane() {
                 const uint32_t col = pdMeta_[gPair + 1u];
                 const uint32_t bBase = offBlocks + blockIdx * 6u;
                 const uint32_t nb = pdMeta_[bBase + 0u];
-                const uint32_t nn = pdMeta_[bBase + 1u];
                 const uint32_t vertOff = pdMeta_[bBase + 2u];
                 const uint32_t tOff = pdMeta_[bBase + 5u];
                 glm::vec3 sub{0.f};
                 for (uint32_t r = 0; r < nb; ++r) {
-                    sub += pdCoeff_[tOff + r * nn + col] * workIn[pdMeta_[offBlockVerts + vertOff + r]];
+                    sub += pdCoeff_[tOff + col * nb + r] * workIn[pdMeta_[offBlockVerts + vertOff + r]];
                 }
                 acc -= sub;
             }
@@ -1499,25 +1530,25 @@ void ClothCpuSolver::solveGlobalMembrane() {
 
     // 4. Backward substitution with fused scatter to posPred_ (matches clothPdBackCS).
     for (int lvl = static_cast<int>(numLevels) - 2; lvl >= 0; --lvl) {
-        const uint32_t lBase = offLevelMeta + static_cast<uint32_t>(lvl) * 6u;
-        const uint32_t fwdRowFirst = pdMeta_[lBase + 1u];
-        const uint32_t fwdRowCount = pdMeta_[lBase + 2u];
-        for (uint32_t tid = 0; tid < fwdRowCount; ++tid) {
-            const uint32_t rowPair = offFwdRows + (fwdRowFirst + tid) * 2u;
-            const uint32_t blockIdx = pdMeta_[rowPair + 0u];
-            const uint32_t r = pdMeta_[rowPair + 1u];
-            const uint32_t bBase = offBlocks + blockIdx * 6u;
+        const uint32_t lBase = offLevelMeta + static_cast<uint32_t>(lvl) * 8u;
+        const uint32_t blockFirst = pdMeta_[lBase + 0u];
+        const uint32_t blockCount = pdMeta_[lBase + 1u];
+        for (uint32_t bi = 0; bi < blockCount; ++bi) {
+            const uint32_t bBase = offBlocks + (blockFirst + bi) * 6u;
+            const uint32_t nb = pdMeta_[bBase + 0u];
             const uint32_t nn = pdMeta_[bBase + 1u];
             const uint32_t vertOff = pdMeta_[bBase + 2u];
             const uint32_t nbrOff = pdMeta_[bBase + 3u];
             const uint32_t tOff = pdMeta_[bBase + 5u];
-            const uint32_t u = pdMeta_[offBlockVerts + vertOff + r];
-            glm::vec3 val = pdOut_[u];
-            for (uint32_t c = 0; c < nn; ++c) {
-                val -= pdCoeff_[tOff + r * nn + c] * pdOut_[pdMeta_[offBlockVerts + nbrOff + c]];
+            for (uint32_t r = 0; r < nb; ++r) {
+                const uint32_t u = pdMeta_[offBlockVerts + vertOff + r];
+                glm::vec3 val = pdOut_[u];
+                for (uint32_t c = 0; c < nn; ++c) {
+                    val -= pdCoeff_[tOff + c * nb + r] * pdOut_[pdMeta_[offBlockVerts + nbrOff + c]];
+                }
+                pdOut_[u] = val;
+                posPred_[pdMeta_[offFreeToP + u]] += val;
             }
-            pdOut_[u] = val;
-            posPred_[pdMeta_[offFreeToP + u]] += val;
         }
     }
 }
@@ -2158,6 +2189,12 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
     capsuleCount_ = static_cast<uint32_t>(asset_.colliders.size());
     layer1Count_ = static_cast<uint32_t>(topo.layerProxyParticles[1].size());
     layer2Count_ = static_cast<uint32_t>(topo.layerProxyParticles[2].size());
+    totalVertIncidentTris_ = topo.vertIncidentTris.size();
+    freeVertIncidentTris_ = 0u;
+    for (uint32_t i = 0; i < particleCount_; ++i) {
+        if (asset_.particles[i].invMass > 0.f) freeVertIncidentTris_ += topo.vertTriSpan[i].y;
+    }
+    totalRenderVertTris_ = topo.renderVertTris.size();
 
     for (int r = 0; r < 4; ++r) {
         regionCentroid_[r] = topo.regionCentroid[r];
@@ -2228,8 +2265,9 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
     auto pdFactor = buildPackedPdFactor(asset_, nomH);
     freeCount_ = pdFactor.freeCount;
     pdNumLevels_ = pdFactor.numLevels;
-    pdLevelFwdCounts_ = std::move(pdFactor.levelFwdCounts);
-    pdLevelIntCounts_ = std::move(pdFactor.levelIntCounts);
+    pdLevelFwdGroups_ = std::move(pdFactor.levelFwdGroups);
+    pdLevelBackGroups_ = std::move(pdFactor.levelBackGroups);
+    pdLevelStats_ = std::move(pdFactor.levelStats);
     uploadOrDummy(pdMetaBuf_, pdFactor.meta, kSB);
     uploadOrDummy(pdCoeffBuf_, pdFactor.coeff, kSB);
 
@@ -2243,6 +2281,7 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
     triSplitColor_ = triFused.splitColor;
     triFusedGroupCount_ = triFused.groupCount;
     triFusedHeaderOff_ = triFused.headerOffset;
+    triFusedVertSum_ = triFused.totalGroupVerts;
 
     auto hingeFused = appendFusedSuffix(
         fusedData, particleCount_, asset_.hingeColorOffsets, 4u, 256u, 128u,
@@ -2253,6 +2292,7 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
     hingeSplitColor_ = hingeFused.splitColor;
     hingeFusedGroupCount_ = hingeFused.groupCount;
     hingeFusedHeaderOff_ = hingeFused.headerOffset;
+    hingeFusedVertSum_ = hingeFused.totalGroupVerts;
     uploadOrDummy(fusedDataBuf_, fusedData, kSB);
 
     const size_t pdTriForceElems = std::max<size_t>(1u, static_cast<size_t>(triangleCount_) * 2u);
@@ -2513,6 +2553,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
 
     uint32_t q = 0u;
     writeTimer(cmd, timers, q++); // [0] tick start
+    writeDispatchTimer(cmd, timers, ""); // start of tick for per-dispatch profiling
 
     // 0. Tick setup
     {
@@ -2521,10 +2562,12 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
         vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
         vkCmdDispatch(cmd, pGroups, 1u, 1u);
         computeBarrier(cmd);
+        writeDispatchTimer(cmd, timers, "tick_setup");
     }
     writeTimer(cmd, timers, q++); // [1] end tick setup
 
     for (uint32_t s = 0; s < substeps; ++s) {
+        const std::string spfx = "s" + std::to_string(s) + ".";
         // 1. Predict (gravity, adaptive damping, wind drag)
         {
             ClothPushGpu push{0u, particleCount_, s, slot};
@@ -2532,6 +2575,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
             vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
             vkCmdDispatch(cmd, pGroups, 1u, 1u);
             computeBarrier(cmd);
+            writeDispatchTimer(cmd, timers, spfx + "predict");
         }
         writeTimer(cmd, timers, q++); // [+0] end predict
 
@@ -2542,6 +2586,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
             vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
             vkCmdDispatch(cmd, pGroups, 1u, 1u);
             computeBarrier(cmd);
+            writeDispatchTimer(cmd, timers, spfx + "pre_collide");
         }
         writeTimer(cmd, timers, q++); // [+1] end pre-collide
 
@@ -2553,6 +2598,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
                 vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                 vkCmdDispatch(cmd, (triangleCount_ + 63u) / 64u, 1u, 1u);
                 computeBarrier(cmd);
+                writeDispatchTimer(cmd, timers, spfx + "pd_tri");
             }
             {
                 ClothPushGpu push{0u, freeCount_, s, slot};
@@ -2560,6 +2606,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
                 vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                 vkCmdDispatch(cmd, (freeCount_ + 63u) / 64u, 1u, 1u);
                 computeBarrier(cmd);
+                writeDispatchTimer(cmd, timers, spfx + "pd_rhs");
             }
         }
         writeTimer(cmd, timers, q++); // [+2] end pd_tri_rhs
@@ -2568,22 +2615,24 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
         if (config_.enableGlobalMembrane && pdNumLevels_ > 0u && freeCount_ > 0u && triangleCount_ > 0u) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pdFwdPipe_);
             for (uint32_t lvl = 0; lvl < pdNumLevels_; ++lvl) {
-                const uint32_t cnt = pdLevelFwdCounts_[lvl];
-                if (!cnt) continue;
-                ClothPushGpu push{lvl, cnt, s, slot};
+                const uint32_t groups = pdLevelFwdGroups_[lvl];
+                if (!groups) continue;
+                ClothPushGpu push{lvl, groups, s, slot};
                 vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-                vkCmdDispatch(cmd, (cnt + 63u) / 64u, 1u, 1u);
+                vkCmdDispatch(cmd, groups, 1u, 1u);
                 computeBarrier(cmd);
+                writeDispatchTimer(cmd, timers, spfx + "pd_fwd_L" + std::to_string(lvl));
             }
             if (pdNumLevels_ > 1u) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pdBackPipe_);
                 for (int lvl = static_cast<int>(pdNumLevels_) - 2; lvl >= 0; --lvl) {
-                    const uint32_t cnt = pdLevelIntCounts_[static_cast<size_t>(lvl)];
-                    if (!cnt) continue;
-                    ClothPushGpu push{static_cast<uint32_t>(lvl), cnt, s, slot};
+                    const uint32_t groups = pdLevelBackGroups_[static_cast<size_t>(lvl)];
+                    if (!groups) continue;
+                    ClothPushGpu push{static_cast<uint32_t>(lvl), groups, s, slot};
                     vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-                    vkCmdDispatch(cmd, (cnt + 63u) / 64u, 1u, 1u);
+                    vkCmdDispatch(cmd, groups, 1u, 1u);
                     computeBarrier(cmd);
+                    writeDispatchTimer(cmd, timers, spfx + "pd_back_L" + std::to_string(lvl));
                 }
             }
         }
@@ -2602,6 +2651,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
                     vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                     vkCmdDispatch(cmd, (bCnt + 63u) / 64u, 1u, 1u);
                     computeBarrier(cmd);
+                    writeDispatchTimer(cmd, timers, spfx + "hinge_c" + std::to_string(c));
                 }
             }
             if (hingeFusedGroupCount_ > 0u) {
@@ -2610,6 +2660,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
                 vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                 vkCmdDispatch(cmd, hingeFusedGroupCount_, 1u, 1u);
                 computeBarrier(cmd);
+                writeDispatchTimer(cmd, timers, spfx + "hinge_fused");
             }
         }
         writeTimer(cmd, timers, q++); // [+4] end hinges
@@ -2618,6 +2669,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
         if (numTriColors > 0u && config_.extensionLimitSweeps > 0u) {
             const uint32_t splitC = std::min(triSplitColor_, numTriColors);
             for (uint32_t sw = 0; sw < config_.extensionLimitSweeps; ++sw) {
+                const std::string epfx = spfx + "ext" + std::to_string(sw) + "_";
                 if (splitC > 0u) {
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, strainPipe_);
                     for (uint32_t c = 0; c < splitC; ++c) {
@@ -2628,6 +2680,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
                         vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                         vkCmdDispatch(cmd, (bCnt + 63u) / 64u, 1u, 1u);
                         computeBarrier(cmd);
+                        writeDispatchTimer(cmd, timers, epfx + "c" + std::to_string(c));
                     }
                 }
                 if (triFusedGroupCount_ > 0u) {
@@ -2636,6 +2689,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
                     vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                     vkCmdDispatch(cmd, triFusedGroupCount_, 1u, 1u);
                     computeBarrier(cmd);
+                    writeDispatchTimer(cmd, timers, epfx + "fused");
                 }
             }
         }
@@ -2649,6 +2703,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
                 vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                 vkCmdDispatch(cmd, (layer1Count_ + 63u) / 64u, 1u, 1u);
                 computeBarrier(cmd);
+                writeDispatchTimer(cmd, timers, spfx + "proxy_L1");
             }
             if (layer2Count_ > 0u) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, proxyPipe_);
@@ -2656,6 +2711,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
                 vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
                 vkCmdDispatch(cmd, (layer2Count_ + 63u) / 64u, 1u, 1u);
                 computeBarrier(cmd);
+                writeDispatchTimer(cmd, timers, spfx + "proxy_L2");
             }
         }
         writeTimer(cmd, timers, q++); // [+6] end proxy_layers
@@ -2667,6 +2723,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
             vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
             vkCmdDispatch(cmd, pGroups, 1u, 1u);
             computeBarrier(cmd);
+            writeDispatchTimer(cmd, timers, spfx + "post_collide");
         }
         writeTimer(cmd, timers, q++); // [+7] end post_collide
 
@@ -2677,6 +2734,7 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
             vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
             vkCmdDispatch(cmd, pGroups, 1u, 1u);
             computeBarrier(cmd);
+            writeDispatchTimer(cmd, timers, spfx + "integrate");
         }
         writeTimer(cmd, timers, q++); // [+8] end integrate
     }
@@ -2760,9 +2818,11 @@ void ClothGpuSolver::recordTransfer(VkCommandBuffer cmd, const ClothGpuTransferT
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     writeTimer(cmd, timers, baseQ + 1u); // end transfer pos
+    writeDispatchTimer(cmd, timers, "transfer_pos");
 
     // Clear one-shot historyReset flag (faultBuf[3]) race-free after transferPosCS completes.
     vkCmdFillBuffer(cmd, faultBuf_.handle, 12u, 4u, 0u);
+    writeDispatchTimer(cmd, timers, "fill_fault", VK_PIPELINE_STAGE_2_TRANSFER_BIT);
 
     // 2. Smooth area-weighted normals & UV tangents from deformed thick render mesh.
     if (renderTriCount_ > 0u) {
@@ -2779,6 +2839,170 @@ void ClothGpuSolver::recordTransfer(VkCommandBuffer cmd, const ClothGpuTransferT
                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
                        | VK_ACCESS_2_TRANSFER_READ_BIT);
     writeTimer(cmd, timers, baseQ + 2u); // end transfer + normals/tangents
+    if (renderTriCount_ > 0u) writeDispatchTimer(cmd, timers, "normals_tangents");
+}
+
+ClothGpuProfileStats ClothGpuSolver::profileStats() const {
+    ClothGpuProfileStats st{};
+    const uint32_t sub = std::max(1u, config_.substeps);
+    const uint32_t numTriColors = asset_.triangleColorOffsets.size() > 1
+        ? static_cast<uint32_t>(asset_.triangleColorOffsets.size() - 1u) : 0u;
+    const uint32_t numHingeColors = asset_.hingeColorOffsets.size() > 1
+        ? static_cast<uint32_t>(asset_.hingeColorOffsets.size() - 1u) : 0u;
+    const uint32_t triSplit = std::min(triSplitColor_, numTriColors);
+    const uint32_t hngSplit = std::min(hingeSplitColor_, numHingeColors);
+
+    st.particleCount = particleCount_;
+    st.freeCount = freeCount_;
+    st.triangleCount = triangleCount_;
+    st.hingeCount = hingeCount_;
+    st.proxyCount = proxyCount_;
+    st.layer1Count = layer1Count_;
+    st.layer2Count = layer2Count_;
+    st.capsuleCount = capsuleCount_;
+    st.bindingCount = bindingCount_;
+    st.renderTriCount = renderTriCount_;
+    st.triColors = numTriColors;
+    st.triSplitColor = triSplit;
+    st.triFusedGroups = triFusedGroupCount_;
+    st.hingeColors = numHingeColors;
+    st.hingeSplitColor = hngSplit;
+    st.hingeFusedGroups = hingeFusedGroupCount_;
+    st.pdMetaBytes = static_cast<size_t>(pdMetaBuf_.bytes);
+    st.pdCoeffBytes = static_cast<size_t>(pdCoeffBuf_.bytes);
+    st.fusedDataBytes = static_cast<size_t>(fusedDataBuf_.bytes);
+    st.totalGpuBytes = totalGpuBytes_;
+    st.pdLevels = pdLevelStats_;
+
+    auto addPass = [&](const char* name, uint32_t disp, uint32_t bar, uint32_t fills, uint64_t rB, uint64_t wB) {
+        st.passes.push_back({name, disp, bar, fills, rB, wB});
+        st.totalDispatches += disp;
+        st.totalBarriers += bar;
+        st.totalBufferFills += fills;
+        st.totalReadBytes += rB;
+        st.totalWriteBytes += wB;
+    };
+
+    const uint64_t P = particleCount_;
+    const uint64_t F = freeCount_;
+    const uint64_t T = triangleCount_;
+    const uint64_t B = bindingCount_;
+    const uint64_t pWG = (P + 63u) / 64u;
+    const uint64_t capBytesWG = pWG * std::min<uint64_t>(capsuleCount_, kMaxCapsulesPerSlot) * sizeof(WorldCapsule);
+
+    // 1. tick_setup
+    addPass("tick_setup", 1u, 1u, 0u, P * (80u + 16u + 16u), P * 64u);
+    // 2. predict (substeps)
+    addPass("predict", sub, sub, 0u,
+            sub * (P * (80u + 48u + 16u + 16u + 8u) + totalVertIncidentTris_ * (4u + 48u + 48u)),
+            sub * (P * 16u));
+    // 3. pre_collide
+    if (config_.preStrainCollide && capsuleCount_ > 0u) {
+        addPass("pre_collide", sub, sub, 0u,
+                sub * (P * (80u + 16u + 16u + 32u) + capBytesWG),
+                sub * (F * 16u));
+    }
+    // 4a. pd_tri + pd_rhs
+    if (config_.enableGlobalMembrane && pdNumLevels_ > 0u && F > 0u && T > 0u) {
+        addPass("pd_tri", sub, sub, 0u, sub * (T * (48u + 48u)), sub * (T * 32u));
+        addPass("pd_rhs", sub, sub, 0u,
+                sub * (F * (4u + 8u) + freeVertIncidentTris_ * (4u + 48u + 32u)),
+                sub * (F * 16u));
+        // 4b. pd_factor (Opt 1: coalesced lower-tri col-major Q read once + SMEM gsWork, col-major T + SMEM gsNbr)
+        uint32_t pdDisp = 0u;
+        uint64_t pdR = 0u, pdW = 0u;
+        for (uint32_t lvl = 0; lvl < pdNumLevels_; ++lvl) {
+            if (pdLevelFwdGroups_[lvl] > 0u) ++pdDisp;
+            if (lvl + 1u < pdNumLevels_ && pdLevelBackGroups_[lvl] > 0u) ++pdDisp;
+            const auto& ls = pdLevelStats_[lvl];
+            // Fwd interior 64-row tiles: Q read (sumNb2 * 4B issued, 0 extra VRAM) + blockVerts/pdWork ONCE per tile
+            const uint64_t avgNb = ls.numBlocks > 0u ? (ls.fwdRows / ls.numBlocks) : 0u;
+            pdR += ls.sumNb2 * 4u + uint64_t(pdLevelBackGroups_[lvl]) * avgNb * 20u + uint64_t(ls.fwdRows) * 16u;
+            pdW += uint64_t(ls.fwdRows) * 16u;
+            if (lvl + 1u == pdNumLevels_) {
+                pdR += uint64_t(ls.fwdRows) * 20u;
+                pdW += uint64_t(ls.fwdRows) * 16u;
+            }
+            // Fwd retained (1 warp/retained): coalesced T_col (sumNbNn * 4B) + blockVerts/pdWork (sumNbNn * 20B) + workIn[j]
+            pdR += ls.sumNbNn * 24u + uint64_t(ls.retainedRows) * 28u;
+            pdW += uint64_t(ls.retainedRows) * 16u;
+            // Backsub (1 WG per 64-row tile): coalesced T_col (sumNbNn * 4B) + nbrs loaded ONCE per tile + pdOut/posPred RMW
+            if (lvl + 1u < pdNumLevels_) {
+                const uint64_t avgNn = ls.numBlocks > 0u ? (ls.sumNbNn / std::max<uint64_t>(1u, ls.fwdRows)) : 0u;
+                pdR += ls.sumNbNn * 4u + uint64_t(pdLevelBackGroups_[lvl]) * avgNn * 20u + uint64_t(ls.fwdRows) * 40u;
+                pdW += uint64_t(ls.fwdRows) * 32u;
+            }
+        }
+        addPass("pd_factor", sub * pdDisp, sub * pdDisp, 0u, sub * pdR, sub * pdW);
+    }
+    // 5. hinges
+    if (numHingeColors > 0u) {
+        uint32_t hDisp = 0u;
+        uint64_t hSingle = 0u;
+        for (uint32_t c = 0; c < hngSplit; ++c) {
+            const uint32_t cnt = asset_.hingeColorOffsets[c + 1u] - asset_.hingeColorOffsets[c];
+            if (cnt > 0u) { ++hDisp; hSingle += cnt; }
+        }
+        if (hingeFusedGroupCount_ > 0u) ++hDisp;
+        const uint64_t hFused = hingeCount_ - hSingle;
+        const uint64_t hR = hSingle * (32u + 64u + 64u) + hFused * (12u + 32u) + uint64_t(hingeFusedVertSum_) * 36u;
+        const uint64_t hW = hSingle * 64u + uint64_t(hingeFusedVertSum_) * 16u;
+        addPass("hinges", sub * hDisp, sub * hDisp, 0u, sub * hR, sub * hW);
+    }
+    // 6. ext_limit
+    if (numTriColors > 0u && config_.extensionLimitSweeps > 0u) {
+        uint32_t tDisp = 0u;
+        uint64_t tSingle = 0u;
+        for (uint32_t c = 0; c < triSplit; ++c) {
+            const uint32_t cnt = asset_.triangleColorOffsets[c + 1u] - asset_.triangleColorOffsets[c];
+            if (cnt > 0u) { ++tDisp; tSingle += cnt; }
+        }
+        if (triFusedGroupCount_ > 0u) ++tDisp;
+        const uint64_t tFused = triangleCount_ - tSingle;
+        const uint64_t tR = tSingle * (48u + 48u + 48u) + tFused * (12u + 48u) + uint64_t(triFusedVertSum_) * 36u;
+        const uint64_t tW = tSingle * 48u + uint64_t(triFusedVertSum_) * 16u;
+        const uint32_t sw = config_.extensionLimitSweeps;
+        addPass("ext_limit", sub * sw * tDisp, sub * sw * tDisp, 0u, sub * sw * tR, sub * sw * tW);
+    }
+    // 7. proxy_layers (lower bound = 1-hop steady state check of 3 neighbors per proxy contact)
+    if (config_.enableLayering) {
+        const uint32_t lDisp = (layer1Count_ > 0u ? 1u : 0u) + (layer2Count_ > 0u ? 1u : 0u);
+        const uint64_t lParts = uint64_t(layer1Count_) + layer2Count_;
+        const uint64_t pxR = lParts * (4u + 8u + 32u) + uint64_t(proxyCount_) * (32u + 4u + 96u + 3u * (16u + 48u + 48u));
+        const uint64_t pxW = lParts * 16u + uint64_t(proxyCount_) * 4u;
+        addPass("proxy_layers", sub * lDisp, sub * lDisp, 0u, sub * pxR, sub * pxW);
+    }
+    // 8. post_collide
+    addPass("post_collide", sub, sub, 0u,
+            sub * (P * (80u + 16u + 16u + 48u) + capBytesWG),
+            sub * (F * 16u));
+    // 9. integrate
+    addPass("integrate", sub, sub, 0u, sub * (P * (80u + 32u + 32u)), sub * (P * 32u));
+    // 10. transfer_pos + fill_fault + normals_tangents
+    if (B > 0u && !asset_.renderRanges.empty()) {
+        addPass("transfer_pos", 1u, 1u, 0u,
+                B * (4u + 48u + 48u + 240u + 144u + 64u),
+                B * (16u + 64u));
+        addPass("fault_fill", 0u, 0u, 1u, 0u, 4u);
+        if (renderTriCount_ > 0u) {
+            addPass("normals_tangents", 1u, 1u, 0u,
+                    B * (4u + 48u + 8u + 64u) + totalRenderVertTris_ * (4u + 12u + 192u),
+                    B * 64u);
+        }
+    }
+
+    st.hostUploadBytes = 2u * std::min<uint64_t>(12u, kMaxJointsPerSlot) * sizeof(glm::mat4)
+                       + std::min<uint64_t>(capsuleCount_, kMaxCapsulesPerSlot) * sizeof(WorldCapsule)
+                       + sizeof(ClothSimParamsGpu)
+                       + asset_.renderRanges.size() * sizeof(ClothRangeTargetGpu)
+                       + sizeof(ClothXferParamsGpu);
+    st.uniqueSubstepFootprintBytes = static_cast<uint64_t>(
+        partBuf_.bytes + triBuf_.bytes + triNbrBuf_.bytes + vertSpanBuf_.bytes + vertTriBuf_.bytes
+        + hingeBuf_.bytes + proxyBuf_.bytes + proxyStateBuf_.bytes + proxySpanBuf_.bytes + layerListBuf_.bytes
+        + posCurrBuf_.bytes + posPredBuf_.bytes + velBuf_.bytes + skinStartBuf_.bytes + skinEndBuf_.bytes
+        + skinNormBuf_.bytes + pdMetaBuf_.bytes + pdCoeffBuf_.bytes + fusedDataBuf_.bytes
+        + pdTriForceBuf_.bytes + pdWorkABuf_.bytes + pdWorkBBuf_.bytes + pdOutBuf_.bytes);
+    return st;
 }
 
 void ClothGpuSolver::recordReadbackPositions(VkCommandBuffer cmd, const Buffer& dstBuffer) const {

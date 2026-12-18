@@ -867,11 +867,39 @@ def _closest_point_on_tri(p, a, b, c):
     return v_add(a, v_add(v_scale(ab, v), v_scale(ac, w))), v, w
 
 
-def generate_outfit_cloth():
+def generate_outfit_cloth(scale="1x"):
     """Generate a physically non-interpenetrating layered pleated outfit with moving legs, vented jacket,
     hanging sash tail, real ClothProxyContact bindings, and a watertight paired-thickness + rolled-hem render mesh.
-    ~4,513 simulation particles and ~17,128 render vertices matching ADR 0015 standard outfit budgets.
+    scale="1x": ~4,405 simulation particles and ~17,056 render vertices matching ADR 0015 standard outfit budgets.
+    scale="half" (~2,201p) and scale="double" (~8,809p) preserve the same 3-layer pleated topology for size-scaling tests.
     """
+    outfit_scales = {
+        "half": dict(
+            waist_cols=40, waist_rows=7, leg_rows=21, crotch_mid=3,
+            pleat_bands=((2, 8), (12, 18), (22, 28), (32, 38)),
+            gi_cols=34, gi_upper_rows=13, gi_lower_rows=13,
+            front_cols=list(range(26, 34)) + list(range(0, 8)),
+            back_cols=list(range(9, 25)),
+            sash_cols=4, sash_rows=13, subdiv_budget=1894,
+        ),
+        "1x": dict(
+            waist_cols=56, waist_rows=10, leg_rows=30, crotch_mid=5,
+            pleat_bands=((2, 12), (16, 26), (30, 40), (44, 54)),
+            gi_cols=48, gi_upper_rows=18, gi_lower_rows=18,
+            front_cols=list(range(37, 48)) + list(range(0, 12)),
+            back_cols=list(range(13, 36)),
+            sash_cols=6, sash_rows=18, subdiv_budget=3787,
+        ),
+        "double": dict(
+            waist_cols=80, waist_rows=14, leg_rows=42, crotch_mid=7,
+            pleat_bands=((4, 18), (22, 36), (44, 58), (62, 76)),
+            gi_cols=68, gi_upper_rows=25, gi_lower_rows=26,
+            front_cols=list(range(52, 68)) + list(range(0, 17)),
+            back_cols=list(range(18, 51)),
+            sash_cols=9, sash_rows=26, subdiv_budget=7574,
+        ),
+    }
+    sc = outfit_scales[scale]
     particles = []
     uvs = []
     raw_tris = []  # (a, b, c, layer)
@@ -897,24 +925,23 @@ def generate_outfit_cloth():
         uvs.append(uv)
         return idx
 
-    # --- Layer 0: Bifurcated wide pleated trousers (5 front + 5 back knife pleats per leg, free rolled hem) ---
-    # Waist/hip ring: 56 columns (0=front center, 1..27=left half, 28=back center, 29..55=right half)
-    # Knife pleats: 10 pleats on left (5 front cols 2..12, 5 back cols 16..26) + 10 mirrored on right (30..40, 44..54).
-    waist_cols = 56
-    waist_rows = 10      # r = 0..9: y = 1.050 down to 0.745 (authentic hakama dropped crotch for full 90-deg squat & +-50-deg stride)
-    leg_rows = 30        # 30 rows below crotch: y = 0.73 down to 0.28 (total 40 rows!)
-    crotch_mid = 5       # 5 interior vertices bridging front center (0) to back center (28)
+    # --- Layer 0: Bifurcated wide pleated trousers (knife pleats per leg, free rolled hem) ---
+    # Waist/hip ring: waist_cols columns (0=front center, 1..half-1=left half, half=back center, half+1..N-1=right half)
+    waist_cols = sc["waist_cols"]
+    half_cols = waist_cols // 2
+    waist_rows = sc["waist_rows"]
+    leg_rows = sc["leg_rows"]
+    crotch_mid = sc["crotch_mid"]
+    pleat_bands = sc["pleat_bands"]
 
     def waist_pleat_offset(c):
-        # 5 crisp knife pleats front-left (2..12), 5 back-left (16..26),
-        # 5 back-right (30..40), 5 front-right (44..54). Odd/even alternates mountain/valley.
-        for lo, hi in ((2, 12), (16, 26), (30, 40), (44, 54)):
+        for lo, hi in pleat_bands:
             if lo <= c <= hi:
                 return 0.015 if ((c - lo) % 2 == 1) else -0.013
         return 0.0
 
     def is_waist_crease_col(c):
-        for lo, hi in ((2, 12), (16, 26), (30, 40), (44, 54)):
+        for lo, hi in pleat_bands:
             if lo <= c <= hi:
                 return True
         return False
@@ -955,7 +982,7 @@ def generate_outfit_cloth():
 
     # Crotch gusset bridge at y = 0.745 (dropped hakama crotch giving >= 30 mm back-rise slack in full 90-deg squat)
     p_front = particles[waist_grid[waist_rows - 1][0]]["pos"]
-    p_back = particles[waist_grid[waist_rows - 1][28]]["pos"]
+    p_back = particles[waist_grid[waist_rows - 1][half_cols]]["pos"]
     crotch_ids = []
     for k in range(1, crotch_mid + 1):
         t = k / (crotch_mid + 1)
@@ -964,11 +991,11 @@ def generate_outfit_cloth():
         idx = add_particle((0.0, py, pz), False, 0.48, 0.0, 0.0, 0.0018, 0, [1], [1.0], (0.5, 0.33 + 0.02 * t))
         crotch_ids.append(idx)
 
-    # Left leg top ring (34 verts: ring(9, 0..28) then crotch reversed back->front)
-    # Right leg top ring (34 verts: ring(9, 28..55, 0) then crotch front->back)
-    left_top = [waist_grid[waist_rows - 1][c] for c in range(0, 29)] + list(reversed(crotch_ids))
-    right_top = [waist_grid[waist_rows - 1][c % waist_cols] for c in range(28, 57)] + list(crotch_ids)
-    leg_cols = len(left_top)  # 34
+    # Left leg top ring: ring(last, 0..half_cols) then crotch reversed back->front
+    # Right leg top ring: ring(last, half_cols..waist_cols-1, 0) then crotch front->back
+    left_top = [waist_grid[waist_rows - 1][c] for c in range(0, half_cols + 1)] + list(reversed(crotch_ids))
+    right_top = [waist_grid[waist_rows - 1][c % waist_cols] for c in range(half_cols, waist_cols + 1)] + list(crotch_ids)
+    leg_cols = len(left_top)
 
     for side_sign, top_ring, j_hip, j_shin in (
         (1.0, left_top, 8, 9),
@@ -984,13 +1011,13 @@ def generate_outfit_cloth():
             row_ids = []
             for lc in range(leg_cols):
                 tp = top_pos[lc]
-                if lc <= 28:
+                if lc <= half_cols:
                     if side_sign > 0:
-                        local_ang = (lc / 28.0) * math.pi  # 0 (+Z) -> pi/2 (+X) -> pi (-Z)
+                        local_ang = (lc / float(half_cols)) * math.pi  # 0 (+Z) -> pi/2 (+X) -> pi (-Z)
                         orig_c = lc
                     else:
-                        local_ang = math.pi + (lc / 28.0) * math.pi  # pi (-Z) -> 3pi/2 (-X) -> 2pi (+Z)
-                        orig_c = (28 + lc) % waist_cols
+                        local_ang = math.pi + (lc / float(half_cols)) * math.pi  # pi (-Z) -> 3pi/2 (-X) -> 2pi (+Z)
+                        orig_c = (half_cols + lc) % waist_cols
                     pleat = waist_pleat_offset(orig_c) * (1.0 - 0.15 * lv)
                     x_in = side_sign * (0.018 + 0.010 * lv)
                     x_out = side_sign * (0.232 - 0.014 * lv + pleat)
@@ -1001,7 +1028,7 @@ def generate_outfit_cloth():
                     px = tp[0] * (1.0 - blend) + tx * blend
                     pz = tp[2] * (1.0 - blend) + tz * blend
                 else:
-                    t_in = (lc - 28) / (crotch_mid + 1)
+                    t_in = (lc - half_cols) / (crotch_mid + 1)
                     if side_sign > 0:
                         tz = p_back[2] * (1.0 - t_in) + p_front[2] * t_in
                     else:
@@ -1035,15 +1062,15 @@ def generate_outfit_cloth():
                 i01, i11 = leg_grid[lr + 1][lc], leg_grid[lr + 1][lcn]
                 raw_tris.append((i00, i01, i10, 0))
                 raw_tris.append((i10, i01, i11, 0))
-                if lc <= 28:
-                    orig_c = lc if side_sign > 0 else ((28 + lc) % waist_cols)
+                if lc <= half_cols:
+                    orig_c = lc if side_sign > 0 else ((half_cols + lc) % waist_cols)
                     if is_waist_crease_col(orig_c):
                         crease_edges.add((min(i00, i01), max(i00, i01)))
 
     # --- Layer 1: Sleeveless jacket torso + vented lower hip panels (front & back panels split at side vents) ---
-    gi_cols = 48
-    gi_upper_rows = 18   # y = 1.46 down to 1.035 (pinned at shoulders & under-sash band)
-    gi_lower_rows = 18   # y = 1.035 down to 0.75 (free vented front & back panels over trousers)
+    gi_cols = sc["gi_cols"]
+    gi_upper_rows = sc["gi_upper_rows"]
+    gi_lower_rows = sc["gi_lower_rows"]
 
     gi_upper = []
     for r in range(gi_upper_rows):
@@ -1071,10 +1098,9 @@ def generate_outfit_cloth():
             raw_tris.append((i00, i01, i10, 1))
             raw_tris.append((i10, i01, i11, 1))
 
-    # Vented lower panels: split at left side vent (c = 12, +X) and right side vent (c = 36, -X).
-    # Front panel spans c = 37..47, 0..11 (23 cols = 22 quads across front); Back panel spans c = 13..35 (23 cols).
-    front_cols = list(range(37, gi_cols)) + list(range(0, 12))  # 23 cols centered on +Z
-    back_cols = list(range(13, 36))                            # 23 cols centered on -Z
+    # Vented lower panels: split at left side vent (+X) and right side vent (-X).
+    front_cols = sc["front_cols"]
+    back_cols = sc["back_cols"]
     for panel_cols in (front_cols, back_cols):
         panel_grid = [[gi_upper[gi_upper_rows - 1][c] for c in panel_cols]]
         for lr in range(1, gi_lower_rows + 1):
@@ -1101,9 +1127,9 @@ def generate_outfit_cloth():
                 raw_tris.append((i00, i01, i10, 1))
                 raw_tris.append((i10, i01, i11, 1))
 
-    # --- Layer 2: Hanging sash end (108 particles: 6 x 18 cotton strip over front of jacket/trousers) ---
+    # --- Layer 2: Hanging sash end (cotton strip over front of jacket/trousers) ---
     base_sash = len(particles)
-    sash_cols, sash_rows = 6, 18
+    sash_cols, sash_rows = sc["sash_cols"], sc["sash_rows"]
     sash_grid = []
     for r in range(sash_rows):
         v = r / (sash_rows - 1)  # 0 at waist knot (1.045), 1 at sash tip (0.765)
@@ -1312,7 +1338,7 @@ def generate_outfit_cloth():
 
         # 2) Render triangles (outer CCW + lining CW), with conformal 1-to-3 paired centroid subdivision on
         #    layer 0 (up to 3,787 triangles -> ~17,128 render vertices matching ADR 0015 standard outfit).
-        subdiv_budget = 3787 if layer_id == 0 else 0
+        subdiv_budget = sc["subdiv_budget"] if layer_id == 0 else 0
         for ti, (_, t) in enumerate(colored_tris):
             a, b, c = t[0], t[1], t[2]
             if particles[a]["layer"] != layer_id:
@@ -1445,7 +1471,9 @@ def main():
     p.add_argument("--guide-points", type=int, default=16)
     p.add_argument("--strands", type=int, default=50000)
     p.add_argument("--strand-points", type=int, default=16)
-    p.add_argument("--cloth-preset", choices=("small", "standard", "large", "outfit"), default="standard")
+    p.add_argument("--cloth-preset",
+                   choices=("small", "standard", "large", "outfit", "outfit-half", "outfit-double"),
+                   default="standard")
     args = p.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -1453,7 +1481,14 @@ def main():
     groom_path = args.out / "test_groom.groom"
     write_groom(groom_path, groom)
 
-    cloth = generate_outfit_cloth() if args.cloth_preset == "outfit" else generate_cloth(args.cloth_preset)
+    if args.cloth_preset == "outfit":
+        cloth = generate_outfit_cloth("1x")
+    elif args.cloth_preset == "outfit-half":
+        cloth = generate_outfit_cloth("half")
+    elif args.cloth_preset == "outfit-double":
+        cloth = generate_outfit_cloth("double")
+    else:
+        cloth = generate_cloth(args.cloth_preset)
     cloth_path = args.out / "test_cloth.cloth"
     write_cloth(cloth_path, cloth)
     if "render_verts" in cloth:

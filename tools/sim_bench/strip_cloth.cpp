@@ -1,6 +1,7 @@
 #include "bench_vk.hpp"
 #include "cloth_sim.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -1467,6 +1468,647 @@ nlohmann::json runClothStripBench(Gpu& gpu, const BenchOptions& opt) {
             {"normals_tangents", statsJson(sNrm)},
             {"total", statsJson(sTot)},
         }},
+    };
+}
+
+namespace {
+
+struct BigTimerPool {
+    Gpu& gpu;
+    VkQueryPool pool{};
+    uint32_t capacity{};
+
+    BigTimerPool(Gpu& g, uint32_t count) : gpu(g), capacity(count) {
+        auto qi = vkInfo<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = count;
+        VK_CHECK(vkCreateQueryPool(gpu.device, &qi, nullptr, &pool));
+    }
+    ~BigTimerPool() {
+        if (pool) vkDestroyQueryPool(gpu.device, pool, nullptr);
+    }
+    BigTimerPool(const BigTimerPool&) = delete;
+    BigTimerPool& operator=(const BigTimerPool&) = delete;
+
+    void reset(VkCommandBuffer cmd, uint32_t count) const {
+        vkCmdResetQueryPool(cmd, pool, 0u, count);
+    }
+    std::vector<uint64_t> read(uint32_t count, const std::string& label, uint64_t timeoutMs = 5000) const {
+        std::vector<uint64_t> t(count, 0u);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (true) {
+            VkResult r = vkGetQueryPoolResults(gpu.device, pool, 0u, count, t.size() * sizeof(uint64_t), t.data(),
+                                               sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (r == VK_SUCCESS) return t;
+            if (r != VK_NOT_READY) VK_CHECK(r);
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("BigTimerPool timeout in " + label);
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+    double deltaMs(const std::vector<uint64_t>& t, uint32_t a, uint32_t b) const {
+        return static_cast<double>((t[b] - t[a]) & gpu.timestampMask)
+             * static_cast<double>(gpu.properties.limits.timestampPeriod) * 1e-6;
+    }
+};
+
+std::string queryGpuClock() {
+#ifndef _WIN32
+    FILE* p = popen("nvidia-smi --query-gpu=clocks.gr,clocks.mem,pstate,utilization.gpu --format=csv,noheader 2>/dev/null", "r");
+    if (!p) return "unknown";
+    char buf[256]{};
+    std::string res;
+    if (std::fgets(buf, sizeof(buf), p)) {
+        res = buf;
+        while (!res.empty() && (res.back() == '\n' || res.back() == '\r' || res.back() == ' ')) res.pop_back();
+    }
+    pclose(p);
+    return res.empty() ? "unknown" : res;
+#else
+    return "n/a";
+#endif
+}
+
+struct FullDist {
+    double minV{}, p10{}, p25{}, p50{}, p75{}, p90{}, p95{}, p99{}, maxV{}, mean{}, stddev{};
+};
+
+FullDist computeDist(std::vector<double> v) {
+    if (v.empty()) return {};
+    const double sum = std::accumulate(v.begin(), v.end(), 0.0);
+    const double mean = sum / static_cast<double>(v.size());
+    double sq = 0.0;
+    for (double x : v) sq += (x - mean) * (x - mean);
+    std::sort(v.begin(), v.end());
+    auto pct = [&](double p) {
+        const size_t idx = std::min(v.size() - 1, static_cast<size_t>(std::ceil(p * static_cast<double>(v.size()))) - 1);
+        return v[idx];
+    };
+    return {v.front(), pct(0.10), pct(0.25), pct(0.50), pct(0.75), pct(0.90), pct(0.95), pct(0.99), v.back(),
+            mean, std::sqrt(sq / static_cast<double>(v.size()))};
+}
+
+nlohmann::json distJson(const FullDist& d) {
+    return {
+        {"min_ms", d.minV}, {"p10_ms", d.p10}, {"p25_ms", d.p25}, {"p50_ms", d.p50},
+        {"p75_ms", d.p75}, {"p90_ms", d.p90}, {"p95_ms", d.p95}, {"p99_ms", d.p99},
+        {"max_ms", d.maxV}, {"mean_ms", d.mean}, {"stddev_ms", d.stddev},
+    };
+}
+
+std::string stripSubstepPrefix(const std::string& label) {
+    if (label.size() >= 3 && label[0] == 's' && std::isdigit(static_cast<unsigned char>(label[1]))) {
+        const auto dot = label.find('.');
+        if (dot != std::string::npos) return label.substr(dot + 1u);
+    }
+    return label;
+}
+
+} // namespace
+
+nlohmann::json runClothProfileBench(Gpu& gpu, const BenchOptions& opt) {
+    const fs::path clothPath = opt.fixturesDir / "test_cloth.cloth";
+    const fs::path modelPath = opt.fixturesDir / "test_cloth_render.model";
+    if (!fs::is_regular_file(clothPath)) {
+        throw std::runtime_error("Missing cloth fixture: " + clothPath.string());
+    }
+    ClothAsset cloth;
+    {
+        cooked::Reader r(clothPath);
+        cooked::cloth(r, cloth);
+        r.finish();
+    }
+    std::vector<Vertex> restRenderVerts;
+    std::vector<uint32_t> renderIndices;
+    if (fs::is_regular_file(modelPath)) {
+        cooked::Model rm;
+        cooked::Reader r(modelPath);
+        cooked::model(r, rm);
+        r.finish();
+        restRenderVerts = std::move(rm.solid.vertices);
+        renderIndices = std::move(rm.solid.indices);
+    }
+
+    const uint32_t pCount = static_cast<uint32_t>(cloth.particles.size());
+    const uint32_t rCount = std::max<uint32_t>(1u, static_cast<uint32_t>(restRenderVerts.size()));
+    ClothSimConfig cfg{};
+    ClothGpuSolver gpuSolver(gpu, cloth, renderIndices, cfg);
+    const ClothGpuProfileStats ps = gpuSolver.profileStats();
+
+    Buffer vertBuf, prevPosBuf, posReadback;
+    if (!restRenderVerts.empty()) {
+        vertBuf.upload(gpu, std::as_bytes(std::span(restRenderVerts)),
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    } else {
+        vertBuf.create(gpu, sizeof(Vertex), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    }
+    prevPosBuf.create(gpu, static_cast<VkDeviceSize>(rCount) * sizeof(glm::vec4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    posReadback.create(gpu, static_cast<VkDeviceSize>(pCount) * sizeof(glm::vec4),
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+
+    const size_t renderDstBytes = static_cast<size_t>(vertBuf.bytes + prevPosBuf.bytes);
+    const size_t totalVramBytes = ps.totalGpuBytes + renderDstBytes;
+
+    std::cout << "\n=== Cloth GPU Deep Profile (" << opt.fixturesDir.string() << ") ===\n";
+    std::cout << "  Mesh: " << ps.particleCount << "p (" << ps.freeCount << " free), "
+              << ps.triangleCount << " tris (" << ps.triColors << " colors -> " << ps.triSplitColor << " single + "
+              << ps.triFusedGroups << " fused), " << ps.hingeCount << " hinges (" << ps.hingeColors << " colors -> "
+              << ps.hingeSplitColor << " single + " << ps.hingeFusedGroups << " fused), "
+              << ps.proxyCount << " proxies (L1=" << ps.layer1Count << ", L2=" << ps.layer2Count << "), "
+              << ps.bindingCount << " rv, " << ps.renderTriCount << " rtri\n";
+    std::cout << std::fixed << std::setprecision(2)
+              << "  VRAM: solver=" << (double(ps.totalGpuBytes) / 1048576.0)
+              << " MiB (pdMeta=" << (double(ps.pdMetaBytes) / 1048576.0)
+              << ", pdCoeff=" << (double(ps.pdCoeffBytes) / 1048576.0)
+              << ", fused=" << (double(ps.fusedDataBytes) / 1048576.0)
+              << ") + render_dst=" << (double(renderDstBytes) / 1048576.0)
+              << " MiB = " << (double(totalVramBytes) / 1048576.0) << " MiB\n";
+
+    std::cout << "  PD Levels (" << ps.pdLevels.size() << "):\n";
+    nlohmann::json pdLevelsJson = nlohmann::json::array();
+    for (size_t li = 0; li < ps.pdLevels.size(); ++li) {
+        const auto& ls = ps.pdLevels[li];
+        std::cout << "    L" << li << ": blocks=" << ls.numBlocks << " fwdRows=" << ls.fwdRows
+                  << " retained=" << ls.retainedRows << " maxNb=" << ls.maxNb << " maxNn=" << ls.maxNn
+                  << " sumNb2=" << ls.sumNb2 << " sumNbNn=" << ls.sumNbNn
+                  << " Q=" << (double(ls.qFloats * 4u) / 1048576.0) << " MiB"
+                  << " T=" << (double(ls.tFloats * 4u) / 1048576.0) << " MiB\n";
+        pdLevelsJson.push_back({
+            {"level", li}, {"blocks", ls.numBlocks}, {"fwd_rows", ls.fwdRows}, {"retained", ls.retainedRows},
+            {"max_nb", ls.maxNb}, {"max_nn", ls.maxNn}, {"sum_nb2", ls.sumNb2}, {"sum_nb_nn", ls.sumNbNn},
+            {"q_bytes", ls.qFloats * 4u}, {"t_bytes", ls.tFloats * 4u},
+        });
+    }
+
+    std::cout << "  Per-tick structural I/O: dispatches=" << ps.totalDispatches
+              << " barriers=" << ps.totalBarriers << " fills=" << ps.totalBufferFills
+              << " copies=" << ps.totalBufferCopies
+              << " hostUpload=" << (double(ps.hostUploadBytes) / 1024.0) << " KiB"
+              << " uniqueSubstepFootprint=" << (double(ps.uniqueSubstepFootprintBytes) / 1048576.0) << " MiB\n";
+    std::cout << "  Shader-issued traffic/tick: read=" << (double(ps.totalReadBytes) / 1048576.0)
+              << " MiB + write=" << (double(ps.totalWriteBytes) / 1048576.0)
+              << " MiB = " << (double(ps.totalReadBytes + ps.totalWriteBytes) / 1048576.0) << " MiB\n";
+    nlohmann::json passesIoJson = nlohmann::json::array();
+    for (const auto& pi : ps.passes) {
+        std::cout << "    " << std::left << std::setw(18) << pi.name << std::right
+                  << " disp=" << std::setw(3) << pi.dispatches
+                  << " bar=" << std::setw(3) << pi.barriers
+                  << " fill=" << pi.fills
+                  << " read=" << std::setw(6) << (double(pi.readBytes) / 1048576.0) << " MiB"
+                  << " write=" << std::setw(5) << (double(pi.writeBytes) / 1048576.0) << " MiB\n";
+        passesIoJson.push_back({
+            {"name", pi.name}, {"dispatches", pi.dispatches}, {"barriers", pi.barriers},
+            {"fills", pi.fills}, {"read_bytes", pi.readBytes}, {"write_bytes", pi.writeBytes},
+        });
+    }
+
+    BenchCmd runner(gpu);
+    constexpr float dt = 1.f / 60.f;
+    auto makeXferTarget = [&](const glm::mat4& root, float alpha, bool histValid) {
+        ClothGpuTransferTarget t{};
+        t.vertices = vertBuf.handle;
+        t.verticesBytes = vertBuf.bytes;
+        t.previousPositions = prevPosBuf.handle;
+        t.previousPositionsBytes = prevPosBuf.bytes;
+        t.displayRoot = root;
+        t.alpha = alpha;
+        t.historyValid = histValid;
+        return t;
+    };
+
+    // 1. Output Parity Check (still 15t, active sprint run 8t from t=18, active sprint run no-colliders 15t from t=18)
+    auto checkParity = [&](const char* tag, MotionKind mk, uint32_t startTick, uint32_t ticks, bool dropColliders,
+                           double& outPosSum) -> double {
+        ClothAsset a = cloth;
+        if (dropColliders) a.colliders.clear();
+        ClothCpuSolver cpu(a, renderIndices, cfg);
+        ClothGpuSolver gSol(gpu, a, renderIndices, cfg);
+        MotionWind wind;
+        PoseState pPrev = evalMotionPose(mk, startTick);
+        SimPose spInit{pPrev.root, pPrev.skinJoints, pPrev.skinJoints, 0u, startTick * dt};
+        cpu.reset(spInit);
+        {
+            auto cmd = runner.begin();
+            gSol.recordReset(cmd, spInit);
+            runner.finish(std::string("parity reset ") + tag);
+        }
+        double maxErrMm = 0.0;
+        outPosSum = 0.0;
+        for (uint32_t tk = 1; tk <= ticks; ++tk) {
+            PoseState pCur = evalMotionPose(mk, startTick + tk);
+            SimPose sp0{pPrev.root, pPrev.skinJoints, pPrev.skinJoints, 0u, (startTick + tk - 1u) * dt};
+            SimPose sp1{pCur.root, pCur.skinJoints, pCur.skinJoints, 0u, (startTick + tk) * dt};
+            cpu.step(dt, sp0, sp1, wind);
+            gSol.prepareTick(dt, sp0, sp1, wind);
+            auto cmd = runner.begin();
+            gSol.recordStep(cmd);
+            gSol.recordReadbackPositions(cmd, posReadback);
+            runner.finish(std::string("parity step ") + tag);
+            const auto* gp = static_cast<const glm::vec4*>(posReadback.read());
+            const auto cp = cpu.positions();
+            double tickMax = 0.0;
+            for (uint32_t i = 0; i < pCount; ++i) {
+                tickMax = std::max(tickMax, double(glm::distance(glm::vec3(gp[i]), cp[i])) * 1000.0);
+                if (tk == ticks) outPosSum += double(gp[i].x) + double(gp[i].y) * 2.0 + double(gp[i].z) * 3.0;
+            }
+            maxErrMm = std::max(maxErrMm, tickMax);
+            pPrev = std::move(pCur);
+        }
+        return maxErrMm;
+    };
+
+    double sigStill = 0.0, sigRun8 = 0.0, sigNoCol = 0.0;
+    const double parStillMm = checkParity("still15", MotionKind::gust, 0u, 15u, false, sigStill);
+    const double parRun8Mm = checkParity("run8", MotionKind::runStartStop, 18u, 8u, false, sigRun8);
+    const double parNoColMm = checkParity("nocol15", MotionKind::runStartStop, 18u, 15u, true, sigNoCol);
+    std::cout << std::setprecision(5)
+              << "  Parity vs CPU: still(15t)=" << parStillMm << " mm, run(8t)=" << parRun8Mm
+              << " mm, run-nocolliders(15t)=" << parNoColMm << " mm\n"
+              << std::setprecision(9)
+              << "  GPU pos signatures: still15=" << sigStill << " run8=" << sigRun8 << " nocol15=" << sigNoCol << "\n";
+
+    // Precompute sprint & still poses so timing loops spend minimal CPU time.
+    const uint32_t frames = opt.frames;
+    const uint32_t warmup = opt.warmup;
+    const uint32_t totalN = warmup + frames;
+    std::vector<PoseState> runPoses(totalN + 1u);
+    for (uint32_t f = 0; f <= totalN; ++f) runPoses[f] = evalMotionPose(MotionKind::runStartStop, 18u + (f % 120u));
+    const PoseState stillPose = evalMotionPose(MotionKind::gust, 0u);
+
+    const uint32_t substeps = std::max(1u, cfg.substeps);
+    const uint32_t queriesPerFrame = 2u + substeps * 9u + 3u;
+    static const char* kStageNames[13] = {
+        "tick_setup", "predict", "pre_collide", "pd_tri_rhs", "pd_factor", "hinges",
+        "ext_limit", "proxy_layers", "post_collide", "integrate", "transfer_pos", "normals_tangents", "total"
+    };
+
+    auto extractStages = [&](const BigTimerPool& tp, const std::vector<uint64_t>& ts, uint32_t firstQ,
+                             std::array<double, 13>& out) {
+        out.fill(0.0);
+        out[0] = tp.deltaMs(ts, firstQ + 0u, firstQ + 1u);
+        uint32_t base = firstQ + 1u;
+        for (uint32_t s = 0; s < substeps; ++s) {
+            out[1] += tp.deltaMs(ts, base + 0u, base + 1u);
+            out[2] += tp.deltaMs(ts, base + 1u, base + 2u);
+            out[3] += tp.deltaMs(ts, base + 2u, base + 3u);
+            out[4] += tp.deltaMs(ts, base + 3u, base + 4u);
+            out[5] += tp.deltaMs(ts, base + 4u, base + 5u);
+            out[6] += tp.deltaMs(ts, base + 5u, base + 6u);
+            out[7] += tp.deltaMs(ts, base + 6u, base + 7u);
+            out[8] += tp.deltaMs(ts, base + 7u, base + 8u);
+            out[9] += tp.deltaMs(ts, base + 8u, base + 9u);
+            base += 9u;
+        }
+        const uint32_t xBase = firstQ + 2u + substeps * 9u;
+        out[10] = tp.deltaMs(ts, xBase + 0u, xBase + 1u);
+        out[11] = tp.deltaMs(ts, xBase + 1u, xBase + 2u);
+        out[12] = tp.deltaMs(ts, firstQ + 0u, xBase + 2u);
+    };
+
+    // =========================================================================
+    // Mode 1: Synchronous per-frame submit (reproduces r4_plain & diagnoses tail)
+    // =========================================================================
+    std::array<std::vector<double>, 13> syncStages;
+    std::string clkSyncStart = queryGpuClock(), clkSyncMid, clkSyncSlow = "none", clkSyncEnd;
+    bool capturedSlowClk = false;
+    {
+        BigTimerPool tp(gpu, queriesPerFrame);
+        MotionWind wind;
+        SimPose spInit{runPoses[0].root, runPoses[0].skinJoints, runPoses[0].skinJoints, 0u, 18u * dt};
+        {
+            auto cmd = runner.begin();
+            gpuSolver.recordReset(cmd, spInit);
+            runner.finish("sync_run reset");
+        }
+        for (uint32_t f = 0; f < totalN; ++f) {
+            if (f == warmup + frames / 2u) clkSyncMid = queryGpuClock();
+            SimPose sp0{runPoses[f].root, runPoses[f].skinJoints, runPoses[f].skinJoints, 0u, f * dt};
+            SimPose sp1{runPoses[f + 1u].root, runPoses[f + 1u].skinJoints, runPoses[f + 1u].skinJoints, 0u, (f + 1u) * dt};
+            gpuSolver.prepareTick(dt, sp0, sp1, wind);
+            auto cmd = runner.begin();
+            tp.reset(cmd, queriesPerFrame);
+            ClothGpuTimers gt{tp.pool, 0u, nullptr, nullptr, nullptr};
+            gpuSolver.recordStep(cmd, &gt);
+            gpuSolver.recordTransfer(cmd, makeXferTarget(runPoses[f + 1u].root, 1.f, f > 0u), &gt);
+            runner.finish("sync_run frame");
+            if (f >= warmup) {
+                auto ts = tp.read(queriesPerFrame, "sync_run");
+                std::array<double, 13> row{};
+                extractStages(tp, ts, 0u, row);
+                for (int k = 0; k < 13; ++k) syncStages[k].push_back(row[k]);
+                if (!capturedSlowClk && syncStages[12].size() > 4u && row[12] > syncStages[12][0] * 1.5) {
+                    clkSyncSlow = queryGpuClock();
+                    capturedSlowClk = true;
+                }
+            }
+        }
+        clkSyncEnd = queryGpuClock();
+    }
+
+    const FullDist syncTotDist = computeDist(syncStages[12]);
+    std::array<uint32_t, 6> syncHist{};
+    std::vector<uint32_t> slowIdx;
+    const double slowThresh = syncTotDist.p50 * 1.5;
+    std::array<double, 13> fastSum{}, slowSum{};
+    uint32_t fastCnt = 0u, slowCnt = 0u;
+    for (uint32_t i = 0; i < syncStages[12].size(); ++i) {
+        const double v = syncStages[12][i];
+        if (v < 0.5) ++syncHist[0];
+        else if (v < 0.8) ++syncHist[1];
+        else if (v < 1.2) ++syncHist[2];
+        else if (v < 2.0) ++syncHist[3];
+        else if (v < 4.0) ++syncHist[4];
+        else ++syncHist[5];
+        if (v > slowThresh) {
+            slowIdx.push_back(i);
+            for (int k = 0; k < 13; ++k) slowSum[k] += syncStages[k][i];
+            ++slowCnt;
+        } else {
+            for (int k = 0; k < 13; ++k) fastSum[k] += syncStages[k][i];
+            ++fastCnt;
+        }
+    }
+
+    std::cout << std::fixed << std::setprecision(3)
+              << "\n--- Mode 1: sync_run (1 tick/submit, " << frames << "f, clk start=[" << clkSyncStart
+              << "] mid=[" << clkSyncMid << "] slow=[" << clkSyncSlow << "] end=[" << clkSyncEnd << "]) ---\n"
+              << "  total dist: min=" << syncTotDist.minV << " p10=" << syncTotDist.p10
+              << " p25=" << syncTotDist.p25 << " p50=" << syncTotDist.p50
+              << " p75=" << syncTotDist.p75 << " p90=" << syncTotDist.p90
+              << " p95=" << syncTotDist.p95 << " p99=" << syncTotDist.p99
+              << " max=" << syncTotDist.maxV << " mean=" << syncTotDist.mean
+              << " sd=" << syncTotDist.stddev << " ms\n"
+              << "  histogram [<0.5, 0.5-0.8, 0.8-1.2, 1.2-2.0, 2.0-4.0, >=4.0 ms]: ["
+              << syncHist[0] << ", " << syncHist[1] << ", " << syncHist[2] << ", "
+              << syncHist[3] << ", " << syncHist[4] << ", " << syncHist[5] << "]\n"
+              << "  slow ticks (>1.5x p50 = " << slowThresh << " ms): count=" << slowCnt << "/" << frames;
+    if (!slowIdx.empty()) {
+        std::cout << " first=" << slowIdx.front() << " last=" << slowIdx.back();
+        if (fastCnt > 0u) {
+            std::cout << "  slow/fast ratio: total=" << std::setprecision(2)
+                      << ((slowSum[12] / slowCnt) / (fastSum[12] / fastCnt)) << "x"
+                      << " pd_factor=" << ((slowSum[4] / slowCnt) / (fastSum[4] / fastCnt)) << "x"
+                      << " transfer=" << ((slowSum[10] / slowCnt) / (fastSum[10] / fastCnt)) << "x"
+                      << " normals=" << ((slowSum[11] / slowCnt) / (fastSum[11] / fastCnt)) << "x";
+        }
+    }
+    std::cout << "\n";
+
+    // =========================================================================
+    // Mode 2 & Mode 3: Steady P0 Boost Clock (4 ticks/submit, zero CPU gaps)
+    // =========================================================================
+    auto runBatched = [&](const char* label, bool useStill,
+                          std::array<std::vector<double>, 13>& outStages,
+                          double& outNoTimersMeanMs, double& outNoTimersP50Ms,
+                          std::string& clkStart, std::string& clkEnd) {
+        constexpr uint32_t kBatch = 4u; // Matches ClothGpuSolver kRingSlots = 4
+        BigTimerPool tp(gpu, kBatch * queriesPerFrame);
+        BigTimerPool tpMin(gpu, kBatch * 2u);
+        MotionWind wind;
+        const PoseState& p0 = useStill ? stillPose : runPoses[0];
+        SimPose spInit{p0.root, p0.skinJoints, p0.skinJoints, 0u, 0.f};
+        {
+            auto cmd = runner.begin();
+            gpuSolver.recordReset(cmd, spInit);
+            runner.finish(std::string(label) + " reset");
+        }
+        // Short GPU boost spin: 16 back-to-back ticks (4 batches) to lift card cleanly into P0 before measuring.
+        const uint32_t warmBatches = std::max(4u, (warmup + kBatch - 1u) / kBatch);
+        const uint32_t measBatches = std::max(1u, (frames + kBatch - 1u) / kBatch);
+        uint32_t fi = 0u;
+        for (uint32_t b = 0; b < warmBatches; ++b) {
+            auto cmd = runner.begin();
+            for (uint32_t k = 0; k < kBatch; ++k) {
+                const PoseState& pa = useStill ? stillPose : runPoses[fi % totalN];
+                const PoseState& pb = useStill ? stillPose : runPoses[(fi + 1u) % totalN];
+                SimPose sp0{pa.root, pa.skinJoints, pa.skinJoints, 0u, fi * dt};
+                SimPose sp1{pb.root, pb.skinJoints, pb.skinJoints, 0u, (fi + 1u) * dt};
+                gpuSolver.prepareTick(dt, sp0, sp1, wind);
+                gpuSolver.recordStep(cmd);
+                gpuSolver.recordTransfer(cmd, makeXferTarget(glm::mat4(1.f), 1.f, true));
+                ++fi;
+            }
+            runner.finish(std::string(label) + " warmup");
+        }
+        clkStart = queryGpuClock();
+        for (uint32_t b = 0; b < measBatches; ++b) {
+            auto cmd = runner.begin();
+            tp.reset(cmd, kBatch * queriesPerFrame);
+            for (uint32_t k = 0; k < kBatch; ++k) {
+                const PoseState& pa = useStill ? stillPose : runPoses[fi % totalN];
+                const PoseState& pb = useStill ? stillPose : runPoses[(fi + 1u) % totalN];
+                SimPose sp0{pa.root, pa.skinJoints, pa.skinJoints, 0u, fi * dt};
+                SimPose sp1{pb.root, pb.skinJoints, pb.skinJoints, 0u, (fi + 1u) * dt};
+                gpuSolver.prepareTick(dt, sp0, sp1, wind);
+                ClothGpuTimers gt{tp.pool, k * queriesPerFrame, nullptr, nullptr, nullptr};
+                gpuSolver.recordStep(cmd, &gt);
+                gpuSolver.recordTransfer(cmd, makeXferTarget(glm::mat4(1.f), 1.f, true), &gt);
+                ++fi;
+            }
+            runner.finish(std::string(label) + " timed");
+            auto ts = tp.read(kBatch * queriesPerFrame, label);
+            for (uint32_t k = 0; k < kBatch && outStages[12].size() < frames; ++k) {
+                std::array<double, 13> row{};
+                extractStages(tp, ts, k * queriesPerFrame, row);
+                for (int j = 0; j < 13; ++j) outStages[j].push_back(row[j]);
+            }
+        }
+        // Minimal 2-timestamp check (zero intermediate stage timestamps) to measure timestamp overhead.
+        std::vector<double> minTotals;
+        for (uint32_t b = 0; b < measBatches; ++b) {
+            auto cmd = runner.begin();
+            tpMin.reset(cmd, kBatch * 2u);
+            for (uint32_t k = 0; k < kBatch; ++k) {
+                const PoseState& pa = useStill ? stillPose : runPoses[fi % totalN];
+                const PoseState& pb = useStill ? stillPose : runPoses[(fi + 1u) % totalN];
+                SimPose sp0{pa.root, pa.skinJoints, pa.skinJoints, 0u, fi * dt};
+                SimPose sp1{pb.root, pb.skinJoints, pb.skinJoints, 0u, (fi + 1u) * dt};
+                gpuSolver.prepareTick(dt, sp0, sp1, wind);
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, tpMin.pool, k * 2u + 0u);
+                gpuSolver.recordStep(cmd, nullptr);
+                gpuSolver.recordTransfer(cmd, makeXferTarget(glm::mat4(1.f), 1.f, true), nullptr);
+                vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, tpMin.pool, k * 2u + 1u);
+                ++fi;
+            }
+            runner.finish(std::string(label) + " notimers");
+            auto ts = tpMin.read(kBatch * 2u, label);
+            for (uint32_t k = 0; k < kBatch && minTotals.size() < frames; ++k) {
+                minTotals.push_back(tpMin.deltaMs(ts, k * 2u + 0u, k * 2u + 1u));
+            }
+        }
+        clkEnd = queryGpuClock();
+        const FullDist md = computeDist(minTotals);
+        outNoTimersMeanMs = md.mean;
+        outNoTimersP50Ms = md.p50;
+    };
+
+    std::array<std::vector<double>, 13> p0RunStages, p0StillStages;
+    double p0RunNoTimMean = 0.0, p0RunNoTimP50 = 0.0, p0StillNoTimMean = 0.0, p0StillNoTimP50 = 0.0;
+    std::string clkP0RunStart, clkP0RunEnd, clkP0StillStart, clkP0StillEnd;
+    runBatched("batched_run", false, p0RunStages, p0RunNoTimMean, p0RunNoTimP50, clkP0RunStart, clkP0RunEnd);
+    runBatched("batched_still", true, p0StillStages, p0StillNoTimMean, p0StillNoTimP50, clkP0StillStart, clkP0StillEnd);
+
+    auto printStageTable = [&](const char* title, const std::array<std::vector<double>, 13>& st,
+                               double noTimMean, double noTimP50, const std::string& c0, const std::string& c1) {
+        std::cout << "\n--- " << title << " (clk start=[" << c0 << "] end=[" << c1 << "]) ---\n";
+        for (int k = 0; k < 13; ++k) {
+            const Stats s = summarize(st[k]);
+            printRow(std::string("  ") + kStageNames[k], s);
+        }
+        const Stats tot = summarize(st[12]);
+        const double bwGbs = (double(ps.totalReadBytes + ps.totalWriteBytes) / 1e9) / std::max(1e-6, noTimP50 * 1e-3);
+        const double uniqueBwGbs = (double(ps.uniqueSubstepFootprintBytes * substeps) / 1e9) / std::max(1e-6, noTimP50 * 1e-3);
+        std::cout << std::fixed << std::setprecision(3)
+                  << "  2-query (no-stage-timers) total: mean=" << noTimMean << " p50=" << noTimP50
+                  << " ms (41-query overhead=" << (tot.median - noTimP50) << " ms)\n"
+                  << std::setprecision(1)
+                  << "  Effective shader-issued BW=" << bwGbs << " GB/s, unique-footprint BW=" << uniqueBwGbs
+                  << " GB/s (RTX 4060 peak 272 GB/s)\n";
+    };
+    printStageTable("Mode 2: batched_run (steady P0, 4 ticks/submit, active sprint)",
+                    p0RunStages, p0RunNoTimMean, p0RunNoTimP50, clkP0RunStart, clkP0RunEnd);
+    printStageTable("Mode 3: batched_still (steady P0, 4 ticks/submit, calm rest)",
+                    p0StillStages, p0StillNoTimMean, p0StillNoTimP50, clkP0StillStart, clkP0StillEnd);
+
+    // =========================================================================
+    // Mode 4: Per-Dispatch GPU Timestamp Breakdown (32 ticks in steady P0)
+    // =========================================================================
+    std::map<std::string, std::vector<double>> dispUs;
+    std::vector<std::string> dispOrder;
+    std::map<std::string, uint32_t> dispCallsPerTick;
+    {
+        constexpr uint32_t kDispTicks = 32u;
+        constexpr uint32_t kMaxQPerTick = 512u;
+        BigTimerPool tpD(gpu, kMaxQPerTick * 4u);
+        MotionWind wind;
+        SimPose spInit{stillPose.root, stillPose.skinJoints, stillPose.skinJoints, 0u, 0.f};
+        {
+            auto cmd = runner.begin();
+            gpuSolver.recordReset(cmd, spInit);
+            runner.finish("per_dispatch reset");
+        }
+        uint32_t fi = 0u;
+        for (uint32_t b = 0; b < kDispTicks / 4u; ++b) {
+            auto cmd = runner.begin();
+            tpD.reset(cmd, kMaxQPerTick * 4u);
+            std::array<std::vector<std::string>, 4> labels;
+            std::array<uint32_t, 4> qStart{};
+            std::array<uint32_t, 4> nq{};
+            uint32_t qCursor = 0u;
+            for (uint32_t k = 0; k < 4u; ++k) {
+                SimPose sp0{stillPose.root, stillPose.skinJoints, stillPose.skinJoints, 0u, fi * dt};
+                SimPose sp1{stillPose.root, stillPose.skinJoints, stillPose.skinJoints, 0u, (fi + 1u) * dt};
+                gpuSolver.prepareTick(dt, sp0, sp1, wind);
+                qStart[k] = qCursor;
+                ClothGpuTimers gt{tpD.pool, qStart[k], nullptr, &labels[k], &nq[k]};
+                gpuSolver.recordStep(cmd, &gt);
+                gpuSolver.recordTransfer(cmd, makeXferTarget(glm::mat4(1.f), 1.f, true), &gt);
+                qCursor += nq[k];
+                ++fi;
+            }
+            runner.finish("per_dispatch batch");
+            auto ts = tpD.read(qCursor, "per_dispatch");
+            for (uint32_t k = 0; k < 4u; ++k) {
+                if (b == 0u && k == 0u) {
+                    for (const auto& lbl : labels[k]) {
+                        const std::string base = stripSubstepPrefix(lbl);
+                        if (dispCallsPerTick.find(base) == dispCallsPerTick.end()) dispOrder.push_back(base);
+                        dispCallsPerTick[base]++;
+                    }
+                }
+                for (size_t i = 0; i < labels[k].size(); ++i) {
+                    const double us = tpD.deltaMs(ts, qStart[k] + static_cast<uint32_t>(i),
+                                                  qStart[k] + static_cast<uint32_t>(i + 1u)) * 1000.0;
+                    dispUs[stripSubstepPrefix(labels[k][i])].push_back(us);
+                }
+            }
+        }
+    }
+
+    std::cout << "\n--- Mode 4: Per-Dispatch Breakdown (steady P0, calm still, 32 ticks) ---\n";
+    double sumTickUs = 0.0;
+    for (const auto& name : dispOrder) {
+        const FullDist d = computeDist(dispUs[name]);
+        sumTickUs += d.p50 * dispCallsPerTick[name];
+    }
+    nlohmann::json perDispJson = nlohmann::json::array();
+    for (const auto& name : dispOrder) {
+        const FullDist d = computeDist(dispUs[name]);
+        const uint32_t calls = dispCallsPerTick[name];
+        const double tickUs = d.p50 * calls;
+        const double pct = sumTickUs > 0.0 ? (100.0 * tickUs / sumTickUs) : 0.0;
+        std::cout << "  " << std::left << std::setw(18) << name << std::right
+                  << " calls/t=" << std::setw(2) << calls
+                  << " p50/disp=" << std::fixed << std::setprecision(2) << std::setw(6) << d.p50 << " us"
+                  << " mean/disp=" << std::setw(6) << d.mean << " us"
+                  << " tickSum=" << std::setw(6) << tickUs << " us (" << std::setprecision(1) << std::setw(4) << pct << "%)\n";
+        perDispJson.push_back({
+            {"name", name}, {"calls_per_tick", calls}, {"p50_us_per_dispatch", d.p50},
+            {"mean_us_per_dispatch", d.mean}, {"tick_sum_us", tickUs}, {"pct", pct},
+        });
+    }
+
+    auto stageMapJson = [&](const std::array<std::vector<double>, 13>& st) {
+        nlohmann::json j;
+        for (int k = 0; k < 13; ++k) j[kStageNames[k]] = distJson(computeDist(st[k]));
+        return j;
+    };
+
+    return {
+        {"fixture", opt.fixturesDir.string()},
+        {"particles", ps.particleCount},
+        {"free_dofs", ps.freeCount},
+        {"sim_triangles", ps.triangleCount},
+        {"hinges", ps.hingeCount},
+        {"proxies", ps.proxyCount},
+        {"render_verts", ps.bindingCount},
+        {"render_triangles", ps.renderTriCount},
+        {"vram_solver_bytes", ps.totalGpuBytes},
+        {"vram_render_dst_bytes", renderDstBytes},
+        {"vram_total_bytes", totalVramBytes},
+        {"pd_meta_bytes", ps.pdMetaBytes},
+        {"pd_coeff_bytes", ps.pdCoeffBytes},
+        {"fused_data_bytes", ps.fusedDataBytes},
+        {"pd_levels", pdLevelsJson},
+        {"dispatches_per_tick", ps.totalDispatches},
+        {"barriers_per_tick", ps.totalBarriers},
+        {"buffer_fills_per_tick", ps.totalBufferFills},
+        {"buffer_copies_per_tick", ps.totalBufferCopies},
+        {"host_upload_bytes_per_tick", ps.hostUploadBytes},
+        {"shader_read_bytes_per_tick", ps.totalReadBytes},
+        {"shader_write_bytes_per_tick", ps.totalWriteBytes},
+        {"unique_substep_footprint_bytes", ps.uniqueSubstepFootprintBytes},
+        {"passes_io", passesIoJson},
+        {"parity", {
+            {"still_15t_max_mm", parStillMm},
+            {"run_8t_max_mm", parRun8Mm},
+            {"run_nocol_15t_max_mm", parNoColMm},
+            {"sig_still15", sigStill},
+            {"sig_run8", sigRun8},
+            {"sig_nocol15", sigNoCol},
+        }},
+        {"sync_run", {
+            {"clock_start", clkSyncStart}, {"clock_mid", clkSyncMid}, {"clock_slow", clkSyncSlow}, {"clock_end", clkSyncEnd},
+            {"stages", stageMapJson(syncStages)},
+            {"frame_totals_ms", syncStages[12]},
+            {"histogram", syncHist},
+            {"slow_count", slowCnt},
+            {"slow_indices", slowIdx},
+        }},
+        {"batched_run", {
+            {"clock_start", clkP0RunStart}, {"clock_end", clkP0RunEnd},
+            {"stages", stageMapJson(p0RunStages)},
+            {"no_stage_timers_mean_ms", p0RunNoTimMean},
+            {"no_stage_timers_p50_ms", p0RunNoTimP50},
+        }},
+        {"batched_still", {
+            {"clock_start", clkP0StillStart}, {"clock_end", clkP0StillEnd},
+            {"stages", stageMapJson(p0StillStages)},
+            {"no_stage_timers_mean_ms", p0StillNoTimMean},
+            {"no_stage_timers_p50_ms", p0StillNoTimP50},
+        }},
+        {"per_dispatch", perDispJson},
     };
 }
 

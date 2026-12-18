@@ -5,6 +5,7 @@
 #include <tatara/sim.hpp>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace tatara {
@@ -89,11 +90,68 @@ struct ClothGpuTransferTarget {
 };
 
 // Optional GPU timestamp query slots for per-stage profiling (zero overhead when pool == VK_NULL_HANDLE).
-// Requires at least `2 + substeps * 9 + 3` queries (41 for 4 substeps) in `pool`.
+// Stage mode (dispatchLabels == nullptr): requires at least `2 + substeps * 9 + 3` queries (41 for 4 substeps).
+// Per-dispatch mode (dispatchLabels != nullptr): writes 1 start timestamp + 1 after every dispatch/fill.
 struct ClothGpuTimers {
     VkQueryPool pool{};
     uint32_t firstQuery{};
-    uint64_t* writtenMask{}; // Optional bitmask updated for each vkCmdWriteTimestamp2 slot written
+    uint64_t* writtenMask{}; // Optional bitmask updated for each vkCmdWriteTimestamp2 slot written (< 64)
+    std::vector<std::string>* dispatchLabels{}; // Optional per-dispatch label trace
+    uint32_t* nextQuery{}; // Cursor (relative to firstQuery) used when dispatchLabels != nullptr
+};
+
+struct ClothGpuPdLevelStats {
+    uint32_t numBlocks{};
+    uint32_t fwdRows{};
+    uint32_t retainedRows{};
+    uint32_t maxNb{};
+    uint32_t maxNn{};
+    uint64_t sumNb2{};
+    uint64_t sumNbNn{};
+    uint64_t qFloats{};
+    uint64_t tFloats{};
+};
+
+struct ClothGpuPassIo {
+    std::string name;
+    uint32_t dispatches{};
+    uint32_t barriers{};
+    uint32_t fills{};
+    uint64_t readBytes{};
+    uint64_t writeBytes{};
+};
+
+struct ClothGpuProfileStats {
+    uint32_t particleCount{};
+    uint32_t freeCount{};
+    uint32_t triangleCount{};
+    uint32_t hingeCount{};
+    uint32_t proxyCount{};
+    uint32_t layer1Count{};
+    uint32_t layer2Count{};
+    uint32_t capsuleCount{};
+    uint32_t bindingCount{};
+    uint32_t renderTriCount{};
+    uint32_t triColors{};
+    uint32_t triSplitColor{};
+    uint32_t triFusedGroups{};
+    uint32_t hingeColors{};
+    uint32_t hingeSplitColor{};
+    uint32_t hingeFusedGroups{};
+    size_t pdMetaBytes{};
+    size_t pdCoeffBytes{};
+    size_t fusedDataBytes{};
+    size_t totalGpuBytes{};
+    uint32_t totalDispatches{};
+    uint32_t totalBarriers{};
+    uint32_t totalBufferFills{};
+    uint32_t totalBufferCopies{};
+    uint64_t hostUploadBytes{};
+    uint64_t totalReadBytes{};
+    uint64_t totalWriteBytes{};
+    uint64_t uniqueSubstepFootprintBytes{};
+    std::vector<ClothGpuPdLevelStats> pdLevels;
+    std::vector<ClothGpuPassIo> passes;
 };
 
 struct ClothFaultStats {
@@ -231,6 +289,9 @@ public:
     // Total device-local + upload GPU memory owned by this solver instance (bytes).
     size_t gpuMemoryBytes() const { return totalGpuBytes_; }
 
+    // Analytical per-tick dispatch, barrier, buffer-fill, PD-level, and memory-traffic stats (zero math impact).
+    ClothGpuProfileStats profileStats() const;
+
 private:
     void buildTopologyAndUpload(std::span<const uint32_t> renderTriangles);
     void createPipelines();
@@ -253,14 +314,20 @@ private:
     uint32_t layer2Count_{};
     uint32_t freeCount_{};
     uint32_t pdNumLevels_{};
-    std::vector<uint32_t> pdLevelFwdCounts_; // interiorRowCount + retainedCount per level
-    std::vector<uint32_t> pdLevelIntCounts_; // interiorRowCount per level
+    std::vector<uint32_t> pdLevelFwdGroups_; // blockCount + retainedCount (32-thread WGs) per level
+    std::vector<uint32_t> pdLevelBackGroups_; // 64-row block tile WGs per level
+    std::vector<ClothGpuPdLevelStats> pdLevelStats_;
     uint32_t triSplitColor_{};
     uint32_t triFusedGroupCount_{};
     uint32_t triFusedHeaderOff_{};
+    uint32_t triFusedVertSum_{};
     uint32_t hingeSplitColor_{};
     uint32_t hingeFusedGroupCount_{};
     uint32_t hingeFusedHeaderOff_{};
+    uint32_t hingeFusedVertSum_{};
+    uint64_t totalVertIncidentTris_{};
+    uint64_t freeVertIncidentTris_{};
+    uint64_t totalRenderVertTris_{};
     glm::vec3 regionCentroid_[4]{};
     bool regionActive_[4]{};
     std::vector<WorldCapsule> worldCapsules_;

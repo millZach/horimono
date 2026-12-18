@@ -119,6 +119,16 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     const auto assembled = path / (name + ".glb");
     if (fs::is_regular_file(assembled)) {
         parts.push_back(assembled);
+        std::vector<fs::path> ignored;
+        for (const auto& entry : fs::directory_iterator(path)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
+            auto file = entry.path().filename();
+            if (file != "skeleton.glb" && file != assembled.filename()) ignored.push_back(entry.path());
+        }
+        std::ranges::sort(ignored);
+        for (const auto& extra : ignored)
+            std::cout << name << ": ignoring " << extra.filename().string()
+                      << " because " << assembled.filename().string() << " exists\n";
     } else {
         for (const auto& entry : fs::directory_iterator(path)) {
             if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;

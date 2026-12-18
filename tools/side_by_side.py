@@ -397,7 +397,7 @@ def load_views(path: Path):
     if not isinstance(data, list) or not data:
         raise ValueError(f"Expected a non-empty JSON list of views in {path}")
     for entry in data:
-        for key in ("name", "camera", "hour", "reference"):
+        for key in ("name", "camera", "reference"):
             if key not in entry:
                 raise ValueError(f"View missing {key!r} in {path}: {entry}")
     return data
@@ -408,23 +408,35 @@ def resolve_reference(art: Path, ref_spec: str) -> Path:
     return ref if ref.is_absolute() else (art / ref)
 
 
+def clear_stale_outputs(out_dir: Path):
+    """Remove prior pairs and overview sheet so stale pictures can never look current."""
+    if not out_dir.is_dir():
+        return
+    sheet = out_dir / "sheet.png"
+    if sheet.is_file():
+        sheet.unlink()
+    for pattern in ("*-pair.png", "*-pair-quarter.png"):
+        for path in out_dir.glob(pattern):
+            if path.is_file():
+                path.unlink()
+
+
 def run_views(art: Path, views_path: Path, out_dir: Path, exe: Path, *,
               frames=64, validate=False, timeout=180, use_pil=None):
     views = load_views(views_path)
     if not art.is_dir():
         print(f"No art folder at {art}; skipping side-by-side capture.")
         return 0
+    clear_stale_outputs(out_dir)
     scenes = sorted({v.get("scene", "yard") for v in views})
     for scene in scenes:
         cooked = art / "cooked" / f"{scene}.scene"
         if not cooked.is_file():
-            print(f"No cooked art at {cooked}; skipping side-by-side capture.")
-            return 0
+            raise FileNotFoundError(f"Missing cooked scene: {cooked} (run tatara-cook first)")
     for v in views:
         ref_path = resolve_reference(art, v["reference"])
         if not ref_path.is_file():
-            print(f"No reference picture at {ref_path}; skipping side-by-side capture.")
-            return 0
+            raise FileNotFoundError(f"Missing reference picture for view {v['name']!r}: {ref_path}")
     if not exe.is_file():
         raise FileNotFoundError(f"Game executable not found: {exe}")
 
@@ -435,7 +447,7 @@ def run_views(art: Path, views_path: Path, out_dir: Path, exe: Path, *,
         name = v["name"]
         scene = v.get("scene", "yard")
         camera = v["camera"]
-        hour = float(v["hour"])
+        hour = v.get("hour")
         ref_path = resolve_reference(art, v["reference"])
         ref_img = crop_image(open_rgb(ref_path, use_pil=use_pil), v.get("crop"))
         size = v.get("size") or list(ref_img.size)
@@ -445,18 +457,19 @@ def run_views(art: Path, views_path: Path, out_dir: Path, exe: Path, *,
             "--art", str(art),
             "--scene", scene,
             "--camera", camera,
-            "--time", str(hour),
             "--size", f"{int(size[0])}x{int(size[1])}",
             "--frames", str(frames),
             "--capture", str(raw_out),
         ]
+        if hour is not None:
+            cmd.extend(["--time", str(float(hour))])
         if validate:
             cmd.append("--validate")
         print("+", *cmd, flush=True)
         subprocess.run(cmd, check=True, timeout=timeout)
 
         game_img = open_rgb(raw_out, use_pil=use_pil)
-        clock = format_hour(hour)
+        clock = format_hour(float(hour)) if hour is not None else "default"
         left_tag = f"ref · {name}"
         right_tag = f"game · {camera} {clock}"
         pair = make_pair(ref_img, game_img, left_tag, right_tag, gap=16, use_pil=use_pil)

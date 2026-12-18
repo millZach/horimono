@@ -85,20 +85,99 @@ class SideBySideTests(unittest.TestCase):
         self.assertIn("No art folder", result.stdout)
         self.assertFalse((self.root / "out").exists())
 
-    def test_missing_cooked_scene_exits_cleanly(self):
-        art = self.root / "art"
+    def test_missing_cooked_scene_fails_and_clears_stale(self):
+        art = self.root / "art-uncooked"
         art.mkdir()
-        views = self.root / "views.json"
+        out = self.root / "out-uncooked"
+        write_solid_png(out / "stale-pair.png", 20, 20, (1, 2, 3))
+        write_solid_png(out / "stale-pair-quarter.png", 10, 10, (1, 2, 3))
+        write_solid_png(out / "sheet.png", 20, 20, (1, 2, 3))
+        views = self.root / "views-uncooked.json"
         views.write_text(json.dumps([
             {"name": "v", "scene": "yard", "camera": "cam", "hour": 7.5, "reference": "refs/a.png", "crop": None}
         ]))
         result = subprocess.run(
             [sys.executable, str(TOOLS / "side_by_side.py"),
-             "--art", str(art), "--views", str(views), "--out", str(self.root / "out")],
+             "--art", str(art), "--views", str(views), "--out", str(out)],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("No cooked art", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("yard.scene", result.stderr)
+        self.assertFalse((out / "stale-pair.png").exists())
+        self.assertFalse((out / "stale-pair-quarter.png").exists())
+        self.assertFalse((out / "sheet.png").exists())
+
+    def test_missing_reference_fails_and_clears_stale(self):
+        art = self.root / "art-badref"
+        (art / "cooked").mkdir(parents=True)
+        (art / "cooked" / "yard.scene").write_bytes(b"placeholder")
+        out = self.root / "out-badref"
+        write_solid_png(out / "old-pair.png", 20, 20, (1, 2, 3))
+        write_solid_png(out / "old-pair-quarter.png", 10, 10, (1, 2, 3))
+        write_solid_png(out / "sheet.png", 20, 20, (1, 2, 3))
+        views = self.root / "views-badref.json"
+        views.write_text(json.dumps([
+            {"name": "v", "scene": "yard", "camera": "cam", "hour": 7.5,
+             "reference": "refs/misspelt.png", "crop": None}
+        ]))
+        result = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--art", str(art), "--views", str(views), "--out", str(out)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("misspelt.png", result.stderr)
+        self.assertFalse((out / "old-pair.png").exists())
+        self.assertFalse((out / "old-pair-quarter.png").exists())
+        self.assertFalse((out / "sheet.png").exists())
+
+    def test_mid_run_capture_failure_clears_stale_outputs(self):
+        art = self.root / "art-fail"
+        (art / "cooked").mkdir(parents=True)
+        (art / "cooked" / "fixture.scene").write_bytes(b"placeholder")
+        write_solid_png(art / "refs" / "a.png", 40, 40, (200, 100, 50))
+        write_solid_png(art / "refs" / "b.png", 40, 40, (50, 100, 200))
+        out = self.root / "out-fail"
+        write_solid_png(out / "stale-pair.png", 20, 20, (9, 9, 9))
+        write_solid_png(out / "sheet.png", 20, 20, (9, 9, 9))
+        views = self.root / "views-fail.json"
+        views.write_text(json.dumps([
+            {"name": "first", "scene": "fixture", "camera": "v-wide", "hour": 7.5,
+             "size": [40, 40], "reference": "refs/a.png", "crop": None},
+            {"name": "second", "scene": "fixture", "camera": "BOOM", "hour": 7.5,
+             "size": [40, 40], "reference": "refs/b.png", "crop": None},
+        ]))
+        script = self.root / "fail_second.py"
+        script.write_text(
+            "import struct, sys, zlib\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "cam = args[args.index('--camera') + 1]\n"
+            "if cam == 'BOOM': sys.exit(2)\n"
+            "w, h = (int(x) for x in args[args.index('--size') + 1].split('x'))\n"
+            "out = Path(args[args.index('--capture') + 1])\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n"
+            "rows = (b'\\x00' + bytes((10, 20, 30)) * w) * h\n"
+            "ihdr = struct.pack('>2I5B', w, h, 8, 2, 0, 0, 0)\n"
+            "out.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            exe = self.root / "fail_second.cmd"
+            exe.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        else:
+            exe = self.root / "fail_second.sh"
+            exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+            exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+        result = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--art", str(art), "--views", str(views), "--out", str(out), "--exe", str(exe)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((out / "stale-pair.png").exists())
+        self.assertFalse((out / "sheet.png").exists())
 
     def _run_synthetic_suite(self, use_pil):
         art = self.root / ("art-pil" if use_pil else "art-stdlib")

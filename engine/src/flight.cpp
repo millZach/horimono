@@ -107,8 +107,11 @@ Camera Navigation::advance(Scene& scene, Input input, float dt, float seconds, b
     if (scene.followCamera && input.toggleCamera) detached = !detached;
     const bool flying = detached || (!scene.followCamera && windowed);
     scene.advance(dt, seconds, flying ? Input{} : input, hours);
-    if (flying) Flight::fly(camera, input, dt);
-    else camera = scene.camera(seconds);
+    if (flying) {
+        Flight::fly(camera, input, dt);
+        scene.wind.focus = camera.eye;
+        scene.wind.hasFocus = true;
+    } else camera = scene.camera(seconds);
     return camera;
 }
 } // namespace tatara

@@ -169,4 +169,22 @@ TEST_CASE("deterministic travelling wind field is exact, periodic and bounded") 
     CHECK(maxTree <= 0.17f);
     CHECK(maxCloth > 0.03f);
     CHECK(maxCloth <= 0.10f);
+    // Analytical speed bound covers finite-difference sway velocity for both trees and cloth.
+    const double stepT = 1.0 / 600.0;
+    float maxTreeV = 0.f, maxClothV = 0.f;
+    for (int i = 0; i < 200; ++i) {
+        const auto wA = tatara::makeWindField(dir, 1.f, origin, i * 0.17);
+        const auto wB = tatara::makeWindField(dir, 1.f, origin, i * 0.17 + stepT);
+        const glm::vec3 pt = origin + glm::vec3(i * 0.29f - 20.f, 4.f, (i % 13) * 1.7f - 10.f);
+        maxTreeV = std::max(maxTreeV, glm::distance(
+            tatara::windTreeDisplacement(wA, pt, 1.f, 0.23f, 1.f, 0.f),
+            tatara::windTreeDisplacement(wB, pt, 1.f, 0.23f, 1.f, 0.f)) / static_cast<float>(stepT));
+        maxClothV = std::max(maxClothV, glm::distance(
+            tatara::windClothDisplacement(wA, pt, 1.f, 0.23f, 1.f),
+            tatara::windClothDisplacement(wB, pt, 1.f, 0.23f, 1.f)) / static_cast<float>(stepT));
+    }
+    const auto unitWind = tatara::makeWindField(dir, 1.f, origin, 0.0);
+    CHECK(maxTreeV <= tatara::windMaxSpeed(unitWind, false) * 1.01f);
+    CHECK(maxClothV <= tatara::windMaxSpeed(unitWind, true) * 1.01f);
+    CHECK(tatara::windMaxSpeed(calm, false) == 0.f);
 }

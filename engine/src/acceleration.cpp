@@ -170,6 +170,7 @@ void Acceleration::update(VkCommandBuffer cmd, const World& world) {
             offset = 0;
         };
         for (size_t i : dynamicBottoms) {
+            if (!world.isDynamicActive(i)) continue;
             auto& s = *bottoms[i];
             const VkDeviceSize need = alignUp(std::max<VkDeviceSize>(1, s.updateScratchSize), alignment);
             if (!batchBuilds.empty() && offset + need > refitBytes) flush();

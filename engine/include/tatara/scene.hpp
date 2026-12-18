@@ -92,6 +92,7 @@ struct Frame {
     std::span<glm::mat4> joints;
     Input input;
     float hours = 12;
+    glm::vec3* windFocus = nullptr;
 };
 
 struct Light {
@@ -157,6 +158,8 @@ struct Wind {
     float fadeStart = 36.f;
     float fadeEnd = 46.f;
     float time = 0.f;
+    glm::vec3 focus{};
+    bool hasFocus{};
 };
 
 struct Scene {
@@ -189,7 +192,7 @@ struct Scene {
         wind.time = seconds;
         if (!update) return;
         for (auto& object : objects) object.previous = object.transform;
-        update({dt, seconds, objects, materials, joints, input, hours});
+        update({dt, seconds, objects, materials, joints, input, hours, &wind.focus});
     }
 };
 } // namespace tatara

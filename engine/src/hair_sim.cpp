@@ -59,15 +59,28 @@ struct SolveParamsGpu {
 };
 static_assert(sizeof(SolveParamsGpu) == 48 + 160 * kMaxSubsteps);
 
+struct PinnedPrecompGpu {
+    glm::vec4 edgeTanL{};  // xyz = unit rest tangent t_i, w = LDL^T subdiagonal L_i
+    glm::vec4 edgeBInvD{}; // x = strain budget B_i, y = 1 / D_i, z = 0.75 * guideOmega0, w = 0
+};
+static_assert(sizeof(PinnedPrecompGpu) == 32);
+
+struct DisplayGuidePointGpu {
+    glm::vec4 dispPosOk{};
+    glm::vec4 restPosPad{};
+    glm::vec4 qDelta{};
+};
+static_assert(sizeof(DisplayGuidePointGpu) == 48);
+
 struct DisplayParamsGpu {
     uint32_t guideCount{};
     uint32_t strandCount{};
     uint32_t pointsPerStrand{};
     uint32_t proxyVertexCount{};
     float displayAlpha{};
-    uint32_t resetHistory{};
+    uint32_t resetHistoryFromStrand{};
     uint32_t totalRenderPoints{};
-    uint32_t pad0{};
+    uint32_t slotStride{};
 };
 static_assert(sizeof(DisplayParamsGpu) == 32);
 
@@ -110,8 +123,16 @@ glm::vec3 quatRotate(glm::vec4 q, glm::vec3 v) {
     return v + q.w * t + glm::cross(qv, t);
 }
 
-glm::vec3 quatInvRotate(glm::vec4 q, glm::vec3 v) {
-    return quatRotate({-q.x, -q.y, -q.z, q.w}, v);
+glm::vec4 quatMul(glm::vec4 a, glm::vec4 b) {
+    glm::vec3 av{a.x, a.y, a.z};
+    glm::vec3 bv{b.x, b.y, b.z};
+    return {a.w * bv + b.w * av + glm::cross(av, bv), a.w * b.w - glm::dot(av, bv)};
+}
+
+glm::vec4 quatDelta(glm::vec4 qCurr, glm::vec4 qRest) {
+    glm::vec4 q = quatMul(qCurr, {-qRest.x, -qRest.y, -qRest.z, qRest.w});
+    float l2 = glm::dot(q, q);
+    return l2 > 1e-12f ? (q / std::sqrt(l2)) : glm::vec4(0.f, 0.f, 0.f, 1.f);
 }
 
 glm::vec4 nlerpHemisphere(glm::vec4 a, glm::vec4 b, float t) {
@@ -280,6 +301,52 @@ std::vector<float> computeGuideTravelBounds(const GroomAsset& asset) {
         bounds[gi] = std::max(0.05f, 2.0f * totalLen + 0.05f);
     }
     return bounds;
+}
+
+// Precompute float64 LDL^T factors for the fixed tridiagonal tangent-stretch matrix M = J J^T + eps I
+// and exact quadratic strain budgets B_i = (2*tau - tau^2)*l_i^2 - |dot(e,e) - l_i^2| (tau = 0.00085)
+// once at asset load so CPU and GPU share identical precomputed factors for doubly-pinned guides.
+std::vector<PinnedPrecompGpu> computePinnedPrecomp(const GroomAsset& asset) {
+    constexpr double kEps = 1e-5;
+    constexpr double kTau = 0.00085;
+    constexpr double kTauQuad = 2.0 * kTau - kTau * kTau; // 0.0016992775
+
+    std::vector<PinnedPrecompGpu> out(asset.guidePoints.size());
+    for (const auto& g : asset.guides) {
+        const uint32_t n = std::min(g.pointCount, 32u);
+        if (n == 0u || g.firstPoint + n > asset.guidePoints.size()) continue;
+        const float omegaAvg = 0.75f * asset.guidePoints[g.firstPoint].globalOmega;
+        std::array<glm::dvec3, 32> tang{};
+        std::array<double, 32> diag{};
+
+        for (uint32_t i = 0u; i + 1u < n; ++i) {
+            const uint32_t pt = g.firstPoint + i;
+            const auto& gp0 = asset.guidePoints[pt];
+            const auto& gp1 = asset.guidePoints[pt + 1u];
+            const glm::dvec3 e = glm::dvec3(gp1.restPosition) - glm::dvec3(gp0.restPosition);
+            const double eLen = glm::length(e);
+            tang[i] = eLen > 1e-12 ? (e / eLen) : glm::dvec3(0.0, -1.0, 0.0);
+
+            const double restL = std::max(1e-4, static_cast<double>(gp0.restLength));
+            const double l2 = restL * restL;
+            const double B = std::max(0.0, kTauQuad * l2 - std::abs(glm::dot(e, e) - l2));
+
+            const double w0 = std::max(0.0, static_cast<double>(gp0.invMass));
+            const double w1 = std::max(0.0, static_cast<double>(gp1.invMass));
+            const double a = (i == 0u) ? 0.0 : (-w0 * glm::dot(tang[i - 1u], tang[i]));
+            const double b = w0 + w1 + kEps;
+            const double L = (i == 0u) ? 0.0 : (a / diag[i - 1u]);
+            const double D = std::max(1e-6, b - L * a);
+            diag[i] = D;
+
+            out[pt].edgeTanL = {static_cast<float>(tang[i].x), static_cast<float>(tang[i].y),
+                                static_cast<float>(tang[i].z), static_cast<float>(L)};
+            out[pt].edgeBInvD = {static_cast<float>(B), static_cast<float>(1.0 / D), omegaAvg, 0.0f};
+        }
+        out[g.firstPoint + n - 1u].edgeTanL = {0.f, 0.f, 0.f, 0.f};
+        out[g.firstPoint + n - 1u].edgeBInvD = {0.f, 0.f, omegaAvg, 0.f};
+    }
+    return out;
 }
 
 void buildProxyBuffers(const GroomAsset& asset, std::vector<Vertex>& restVerts, std::vector<uint32_t>& indices,
@@ -497,6 +564,13 @@ VkShaderModule loadHairShader(Gpu& gpu, const char* entry) {
 HairSimCpu::HairSimCpu(const GroomAsset& asset, HairSimConfig config) : asset_(asset), config_(config) {
     (void)chooseSlotStride(asset_);
     guideTravelBound_ = computeGuideTravelBounds(asset_);
+    const auto precomp = computePinnedPrecomp(asset_);
+    pinnedEdgeTanL_.resize(precomp.size());
+    pinnedEdgeBInvD_.resize(precomp.size());
+    for (size_t i = 0; i < precomp.size(); ++i) {
+        pinnedEdgeTanL_[i] = precomp[i].edgeTanL;
+        pinnedEdgeBInvD_[i] = precomp[i].edgeBInvD;
+    }
     const size_t nGuidePts = asset_.guidePoints.size();
     prevPos_.resize(nGuidePts);
     currPos_.resize(nGuidePts);
@@ -535,6 +609,7 @@ void HairSimCpu::reset(const SimPose& pose) {
     prevTickHead_ = currTickHead_ = prevDisplayHead_ = displayHead_ = head;
     initialized_ = true;
     resetRenderHistory_ = true;
+    prevActiveStrandCount_ = 0u;
 
     if (!asset_.colliders.empty()) {
         evaluateColliders(asset_.colliders, pose.skinJoints, pose.root, worldCapsules_, true, pose.firstJoint);
@@ -687,7 +762,146 @@ void HairSimCpu::step(float dt, const SimPose& start, const SimPose& end, const 
             const float h = st.qCol0.w;
             const float h2 = st.qCol1.w;
             const float dragCoeff = st.qCol2.w;
+            const bool tipPinned = (n >= 2u && invMass[n - 1u] <= 0.0f);
 
+            if (tipPinned) {
+                // Bounded-strain doubly-pinned crown solver (C1):
+                // Fixed-rest-frame simultaneous Jacobi signed bend, precomputed tridiagonal LDL^T stretch projection,
+                // and a single shared scalar s <= 1 guaranteeing exact strain <= 0.085% and exact capsule support clearance.
+                std::array<glm::vec3, 32> uOff{}, dlBend{}, zOff{}, dOff{}, vCand{};
+                std::array<float, 32> gain{}, lam{};
+                const float omegaAvg = pinnedEdgeBInvD_[g.firstPoint].z;
+                const float damp = std::exp(-2.0f * sp.dampingZeta * omegaAvg * h);
+
+                // 1. Offset prediction from authored rest.
+                for (uint32_t k = 0; k < n; ++k) {
+                    const auto& gp = asset_.guidePoints[g.firstPoint + k];
+                    if (k == 0u || gp.invMass <= 0.0f) {
+                        gain[k] = 0.0f;
+                        uOff[k] = glm::vec3(0.f);
+                    } else {
+                        const float gk = gp.invMass / (1.0f + h2 * gp.globalOmega * gp.globalOmega);
+                        gain[k] = gk;
+                        const glm::vec3 rotInertial = mulCols(glm::vec3(st.mdCol0), glm::vec3(st.mdCol1), glm::vec3(st.mdCol2), x[k]);
+                        const glm::vec3 inertial = glm::vec3(st.linInertial) + rotInertial;
+                        const glm::vec3 vRel = glm::vec3(st.windMinusHead) - glm::cross(glm::vec3(st.headAngVel), x[k]) - v[k];
+                        const glm::vec3 drag = dragCoeff * vRel;
+                        const glm::vec3 acc = clipVec(glm::vec3(st.gDelta) + drag + volA[k] - gp.inertiaScale * inertial, sp.accelCap);
+                        const glm::vec3 vRot = mulCols(glm::vec3(st.qCol0), glm::vec3(st.qCol1), glm::vec3(st.qCol2), v[k]);
+                        uOff[k] = gk * ((x[k] - gp.restPosition) + (h * damp) * vRot + h2 * acc);
+                    }
+                }
+
+                // 2. Simultaneous signed bend sweep (1/3 relaxation -> provably contractive with global pull).
+                dlBend[0] = glm::vec3(0.f);
+                dlBend[n - 1u] = glm::vec3(0.f);
+                for (uint32_t k = 1u; k + 1u < n; ++k) {
+                    const auto& gp = asset_.guidePoints[g.firstPoint + k];
+                    const float j0 = 1.0f / std::max(restLen[k - 1u], 1e-4f);
+                    const float j2 = 1.0f / std::max(restLen[k], 1e-4f);
+                    const float j1 = -(j0 + j2);
+                    const float S = gain[k - 1u] * j0 * j0 + gain[k] * j1 * j1 + gain[k + 1u] * j2 * j2;
+                    const glm::vec3 C = j0 * uOff[k - 1u] + j1 * uOff[k] + j2 * uOff[k + 1u];
+                    const float denom = 3.0f * (S + gp.bendCompliance / h2);
+                    dlBend[k] = (denom > 1e-8f) ? (-C / denom) : glm::vec3(0.f);
+                }
+                for (uint32_t k = 0u; k < n; ++k) {
+                    glm::vec3 sumD{0.f};
+                    if (k >= 2u) {
+                        const float j2Prev = 1.0f / std::max(restLen[k - 1u], 1e-4f);
+                        sumD += j2Prev * dlBend[k - 1u];
+                    }
+                    if (k >= 1u && k + 1u < n) {
+                        const float j1Cur = -(1.0f / std::max(restLen[k - 1u], 1e-4f) + 1.0f / std::max(restLen[k], 1e-4f));
+                        sumD += j1Cur * dlBend[k];
+                    }
+                    if (k + 2u < n) {
+                        const float j0Next = 1.0f / std::max(restLen[k], 1e-4f);
+                        sumD += j0Next * dlBend[k + 1u];
+                    }
+                    zOff[k] = uOff[k] + gain[k] * sumD;
+                }
+
+                // 3. Precomputed tridiagonal LDL^T tangent-inextensibility projection across all edges.
+                for (uint32_t i = 0u; i + 1u < n; ++i) {
+                    const glm::vec4 tl = pinnedEdgeTanL_[g.firstPoint + i];
+                    const float c = glm::dot(glm::vec3(tl), zOff[i + 1u] - zOff[i]);
+                    lam[i] = (i == 0u) ? c : (c - tl.w * lam[i - 1u]);
+                }
+                for (int i = static_cast<int>(n) - 2; i >= 0; --i) {
+                    const uint32_t ui = static_cast<uint32_t>(i);
+                    const float invD = pinnedEdgeBInvD_[g.firstPoint + ui].y;
+                    const float nextL = (ui + 2u < n) ? pinnedEdgeTanL_[g.firstPoint + ui + 1u].w : 0.0f;
+                    const float nextLam = (ui + 2u < n) ? lam[ui + 1u] : 0.0f;
+                    lam[ui] = lam[ui] * invD - nextL * nextLam;
+                }
+                dOff[0] = glm::vec3(0.f);
+                dOff[n - 1u] = glm::vec3(0.f);
+                for (uint32_t k = 1u; k + 1u < n; ++k) {
+                    const glm::vec3 tCurr = glm::vec3(pinnedEdgeTanL_[g.firstPoint + k]);
+                    const glm::vec3 tPrev = glm::vec3(pinnedEdgeTanL_[g.firstPoint + k - 1u]);
+                    dOff[k] = zOff[k] + invMass[k] * (tCurr * lam[k] - tPrev * lam[k - 1u]);
+                }
+
+                // 4. Shared scalar bound s <= 1 for quadratic edge strain (tau = 0.00085) and capsule support planes.
+                float s = 1.0f;
+                const uint32_t capBase = sub * sp.capsuleCount;
+                for (uint32_t k = 0u; k < n; ++k) {
+                    const uint32_t pt = g.firstPoint + k;
+                    const glm::vec3 rk = asset_.guidePoints[pt].restPosition;
+                    if (k + 1u < n) {
+                        const glm::vec3 e = asset_.guidePoints[pt + 1u].restPosition - rk;
+                        const glm::vec3 dy = dOff[k + 1u] - dOff[k];
+                        const float B = pinnedEdgeBInvD_[pt].x;
+                        const float nu = std::abs(glm::dot(e, dy));
+                        const float rho = glm::dot(dy, dy);
+                        if (2.0f * nu + rho > B) {
+                            if (B <= 0.0f) {
+                                s = 0.0f;
+                            } else {
+                                const float den = nu + std::sqrt(std::max(0.0f, nu * nu + rho * B));
+                                s = std::min(s, den > 1e-20f ? (B / den) : 0.0f);
+                            }
+                        }
+                    }
+                    if (k > 0u && k + 1u < n && invMass[k] > 0.0f) {
+                        for (uint32_t ci = 0u; ci < sp.capsuleCount; ++ci) {
+                            const auto& co = capsules[capBase + ci];
+                            glm::vec3 normal{}, center{};
+                            float target = 0.0f;
+                            (void)evalCapsuleContact(rk, co, sp.contactMargin, normal, target, center);
+                            const float gap = std::min(glm::dot(normal, rk - co.a) - co.radiusA,
+                                                       glm::dot(normal, rk - co.b) - co.radiusB) - sp.contactMargin;
+                            const float approach = -glm::dot(normal, dOff[k]);
+                            if (approach > gap) {
+                                s = std::min(s, std::max(gap, 0.0f) / std::max(approach, 1e-15f));
+                            }
+                        }
+                    }
+                }
+
+                // 5. Publish accepted displacement and velocity with uniform per-guide speed cap.
+                float maxV2 = sp.velCap * sp.velCap;
+                for (uint32_t k = 0u; k < n; ++k) {
+                    const auto& gp = asset_.guidePoints[g.firstPoint + k];
+                    if (k == 0u || gp.invMass <= 0.0f) {
+                        p[k] = gp.restPosition;
+                        vCand[k] = glm::vec3(0.f);
+                    } else {
+                        p[k] = gp.restPosition + s * dOff[k];
+                        vCand[k] = (p[k] - x[k]) / h;
+                        maxV2 = std::max(maxV2, glm::dot(vCand[k], vCand[k]));
+                    }
+                    x[k] = p[k];
+                }
+                const float vScale = sp.velCap / std::sqrt(maxV2);
+                for (uint32_t k = 0u; k < n; ++k) {
+                    v[k] = (k == 0u || invMass[k] <= 0.0f) ? glm::vec3(0.f) : (vCand[k] * vScale);
+                }
+                continue;
+            }
+
+            // Free-tip path (brush/tail and hero wisps): unchanged ADR 0014 XPBD + DFTL.
             // 1. Attachment-frame prediction, gravity precompensation, wind drag & global shape pull.
             for (uint32_t k = 0; k < n; ++k) {
                 const auto& gp = asset_.guidePoints[g.firstPoint + k];
@@ -745,25 +959,15 @@ void HairSimCpu::step(float dt, const SimPose& start, const SimPose& end, const 
                 }
             }
 
-            // 4. Root-to-tip DFTL inextensibility + capsule contact + exact reach annulus.
+            // 4. Root-to-tip DFTL inextensibility + capsule contact (free-tip guides).
             if (n >= 2u) {
                 glm::vec3 parent = p[0];
                 dLen[0] = glm::vec3(0.f);
                 contactN[0] = glm::vec4(0.f);
-                const bool tipPinned = (invMass[n - 1u] <= 0.0f);
-                const glm::vec3 tipTarget = p[n - 1u];
                 const uint32_t capBase = sub * sp.capsuleCount;
 
                 for (uint32_t i = 1u; i < n; ++i) {
                     const float segLen = std::max(restLen[i - 1u], 1e-4f);
-                    if (tipPinned && i + 1u == n) {
-                        dLen[i] = glm::vec3(0.f);
-                        contactN[i] = glm::vec4(0.f);
-                        p[i] = tipTarget;
-                        parent = tipTarget;
-                        continue;
-                    }
-
                     const glm::vec3 cand = p[i];
                     glm::vec3 u = safeNormalize(cand - parent, bt[i - 1u]);
                     const glm::vec3 ftlPos = parent + u * segLen;
@@ -786,57 +990,6 @@ void HairSimCpu::step(float dt, const SimPose& start, const SimPose& end, const 
                             if (projectDirectionCapsule(parent, u, segLen, capsules[capBase + ci], sp.contactMargin, hn)) {
                                 lastN = hn;
                                 maxFric = std::max(maxFric, capsules[capBase + ci].friction);
-                            }
-                        }
-                    }
-
-                    if (tipPinned) {
-                        float remMax = 0.0f;
-                        float remLongest = 0.0f;
-                        for (uint32_t j = i; j + 1u < n; ++j) {
-                            const float ej = std::max(restLen[j], 1e-4f);
-                            remMax += ej;
-                            remLongest = std::max(remLongest, ej);
-                        }
-                        const float remMin = std::max(0.0f, 2.0f * remLongest - remMax);
-                        const glm::vec3 toTip = tipTarget - parent;
-                        const float distTip = glm::length(toTip);
-                        if (distTip > 1e-5f) {
-                            const glm::vec3 dirTip = toTip / distTip;
-                            const float invDen = 1.0f / std::max(2.0f * distTip * segLen, 1e-6f);
-                            float cosLo = std::clamp((distTip * distTip + segLen * segLen - remMax * remMax) * invDen, -1.0f, 1.0f);
-                            float cosHi = std::clamp((distTip * distTip + segLen * segLen - remMin * remMin) * invDen, -1.0f, 1.0f);
-                            if (cosLo > cosHi) {
-                                float mid = 0.5f * (cosLo + cosHi);
-                                cosLo = cosHi = mid;
-                            }
-                            const float curDot = glm::dot(u, dirTip);
-                            const float clampedDot = std::clamp(curDot, cosLo, cosHi);
-                            if (std::abs(clampedDot - curDot) > 1e-6f) {
-                                glm::vec3 perp = u - curDot * dirTip;
-                                float pLen = glm::length(perp);
-                                if (pLen > 1e-6f) {
-                                    perp /= pLen;
-                                } else {
-                                    glm::vec3 ref = std::abs(dirTip.y) < 0.9f ? glm::vec3(0.f, 1.f, 0.f) : glm::vec3(1.f, 0.f, 0.f);
-                                    perp = safeNormalize(glm::cross(dirTip, ref), {1.f, 0.f, 0.f});
-                                }
-                                u = safeNormalize(clampedDot * dirTip + std::sqrt(std::max(0.0f, 1.0f - clampedDot * clampedDot)) * perp, dirTip);
-
-                                for (uint32_t ci = 0u; ci < sp.capsuleCount; ++ci) {
-                                    glm::vec3 cn{}, cen{};
-                                    float cTarget = 0.0f;
-                                    if (evalCapsuleContact(parent + u * segLen, capsules[capBase + ci], sp.contactMargin, cn, cTarget, cen)) {
-                                        anyHit = true;
-                                        lastN = cn;
-                                        maxFric = std::max(maxFric, capsules[capBase + ci].friction);
-                                        glm::vec3 nPerp = cn - glm::dot(cn, dirTip) * dirTip;
-                                        if (glm::dot(nPerp, nPerp) > 1e-8f) {
-                                            nPerp = glm::normalize(nPerp);
-                                            u = safeNormalize(clampedDot * dirTip + std::sqrt(std::max(0.0f, 1.0f - clampedDot * clampedDot)) * nPerp, dirTip);
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -906,11 +1059,12 @@ void HairSimCpu::expand(float displayAlpha, uint32_t activeStrandCount) {
 
     const uint32_t guideCount = static_cast<uint32_t>(asset_.guides.size());
     const uint32_t activeStrands = std::min(activeStrandCount, static_cast<uint32_t>(asset_.strands.size()));
+    const uint32_t resetHistoryFromStrand = resetRenderHistory_ ? 0u : prevActiveStrandCount_;
     auto& dstCurr = renderPos_[renderSlot_];
     auto& dstPrev = renderPos_[1u - renderSlot_];
 
     auto sampleGuide = [&](uint32_t gid, float arcS, glm::vec3& outPos, glm::vec3& outRest,
-                           glm::vec4& outQRest, glm::vec4& outQCurr, float& outBound) -> bool {
+                           glm::vec4& outQDelta, float& outBound) -> bool {
         if (gid >= guideCount) return false;
         const auto& gs = asset_.guides[gid];
         if (gs.pointCount < 2u) return false;
@@ -921,40 +1075,45 @@ void HairSimCpu::expand(float displayAlpha, uint32_t activeStrandCount) {
         const uint32_t gi = std::min(gs.pointCount - 2u, static_cast<uint32_t>(gf));
         const float ft = gf - static_cast<float>(gi);
         const uint32_t idx0 = gs.firstPoint + gi;
-        const uint32_t idx1 = idx0 + 1u;
 
-        const auto& rp0 = asset_.guidePoints[idx0];
-        const auto& rp1 = asset_.guidePoints[idx1];
-        const glm::vec3 pPrev0 = glm::vec3(prevPos_[idx0]);
-        const glm::vec3 pPrev1 = glm::vec3(prevPos_[idx1]);
-        const glm::vec3 pCurr0 = glm::vec3(currPos_[idx0]);
-        const glm::vec3 pCurr1 = glm::vec3(currPos_[idx1]);
-        const glm::vec4 qPrev0 = prevFrames_[idx0];
-        const glm::vec4 qPrev1 = prevFrames_[idx1];
-        const glm::vec4 qCurr0 = currFrames_[idx0];
-        const glm::vec4 qCurr1 = currFrames_[idx1];
+        auto evalPoint = [&](uint32_t pt, glm::vec3& pDisp, glm::vec3& rPos, glm::vec4& qDel) -> bool {
+            const auto& rp = asset_.guidePoints[pt];
+            const glm::vec3 pPrev = glm::vec3(prevPos_[pt]);
+            const glm::vec3 pCurr = glm::vec3(currPos_[pt]);
+            const glm::vec4 qPrev = prevFrames_[pt];
+            const glm::vec4 qCurr = currFrames_[pt];
+            const bool currOk = isValidVec3(pCurr, rp.restPosition, bound)
+                             && isValidQuat(qCurr) && isValidQuat(rp.restFrame);
+            if (!currOk) {
+                if (guideFaults_[gid] == 0u) ++totalFaults_;
+                guideFaults_[gid] = 1u;
+                return false;
+            }
+            const bool prevOk = isValidVec3(pPrev, rp.restPosition, bound) && isValidQuat(qPrev);
+            const glm::vec3 safePrev = prevOk ? pPrev : pCurr;
+            const glm::vec4 safeQPrev = prevOk ? qPrev : qCurr;
+            pDisp = glm::mix(safePrev, pCurr, alpha);
+            const glm::vec4 qDisp = nlerpHemisphere(safeQPrev, qCurr, alpha);
+            qDel = quatDelta(qDisp, rp.restFrame);
+            rPos = rp.restPosition;
+            if (!isValidVec3(pDisp, rp.restPosition, bound) || !isValidQuat(qDel)) {
+                if (guideFaults_[gid] == 0u) ++totalFaults_;
+                guideFaults_[gid] = 1u;
+                return false;
+            }
+            return true;
+        };
 
-        const bool currOk = isValidVec3(pCurr0, rp0.restPosition, bound)
-                         && isValidVec3(pCurr1, rp1.restPosition, bound)
-                         && isValidQuat(qCurr0) && isValidQuat(qCurr1)
-                         && isValidQuat(rp0.restFrame) && isValidQuat(rp1.restFrame);
-        if (!currOk) {
-            if (guideFaults_[gid] == 0u) ++totalFaults_;
-            guideFaults_[gid] = 1u;
-            return false;
+        if (ft < 1e-5f || ft > (1.0f - 1e-5f)) {
+            const uint32_t idx = (ft > 0.5f) ? (idx0 + 1u) : idx0;
+            return evalPoint(idx, outPos, outRest, outQDelta);
         }
-        const bool prevOk = isValidVec3(pPrev0, rp0.restPosition, bound)
-                         && isValidVec3(pPrev1, rp1.restPosition, bound)
-                         && isValidQuat(qPrev0) && isValidQuat(qPrev1);
-        const glm::vec3 safePrev0 = prevOk ? pPrev0 : pCurr0;
-        const glm::vec3 safePrev1 = prevOk ? pPrev1 : pCurr1;
-        const glm::vec4 safeQPrev0 = prevOk ? qPrev0 : qCurr0;
-        const glm::vec4 safeQPrev1 = prevOk ? qPrev1 : qCurr1;
-
-        outPos = glm::mix(glm::mix(safePrev0, pCurr0, alpha), glm::mix(safePrev1, pCurr1, alpha), ft);
-        outRest = glm::mix(rp0.restPosition, rp1.restPosition, ft);
-        outQCurr = nlerpHemisphere(nlerpHemisphere(safeQPrev0, qCurr0, alpha), nlerpHemisphere(safeQPrev1, qCurr1, alpha), ft);
-        outQRest = nlerpHemisphere(rp0.restFrame, rp1.restFrame, ft);
+        glm::vec3 p0{}, p1{}, r0{}, r1{};
+        glm::vec4 q0{}, q1{};
+        if (!evalPoint(idx0, p0, r0, q0) || !evalPoint(idx0 + 1u, p1, r1, q1)) return false;
+        outPos = glm::mix(p0, p1, ft);
+        outRest = glm::mix(r0, r1, ft);
+        outQDelta = nlerpHemisphere(q0, q1, ft);
         return true;
     };
 
@@ -972,13 +1131,12 @@ void HairSimCpu::expand(float displayAlpha, uint32_t activeStrandCount) {
             for (uint32_t j = 0u; j < 3u; ++j) {
                 const uint32_t gid = rs.guides[j];
                 const float w = rs.weights[j];
-                if (w <= 0.0f || gid >= guideCount) continue;
+                if (!(w > 0.0f) || gid >= guideCount) continue;
                 glm::vec3 gx{}, gr{};
-                glm::vec4 qRest{}, qCurr{};
+                glm::vec4 qDel{};
                 float gBound = 0.05f;
-                if (sampleGuide(gid, rp.arcS, gx, gr, qRest, qCurr, gBound)) {
-                    const glm::vec3 localOff = quatInvRotate(qRest, rp.restPosition - gr);
-                    outPos += w * (gx + quatRotate(qCurr, localOff));
+                if (sampleGuide(gid, rp.arcS, gx, gr, qDel, gBound)) {
+                    outPos += w * (gx + quatRotate(qDel, rp.restPosition - gr));
                     wSum += w;
                     maxBound = std::max(maxBound, gBound);
                 } else {
@@ -995,10 +1153,11 @@ void HairSimCpu::expand(float displayAlpha, uint32_t activeStrandCount) {
             float safeRadius = (std::isfinite(radius) && radius > 0.0f) ? radius : 4e-5f;
             glm::vec4 outVal{safePos, safeRadius};
             dstCurr[outIdx] = outVal;
-            if (resetRenderHistory_) dstPrev[outIdx] = outVal;
+            if (sIdx >= resetHistoryFromStrand) dstPrev[outIdx] = outVal;
         }
     }
     resetRenderHistory_ = false;
+    prevActiveStrandCount_ = activeStrands;
 }
 
 void HairSimCpu::deformProxy(float displayAlpha) {
@@ -1017,7 +1176,7 @@ void HairSimCpu::deformProxy(float displayAlpha) {
         for (uint32_t j = 0u; j < 3u; ++j) {
             const uint32_t gid = b.guides[j];
             const float w = b.weights[j];
-            if (w <= 0.0f || gid >= guideCount) continue;
+            if (!(w > 0.0f) || gid >= guideCount) continue;
             const auto& gs = asset_.guides[gid];
             if (gs.pointCount < 2u) {
                 ok = false;
@@ -1028,45 +1187,58 @@ void HairSimCpu::deformProxy(float displayAlpha) {
             const uint32_t gi = std::min(gs.pointCount - 2u, static_cast<uint32_t>(gf));
             const float ft = gf - static_cast<float>(gi);
             const uint32_t idx0 = gs.firstPoint + gi;
-            const uint32_t idx1 = idx0 + 1u;
 
-            const auto& rp0 = asset_.guidePoints[idx0];
-            const auto& rp1 = asset_.guidePoints[idx1];
-            const glm::vec3 pPrev0 = glm::vec3(prevPos_[idx0]);
-            const glm::vec3 pPrev1 = glm::vec3(prevPos_[idx1]);
-            const glm::vec3 pCurr0 = glm::vec3(currPos_[idx0]);
-            const glm::vec3 pCurr1 = glm::vec3(currPos_[idx1]);
-            const glm::vec4 qPrev0 = prevFrames_[idx0];
-            const glm::vec4 qPrev1 = prevFrames_[idx1];
-            const glm::vec4 qCurr0 = currFrames_[idx0];
-            const glm::vec4 qCurr1 = currFrames_[idx1];
+            auto evalPoint = [&](uint32_t pt, glm::vec3& pDisp, glm::vec3& rPos, glm::vec4& qDel) -> bool {
+                const auto& rp = asset_.guidePoints[pt];
+                const glm::vec3 pPrev = glm::vec3(prevPos_[pt]);
+                const glm::vec3 pCurr = glm::vec3(currPos_[pt]);
+                const glm::vec4 qPrev = prevFrames_[pt];
+                const glm::vec4 qCurr = currFrames_[pt];
+                const bool currOk = isValidVec3(pCurr, rp.restPosition, bound)
+                                 && isValidQuat(qCurr) && isValidQuat(rp.restFrame);
+                if (!currOk) {
+                    if (guideFaults_[gid] == 0u) ++totalFaults_;
+                    guideFaults_[gid] = 1u;
+                    return false;
+                }
+                const bool prevOk = isValidVec3(pPrev, rp.restPosition, bound) && isValidQuat(qPrev);
+                const glm::vec3 safePrev = prevOk ? pPrev : pCurr;
+                const glm::vec4 safeQPrev = prevOk ? qPrev : qCurr;
+                pDisp = glm::mix(safePrev, pCurr, alpha);
+                const glm::vec4 qDisp = nlerpHemisphere(safeQPrev, qCurr, alpha);
+                qDel = quatDelta(qDisp, rp.restFrame);
+                rPos = rp.restPosition;
+                if (!isValidVec3(pDisp, rp.restPosition, bound) || !isValidQuat(qDel)) {
+                    if (guideFaults_[gid] == 0u) ++totalFaults_;
+                    guideFaults_[gid] = 1u;
+                    return false;
+                }
+                return true;
+            };
 
-            const bool currOk = isValidVec3(pCurr0, rp0.restPosition, bound)
-                             && isValidVec3(pCurr1, rp1.restPosition, bound)
-                             && isValidQuat(qCurr0) && isValidQuat(qCurr1)
-                             && isValidQuat(rp0.restFrame) && isValidQuat(rp1.restFrame);
-            if (!currOk) {
-                if (guideFaults_[gid] == 0u) ++totalFaults_;
-                guideFaults_[gid] = 1u;
+            glm::vec3 gx{}, gr{};
+            glm::vec4 qDel{};
+            bool ptOk = false;
+            if (ft < 1e-5f || ft > (1.0f - 1e-5f)) {
+                ptOk = evalPoint((ft > 0.5f) ? (idx0 + 1u) : idx0, gx, gr, qDel);
+            } else {
+                glm::vec3 p0{}, p1{}, r0{}, r1{};
+                glm::vec4 q0{}, q1{};
+                ptOk = evalPoint(idx0, p0, r0, q0) && evalPoint(idx0 + 1u, p1, r1, q1);
+                if (ptOk) {
+                    gx = glm::mix(p0, p1, ft);
+                    gr = glm::mix(r0, r1, ft);
+                    qDel = nlerpHemisphere(q0, q1, ft);
+                }
+            }
+            if (!ptOk) {
                 ok = false;
                 continue;
             }
-            const bool prevOk = isValidVec3(pPrev0, rp0.restPosition, bound)
-                             && isValidVec3(pPrev1, rp1.restPosition, bound)
-                             && isValidQuat(qPrev0) && isValidQuat(qPrev1);
-            const glm::vec3 safePrev0 = prevOk ? pPrev0 : pCurr0;
-            const glm::vec3 safePrev1 = prevOk ? pPrev1 : pCurr1;
-            const glm::vec4 safeQPrev0 = prevOk ? qPrev0 : qCurr0;
-            const glm::vec4 safeQPrev1 = prevOk ? qPrev1 : qCurr1;
 
-            const glm::vec3 gx = glm::mix(glm::mix(safePrev0, pCurr0, alpha), glm::mix(safePrev1, pCurr1, alpha), ft);
-            const glm::vec3 gr = glm::mix(rp0.restPosition, rp1.restPosition, ft);
-            const glm::vec4 qCurr = nlerpHemisphere(nlerpHemisphere(safeQPrev0, qCurr0, alpha), nlerpHemisphere(safeQPrev1, qCurr1, alpha), ft);
-            const glm::vec4 qRest = nlerpHemisphere(rp0.restFrame, rp1.restFrame, ft);
-
-            outPos += w * (gx + quatRotate(qCurr, quatInvRotate(qRest, rv.position - gr)));
-            outNrm += w * quatRotate(qCurr, quatInvRotate(qRest, rv.normal));
-            outTan += w * quatRotate(qCurr, quatInvRotate(qRest, glm::vec3(rv.tangent)));
+            outPos += w * (gx + quatRotate(qDel, rv.position - gr));
+            outNrm += w * quatRotate(qDel, rv.normal);
+            outTan += w * quatRotate(qDel, glm::vec3(rv.tangent));
             wSum += w;
             maxBound = std::max(maxBound, bound);
         }
@@ -1118,6 +1290,8 @@ struct HairSimGpu::Impl {
     Buffer guideBuf;
     Buffer restPointBuf;
     Buffer travelBoundBuf;
+    Buffer pinnedPrecompBuf;
+    Buffer displayGuideBuf;
     Buffer capsuleBuf;
     Buffer guidePos[2];
     Buffer guideVel;
@@ -1136,14 +1310,19 @@ struct HairSimGpu::Impl {
     VkPipelineLayout pipeLayout{};
     std::array<VkDescriptorSet, 4> sets{}; // [tickSlot * 2 + renderSlot]
     VkPipeline solvePipe{};
+    VkPipeline interpPipe{};
     VkPipeline expandPipe{};
     VkPipeline proxyPipe{};
 
     uint32_t tickSlot = 0u;
     uint32_t renderSlot = 0u;
+    uint64_t guideStateVersion = 1u;
+    uint64_t lastInterpVersion = 0u;
+    float lastInterpAlpha = -1.0f;
     bool initialized = false;
     bool pendingReset = true;
     bool resetRenderHistory = true;
+    uint32_t prevActiveStrandCount = 0u;
     glm::mat4 prevTickHead{1.f};
     glm::mat4 currTickHead{1.f};
     glm::mat4 prevDisplayHead{1.f};
@@ -1177,6 +1356,7 @@ struct HairSimGpu::Impl {
         maxHairCapsules = std::max(1u, hairCapCount);
 
         const std::vector<float> travelBounds = computeGuideTravelBounds(asset);
+        const std::vector<PinnedPrecompGpu> pinnedPrecomp = computePinnedPrecomp(asset);
 
         // Allocate uniform and static storage buffers (always >= 1 element so descriptors are valid).
         solveParamBuf.create(gpu, sizeof(SolveParamsGpu),
@@ -1196,9 +1376,15 @@ struct HairSimGpu::Impl {
 
         if (guidePointCount > 0u) {
             restPointBuf.upload(gpu, std::as_bytes(std::span(asset.guidePoints)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            pinnedPrecompBuf.upload(gpu, std::as_bytes(std::span(pinnedPrecomp)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            displayGuideBuf.create(gpu, VkDeviceSize(guidePointCount) * sizeof(DisplayGuidePointGpu),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         } else {
             GroomGuidePoint dummyP{};
+            PinnedPrecompGpu dummyPre{};
             restPointBuf.upload(gpu, std::as_bytes(std::span(&dummyP, 1)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            pinnedPrecompBuf.upload(gpu, std::as_bytes(std::span(&dummyPre, 1)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            displayGuideBuf.create(gpu, sizeof(DisplayGuidePointGpu), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         }
 
         capsuleBuf.create(gpu, VkDeviceSize(kMaxSubsteps) * maxHairCapsules * sizeof(HeadCapsuleGpu),
@@ -1280,15 +1466,15 @@ struct HairSimGpu::Impl {
             proxyIndexBuf.upload(gpu, std::as_bytes(std::span(&dummyI, 1)), rtIdxFlags);
         }
 
-        // Create descriptor layout, 4 pre-bound ping-pong descriptor sets, and 3 compute pipelines.
+        // Create descriptor layout, 4 pre-bound ping-pong descriptor sets, and 4 compute pipelines.
         constexpr VkDescriptorType U = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         constexpr VkDescriptorType S = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        constexpr std::array<VkDescriptorType, 19> slotTypes{
-            U, U, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S
+        constexpr std::array<VkDescriptorType, 21> slotTypes{
+            U, U, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S
         };
 
-        std::array<VkDescriptorSetLayoutBinding, 19> bindings{};
-        for (uint32_t i = 0; i < 19u; ++i) {
+        std::array<VkDescriptorSetLayoutBinding, 21> bindings{};
+        for (uint32_t i = 0; i < 21u; ++i) {
             bindings[i] = {i, slotTypes[i], 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
         auto lInfo = vkInfo<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
@@ -1298,7 +1484,7 @@ struct HairSimGpu::Impl {
 
         std::array<VkDescriptorPoolSize, 2> poolSizes{{
             {U, 2u * 4u},
-            {S, 17u * 4u},
+            {S, 19u * 4u},
         }};
         auto pInfo = vkInfo<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
         pInfo.maxSets = 4u;
@@ -1318,7 +1504,7 @@ struct HairSimGpu::Impl {
                 VkDescriptorSet set = sets[ts * 2u + rs];
                 const uint32_t prevTs = 1u - ts;
                 const uint32_t prevRs = 1u - rs;
-                const std::array<const Buffer*, 19> bufs{
+                const std::array<const Buffer*, 21> bufs{
                     &solveParamBuf,
                     &displayParamBuf,
                     &guideBuf,
@@ -1338,10 +1524,12 @@ struct HairSimGpu::Impl {
                     &proxyBindingBuf,
                     &proxyRestVertBuf,
                     &proxyLiveVertBuf,
+                    &pinnedPrecompBuf,
+                    &displayGuideBuf,
                 };
-                std::array<VkDescriptorBufferInfo, 19> infos{};
-                std::array<VkWriteDescriptorSet, 19> writes{};
-                for (uint32_t i = 0; i < 19u; ++i) {
+                std::array<VkDescriptorBufferInfo, 21> infos{};
+                std::array<VkWriteDescriptorSet, 21> writes{};
+                for (uint32_t i = 0; i < 21u; ++i) {
                     infos[i] = {bufs[i]->handle, 0, bufs[i]->bytes};
                     writes[i] = vkInfo<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
                     writes[i].dstSet = set;
@@ -1375,12 +1563,14 @@ struct HairSimGpu::Impl {
             return pipe;
         };
         solvePipe = makePipe("strandSolveCS");
+        interpPipe = makePipe("guideInterpCS");
         expandPipe = makePipe("strandExpandCS");
         proxyPipe = makePipe("proxyDeformCS");
     }
 
     ~Impl() {
         if (solvePipe) vkDestroyPipeline(gpu.device, solvePipe, nullptr);
+        if (interpPipe) vkDestroyPipeline(gpu.device, interpPipe, nullptr);
         if (expandPipe) vkDestroyPipeline(gpu.device, expandPipe, nullptr);
         if (proxyPipe) vkDestroyPipeline(gpu.device, proxyPipe, nullptr);
         if (pipeLayout) vkDestroyPipelineLayout(gpu.device, pipeLayout, nullptr);
@@ -1400,6 +1590,7 @@ void HairSimGpu::reset(const SimPose& pose) {
     impl_->initialized = true;
     impl_->pendingReset = true;
     impl_->resetRenderHistory = true;
+    impl_->prevActiveStrandCount = 0u;
     impl_->pendingTicks.clear();
 
     if (!impl_->asset.colliders.empty()) {
@@ -1462,6 +1653,7 @@ void HairSimGpu::recordSolve(VkCommandBuffer cmd) {
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         impl_->pendingReset = false;
+        ++impl_->guideStateVersion;
     }
 
     for (const auto& tick : impl_->pendingTicks) {
@@ -1488,6 +1680,7 @@ void HairSimGpu::recordSolve(VkCommandBuffer cmd) {
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+        ++impl_->guideStateVersion;
     }
 
     impl_->pendingTicks.clear();
@@ -1510,8 +1703,9 @@ void HairSimGpu::recordExpand(VkCommandBuffer cmd, float displayAlpha, uint32_t 
         dp.pointsPerStrand = impl_->pointsPerStrand;
         dp.proxyVertexCount = impl_->proxyVertexCount;
         dp.displayAlpha = alpha;
-        dp.resetHistory = impl_->resetRenderHistory ? 1u : 0u;
+        dp.resetHistoryFromStrand = impl_->resetRenderHistory ? 0u : impl_->prevActiveStrandCount;
         dp.totalRenderPoints = impl_->renderPointCount;
+        dp.slotStride = impl_->slotStride;
 
         vkCmdUpdateBuffer(cmd, impl_->displayParamBuf.handle, 0, sizeof(dp), &dp);
         computeMemoryBarrier(cmd,
@@ -1519,8 +1713,21 @@ void HairSimGpu::recordExpand(VkCommandBuffer cmd, float displayAlpha, uint32_t 
                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_UNIFORM_READ_BIT);
 
         VkDescriptorSet set = impl_->sets[impl_->tickSlot * 2u + impl_->renderSlot];
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->expandPipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout, 0, 1, &set, 0, nullptr);
+
+        if (impl_->guideCount > 0u &&
+            (impl_->lastInterpVersion != impl_->guideStateVersion || impl_->lastInterpAlpha != alpha)) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->interpPipe);
+            const uint32_t interpGroups = (impl_->guideCount * impl_->slotStride + 63u) / 64u;
+            vkCmdDispatch(cmd, interpGroups, 1u, 1u);
+            computeMemoryBarrier(cmd,
+                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            impl_->lastInterpVersion = impl_->guideStateVersion;
+            impl_->lastInterpAlpha = alpha;
+        }
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->expandPipe);
         const uint32_t totalPts = activeStrands * impl_->pointsPerStrand;
         vkCmdDispatch(cmd, (totalPts + 63u) / 64u, 1u, 1u);
 
@@ -1530,6 +1737,7 @@ void HairSimGpu::recordExpand(VkCommandBuffer cmd, float displayAlpha, uint32_t 
                              VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     }
     impl_->resetRenderHistory = false;
+    impl_->prevActiveStrandCount = activeStrands;
 }
 
 void HairSimGpu::recordProxyDeform(VkCommandBuffer cmd, float displayAlpha) {
@@ -1542,8 +1750,9 @@ void HairSimGpu::recordProxyDeform(VkCommandBuffer cmd, float displayAlpha) {
     dp.pointsPerStrand = impl_->pointsPerStrand;
     dp.proxyVertexCount = impl_->proxyVertexCount;
     dp.displayAlpha = alpha;
-    dp.resetHistory = 0u;
+    dp.resetHistoryFromStrand = impl_->strandCount;
     dp.totalRenderPoints = impl_->renderPointCount;
+    dp.slotStride = impl_->slotStride;
 
     vkCmdUpdateBuffer(cmd, impl_->displayParamBuf.handle, 0, sizeof(dp), &dp);
     computeMemoryBarrier(cmd,
@@ -1551,8 +1760,21 @@ void HairSimGpu::recordProxyDeform(VkCommandBuffer cmd, float displayAlpha) {
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_UNIFORM_READ_BIT);
 
     VkDescriptorSet set = impl_->sets[impl_->tickSlot * 2u + impl_->renderSlot];
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->proxyPipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout, 0, 1, &set, 0, nullptr);
+
+    if (impl_->guideCount > 0u &&
+        (impl_->lastInterpVersion != impl_->guideStateVersion || impl_->lastInterpAlpha != alpha)) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->interpPipe);
+        const uint32_t interpGroups = (impl_->guideCount * impl_->slotStride + 63u) / 64u;
+        vkCmdDispatch(cmd, interpGroups, 1u, 1u);
+        computeMemoryBarrier(cmd,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        impl_->lastInterpVersion = impl_->guideStateVersion;
+        impl_->lastInterpAlpha = alpha;
+    }
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->proxyPipe);
     vkCmdDispatch(cmd, (impl_->proxyVertexCount + 63u) / 64u, 1u, 1u);
 
     computeMemoryBarrier(cmd,
@@ -1577,6 +1799,7 @@ void HairSimGpu::recordPoisonGuidePoint(VkCommandBuffer cmd, uint32_t pointIndex
                          VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                          VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    ++impl_->guideStateVersion;
 }
 
 const Buffer& HairSimGpu::guidePositions() const { return impl_->guidePos[impl_->tickSlot]; }

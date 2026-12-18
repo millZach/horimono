@@ -70,6 +70,8 @@ private:
     GroomAsset asset_;
     HairSimConfig config_;
     std::vector<float> guideTravelBound_; // Per-guide maximum physical displacement from rest (metres)
+    std::vector<glm::vec4> pinnedEdgeTanL_;  // Precomputed rest tangent + LDL^T L_i (doubly-pinned guides)
+    std::vector<glm::vec4> pinnedEdgeBInvD_; // Precomputed strain budget B_i, 1/D_i, avg omega
     std::vector<glm::vec4> prevPos_;
     std::vector<glm::vec4> currPos_;
     std::vector<glm::vec4> vel_;
@@ -91,6 +93,7 @@ private:
     glm::mat4 displayHead_{1.f};
     bool initialized_ = false;
     bool resetRenderHistory_ = true;
+    uint32_t prevActiveStrandCount_ = 0;
     uint32_t totalFaults_ = 0;
 };
 

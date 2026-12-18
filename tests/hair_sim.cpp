@@ -177,6 +177,24 @@ GroomAsset makeCleanTestGroom(uint32_t numGuides = 48u, uint32_t ptsPerGuide = 1
             }
             pts[0] = root;
             pts.back() = targetTie;
+            // Arc-length resample crown curve twice on the outer skull envelope so no single segment spans a deep chord.
+            for (int rep = 0; rep < 2; ++rep) {
+                std::vector<float> cum(ptsPerGuide, 0.f);
+                for (uint32_t k = 1u; k < ptsPerGuide; ++k) cum[k] = cum[k - 1u] + glm::distance(pts[k], pts[k - 1u]);
+                float total = std::max(1e-5f, cum.back());
+                std::vector<glm::vec3> res(ptsPerGuide);
+                res[0] = root;
+                res.back() = targetTie;
+                for (uint32_t k = 1u; k + 1u < ptsPerGuide; ++k) {
+                    float targetS = total * (static_cast<float>(k) / static_cast<float>(ptsPerGuide - 1u));
+                    uint32_t j = 0u;
+                    while (j + 2u < ptsPerGuide && cum[j + 1u] < targetS) ++j;
+                    float seg = std::max(1e-6f, cum[j + 1u] - cum[j]);
+                    float t = std::clamp((targetS - cum[j]) / seg, 0.f, 1.f);
+                    res[k] = pushOutsideBindCapsules(glm::mix(pts[j], pts[j + 1u], t), bindHeadCaps, kRestClearance);
+                }
+                pts = std::move(res);
+            }
             flags = groomPinnedAtTie;
             omega = kTwoPi * uni(7.5f, 10.5f);
             beta = uni(0.22f, 0.36f);
@@ -252,6 +270,7 @@ GroomAsset makeCleanTestGroom(uint32_t numGuides = 48u, uint32_t ptsPerGuide = 1
         }
 
         const uint32_t firstPt = static_cast<uint32_t>(g.guidePoints.size());
+        glm::vec4 prevRestQ{0.f, 0.f, 0.f, 1.f};
         for (uint32_t k = 0; k < ptsPerGuide; ++k) {
             float s = static_cast<float>(k) / static_cast<float>(ptsPerGuide - 1u);
             glm::vec3 bend{0.f};
@@ -259,8 +278,11 @@ GroomAsset makeCleanTestGroom(uint32_t numGuides = 48u, uint32_t ptsPerGuide = 1
                 glm::vec3 dt = tang[k] - tang[k - 1u];
                 bend = {glm::dot(fu[k - 1u], dt), glm::dot(fv[k - 1u], dt), glm::dot(tang[k - 1u], dt)};
             }
+            glm::vec4 rq = quatFromBasis(fu[k], fv[k], tang[k]);
+            if (k > 0u && glm::dot(rq, prevRestQ) < 0.f) rq = -rq;
+            prevRestQ = rq;
             float invM = (k == 0u || ((flags & groomPinnedAtTie) && k + 1u == ptsPerGuide)) ? 0.f : 1.f;
-            g.guidePoints.push_back({pts[k], invM, bend, segLen[k], quatFromBasis(fu[k], fv[k], tang[k]),
+            g.guidePoints.push_back({pts[k], invM, bend, segLen[k], rq,
                                      omega * (1.f - 0.50f * s), bendComp, beta, 4e-5f * (1.f - 0.65f * s)});
         }
         g.guides.push_back({firstPt, ptsPerGuide, clump, flags, {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX}});
@@ -294,17 +316,27 @@ GroomAsset makeCleanTestGroom(uint32_t numGuides = 48u, uint32_t ptsPerGuide = 1
         rs.clumpId = clump;
         rs.flags = flags;
         rs.colorSeed = st * 2654435761u;
-        if ((flags & groomHeroWisp) || cm.size() < 3) {
+        if ((flags & groomHeroWisp) || cm.size() < 2) {
             rs.guides[0] = g0;
             rs.weights[0] = 1.f;
         } else {
-            size_t pos = st / numGuides;
+            // Find g0's exact slot in cm so every bound guide is strictly distinct (1, 2, or 3 distinct guides).
+            size_t idxInClump = 0;
+            for (size_t ci = 0; ci < cm.size(); ++ci) {
+                if (cm[ci] == g0) { idxInClump = ci; break; }
+            }
             rs.guides[0] = g0;
-            rs.guides[1] = cm[(pos + 1) % cm.size()];
-            rs.guides[2] = cm[(pos + 2) % cm.size()];
-            rs.weights[0] = 0.65f;
-            rs.weights[1] = 0.22f;
-            rs.weights[2] = 0.13f;
+            if (cm.size() == 2 || ((st & 1u) != 0u && (flags & groomBrushTail))) {
+                rs.guides[1] = cm[(idxInClump + 1) % cm.size()];
+                rs.weights[0] = 0.70f;
+                rs.weights[1] = 0.30f;
+            } else {
+                rs.guides[1] = cm[(idxInClump + 1) % cm.size()];
+                rs.guides[2] = cm[(idxInClump + 2) % cm.size()];
+                rs.weights[0] = 0.65f;
+                rs.weights[1] = 0.22f;
+                rs.weights[2] = 0.13f;
+            }
         }
         float ou = normDist(rng), ov = normDist(rng);
         for (uint32_t k = 0; k < ptsPerGuide; ++k) {
@@ -789,4 +821,137 @@ TEST_CASE("CPU reference hair solver replay is bit-identical") {
     CHECK(std::memcmp(std::get<2>(a).data(), std::get<2>(b).data(), std::get<2>(a).size() * sizeof(glm::vec4)) == 0);
     CHECK(std::memcmp(std::get<3>(a).data(), std::get<3>(b).data(), std::get<3>(a).size() * sizeof(glm::vec4)) == 0);
     CHECK(std::memcmp(std::get<4>(a).data(), std::get<4>(b).data(), std::get<4>(a).size() * sizeof(Vertex)) == 0);
+}
+
+TEST_CASE("follower expansion and proxy deform handle 1, 2, and 3 distinct guides accurately") {
+    GroomAsset groom = makeCleanTestGroom(24u, 16u, 0u);
+    groom.strands.clear();
+    groom.strandPoints.clear();
+    groom.proxyOpaque.vertices.clear();
+    groom.proxyOpaque.indices.clear();
+    groom.proxyMasked.vertices.clear();
+    groom.proxyMasked.indices.clear();
+    groom.proxyBindings.clear();
+
+    // Pick 3 distinct loose guides from the brush tail region (so they move noticeably under wind).
+    std::vector<uint32_t> tailGuides;
+    for (uint32_t gi = 0; gi < groom.guides.size(); ++gi) {
+        if (groom.guides[gi].flags & groomBrushTail) tailGuides.push_back(gi);
+    }
+    REQUIRE(tailGuides.size() >= 3u);
+    const uint32_t gA = tailGuides[0], gB = tailGuides[1], gC = tailGuides[2];
+    const uint32_t ptsPerStrand = 16u;
+
+    auto addBoundStrand = [&](std::array<uint32_t, 3> gIds, std::array<float, 3> w) {
+        GroomRenderStrand rs{};
+        rs.firstPoint = static_cast<uint32_t>(groom.strandPoints.size());
+        rs.pointCount = ptsPerStrand;
+        for (int j = 0; j < 3; ++j) {
+            rs.guides[j] = gIds[j];
+            rs.weights[j] = w[j];
+        }
+        rs.clumpId = groom.guides[gIds[0]].clumpId;
+        rs.flags = groom.guides[gIds[0]].flags;
+        for (uint32_t k = 0; k < ptsPerStrand; ++k) {
+            float s = static_cast<float>(k) / static_cast<float>(ptsPerStrand - 1u);
+            glm::vec3 avgRest{0.f};
+            for (int j = 0; j < 3; ++j) {
+                if (w[j] > 0.f && gIds[j] < groom.guides.size()) {
+                    avgRest += w[j] * groom.guidePoints[groom.guides[gIds[j]].firstPoint + k].restPosition;
+                }
+            }
+            glm::vec3 off{0.004f * (0.5f + s), -0.002f * s, 0.003f};
+            groom.strandPoints.push_back({avgRest + off, s});
+        }
+        groom.strands.push_back(rs);
+    };
+
+    addBoundStrand({gA, UINT32_MAX, UINT32_MAX}, {1.0f, 0.0f, 0.0f});
+    addBoundStrand({gA, gB, UINT32_MAX}, {0.65f, 0.35f, 0.0f});
+    addBoundStrand({gA, gB, gC}, {0.50f, 0.30f, 0.20f});
+
+    // Add 3 proxy vertices bound to 1, 2, and 3 distinct guides respectively.
+    auto addProxyVert = [&](std::array<uint32_t, 3> gIds, std::array<float, 3> w, float arcS) {
+        const uint32_t k = std::min(ptsPerStrand - 1u, static_cast<uint32_t>(std::round(arcS * (ptsPerStrand - 1u))));
+        glm::vec3 avgRest{0.f};
+        for (int j = 0; j < 3; ++j) {
+            if (w[j] > 0.f && gIds[j] < groom.guides.size()) {
+                avgRest += w[j] * groom.guidePoints[groom.guides[gIds[j]].firstPoint + k].restPosition;
+            }
+        }
+        glm::vec3 off{0.005f, 0.002f, -0.003f};
+        Vertex v{};
+        v.position = avgRest + off;
+        v.normal = glm::normalize(off);
+        v.tangent = {1.f, 0.f, 0.f, 1.f};
+        groom.proxyOpaque.vertices.push_back(v);
+        GroomProxyBinding b{};
+        for (int j = 0; j < 3; ++j) {
+            b.guides[j] = gIds[j];
+            b.weights[j] = w[j];
+        }
+        b.arcS = static_cast<float>(k) / static_cast<float>(ptsPerStrand - 1u);
+        b.restOffset = off;
+        groom.proxyBindings.push_back(b);
+    };
+    addProxyVert({gA, UINT32_MAX, UINT32_MAX}, {1.0f, 0.0f, 0.0f}, 0.6f);
+    addProxyVert({gA, gB, UINT32_MAX}, {0.65f, 0.35f, 0.0f}, 0.6f);
+    addProxyVert({gA, gB, gC}, {0.50f, 0.30f, 0.20f}, 0.6f);
+    groom.proxyOpaque.indices = {0u, 1u, 2u};
+
+    HairSimCpu sim(groom);
+    TestRig rig(3u);
+    ScriptWind wind;
+    wind.velocity = {5.0f, 0.f, -2.0f};
+    FixedStepDriver driver;
+
+    // 1. At exact rest pose, 1-, 2-, and 3-guide render strands & proxy vertices reconstruct rest within 1e-6 m.
+    driver.stepTick(rig.pose(glm::mat4(1.f), 0.f), wind, sim);
+    sim.expand(1.0f);
+    sim.deformProxy(1.0f);
+    for (size_t i = 0; i < groom.strandPoints.size(); ++i) {
+        CHECK(glm::distance(glm::vec3(sim.renderPositions()[i]), groom.strandPoints[i].restPosition) < 1e-6f);
+    }
+    for (size_t i = 0; i < groom.proxyOpaque.vertices.size(); ++i) {
+        CHECK(glm::distance(sim.proxyVertices()[i].position, groom.proxyOpaque.vertices[i].position) < 1e-6f);
+    }
+
+    // 2. After 15 ticks of wind, all 3 strands and all 3 proxy verts displace smoothly and stay finite;
+    //    displayAlpha = 0.5 lands strictly between alpha = 0.0 and alpha = 1.0.
+    constexpr float dt = 1.f / 60.f;
+    for (int tick = 1; tick <= 15; ++tick) {
+        driver.stepTick(rig.pose(glm::mat4(1.f), tick * dt), wind, sim);
+    }
+    sim.expand(0.0f);
+    std::vector<glm::vec4> r0(sim.renderPositions().begin(), sim.renderPositions().end());
+    sim.expand(1.0f);
+    std::vector<glm::vec4> r1(sim.renderPositions().begin(), sim.renderPositions().end());
+    sim.expand(0.5f);
+    std::vector<glm::vec4> rHalf(sim.renderPositions().begin(), sim.renderPositions().end());
+    sim.deformProxy(0.5f);
+
+    for (uint32_t s = 0; s < 3u; ++s) {
+        const uint32_t tip = groom.strands[s].firstPoint + ptsPerStrand - 1u;
+        const float disp = glm::distance(glm::vec3(r1[tip]), groom.strandPoints[tip].restPosition);
+        CHECK(disp > 0.005f);
+        // Half-alpha position sits close to the midpoint of alpha=0 and alpha=1 (exact up to small Bishop rotation chord).
+        const glm::vec3 mid = 0.5f * (glm::vec3(r0[tip]) + glm::vec3(r1[tip]));
+        CHECK(glm::distance(glm::vec3(rHalf[tip]), mid) < 0.002f);
+    }
+    for (size_t vi = 0; vi < groom.proxyOpaque.vertices.size(); ++vi) {
+        const float disp = glm::distance(sim.proxyVertices()[vi].position, groom.proxyOpaque.vertices[vi].position);
+        CHECK(disp > 0.002f);
+        CHECK(std::abs(glm::length(sim.proxyVertices()[vi].normal) - 1.f) < 1e-4f);
+    }
+
+    // 3. LOD increase (1 -> 3 active strands): newly activated strands must initialize previousRenderPositions
+    //    to their current position so motion vectors do not read stale rest coordinates.
+    sim.expand(0.8f, 1u);
+    const glm::vec3 s0TipPrev = glm::vec3(sim.renderPositions()[ptsPerStrand - 1u]);
+    sim.expand(1.0f, 3u);
+    CHECK(glm::distance(glm::vec3(sim.previousRenderPositions()[ptsPerStrand - 1u]), s0TipPrev) < 1e-6f);
+    for (uint32_t s = 1u; s < 3u; ++s) {
+        const uint32_t tip = groom.strands[s].firstPoint + ptsPerStrand - 1u;
+        CHECK(glm::distance(glm::vec3(sim.renderPositions()[tip]), glm::vec3(sim.previousRenderPositions()[tip])) < 1e-6f);
+    }
 }

@@ -111,15 +111,26 @@ struct SolveParams {
     SubstepData sub[MAX_SUBSTEPS];
 };
 
+struct PinnedPrecomp {
+    float4 edgeTanL;   // xyz = unit rest tangent t_i, w = LDL^T subdiagonal L_i
+    float4 edgeBInvD;  // x = strain budget B_i, y = 1 / D_i, z = 0.75 * guideOmega0, w = 0
+};
+
+struct DisplayGuidePoint {
+    float4 dispPosOk;   // xyz = display-alpha head-local pos, w = travelBound (>= 0) or -1.0 on fault
+    float4 restPosPad;  // xyz = authored head-local restPosition, w = 0
+    float4 qDelta;      // xyzw = quatMul(qDisp(alpha), quatConj(restFrame))
+};
+
 struct DisplayParams {
     uint guideCount;
     uint strandCount;
     uint pointsPerStrand;
     uint proxyVertexCount;
     float displayAlpha;
-    uint resetHistory;
+    uint resetHistoryFromStrand;
     uint totalRenderPoints;
-    uint pad0;
+    uint slotStride;
 };
 
 [[vk::binding(0)]] ConstantBuffer<SolveParams> solveParams;
@@ -141,6 +152,8 @@ struct DisplayParams {
 [[vk::binding(16)]] StructuredBuffer<ProxyBinding> proxyBindings;
 [[vk::binding(17)]] StructuredBuffer<ProxyVertex> proxyRestVerts;
 [[vk::binding(18)]] RWStructuredBuffer<ProxyVertex> proxyLiveVerts;
+[[vk::binding(19)]] StructuredBuffer<PinnedPrecomp> pinnedPrecomp;
+[[vk::binding(20)]] RWStructuredBuffer<DisplayGuidePoint> displayGuides;
 
 // Cooperative shared memory per 64-thread workgroup (~6.5 KiB, zero local spills).
 groupshared float4 sPos[64];      // xyz = current/predicted p, w = invMass
@@ -153,6 +166,7 @@ groupshared float4 sContactN[64]; // xyz = contact normal, w = friction (0 = no 
 groupshared float4 sRestFrame0[4];
 groupshared float3 sRestTan0[4];
 groupshared uint sStrandBad[4];
+groupshared uint sStrandPinned[4];
 
 bool isValidVec3(float3 v, float3 rest, float maxDist) {
     bool fin = all(isfinite(v));
@@ -187,8 +201,14 @@ float3 quatRotate(float4 q, float3 v) {
     return v + q.w * t + cross(q.xyz, t);
 }
 
-float3 quatInvRotate(float4 q, float3 v) {
-    return quatRotate(float4(-q.xyz, q.w), v);
+float4 quatMul(float4 a, float4 b) {
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+float4 quatDelta(float4 qCurr, float4 qRest) {
+    float4 q = quatMul(qCurr, float4(-qRest.xyz, qRest.w));
+    float l2 = dot(q, q);
+    return (l2 > 1e-12) ? (q / sqrt(l2)) : float4(0, 0, 0, 1);
 }
 
 float4 nlerpHemisphere(float4 a, float4 b, float t) {
@@ -372,6 +392,7 @@ void strandSolveCS(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
 
     if (k == 0u) {
         sStrandBad[strandLocal] = (guideValid && guideFaults[gIdx] != 0u) ? 1u : 0u;
+        sStrandPinned[strandLocal] = (guideValid && n >= 2u && restPoints[g.firstPoint + n - 1u].invMass <= 0.0) ? 1u : 0u;
         sRestFrame0[strandLocal] = active ? gp.restFrame : float4(0, 0, 0, 1);
         float3 tan0 = float3(0, -1, 0);
         if (guideValid && n >= 2u) {
@@ -381,6 +402,12 @@ void strandSolveCS(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
         sRestTan0[strandLocal] = tan0;
     }
     GroupMemoryBarrierWithGroupSync();
+
+    const bool tipPinned = (sStrandPinned[strandLocal] != 0u);
+    PinnedPrecomp pre = (PinnedPrecomp)0;
+    if (active && tipPinned) {
+        pre = pinnedPrecomp[globalPt];
+    }
 
     float3 x = float3(0, 0, 0);
     float3 v = float3(0, 0, 0);
@@ -431,6 +458,10 @@ void strandSolveCS(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
     sPos[lid] = float4(x, gp.invMass);
     sDLen[lid] = float4(0, 0, 0, 0);
     sContactN[lid] = float4(0, 0, 0, 0);
+    // Cache precomputed LDL^T factors (L_i, 1/D_i) in sBt for pinned guides; unused until post-loop frame rebuild.
+    if (active && tipPinned) {
+        sBt[lid] = float3(pre.edgeTanL.w, pre.edgeBInvD.y, 0.0);
+    }
 
     const uint substeps = min(max(1u, solveParams.substeps), MAX_SUBSTEPS);
     const float zeta = solveParams.dampingZeta;
@@ -444,201 +475,288 @@ void strandSolveCS(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
 
         // 1. Attachment-frame prediction, gravity precompensation, wind drag & XPBD global shape pull.
         if (active && !faultedIn) {
-            float3 p;
-            if (k == 0u || gp.invMass <= 0.0) {
-                p = gp.restPosition;
+            if (tipPinned) {
+                float gk = 0.0;
+                float3 uk = float3(0, 0, 0);
+                if (k > 0u && gp.invMass > 0.0) {
+                    gk = gp.invMass / (1.0 + h2 * gp.globalOmega * gp.globalOmega);
+                    float3 rotInertial = mulCols(st.mdCol0.xyz, st.mdCol1.xyz, st.mdCol2.xyz, x);
+                    float3 inertial = st.linInertial.xyz + rotInertial;
+                    float3 vRel = st.windMinusHead.xyz - cross(st.headAngVel.xyz, x) - v;
+                    float3 drag = dragCoeff * vRel;
+                    float3 acc = clipVec(st.gDelta.xyz + drag + volA - gp.inertiaScale * inertial, solveParams.accelCap);
+                    float damp = exp(-2.0 * zeta * pre.edgeBInvD.z * h);
+                    float3 vRot = mulCols(st.qCol0.xyz, st.qCol1.xyz, st.qCol2.xyz, v);
+                    uk = gk * ((x - gp.restPosition) + (h * damp) * vRot + h2 * acc);
+                }
+                sOld[lid].xyz = x;
+                sPos[lid] = float4(uk, gk); // xyz = predicted offset u_k, w = effective inverse mass gain_k
             } else {
-                float3 rotInertial = mulCols(st.mdCol0.xyz, st.mdCol1.xyz, st.mdCol2.xyz, x);
-                float3 inertial = st.linInertial.xyz + rotInertial;
-                float3 vRel = st.windMinusHead.xyz - cross(st.headAngVel.xyz, x) - v;
-                float3 drag = dragCoeff * vRel;
-                float3 acc = clipVec(st.gDelta.xyz + drag + volA - gp.inertiaScale * inertial, solveParams.accelCap);
-                float damp = exp(-2.0 * zeta * gp.globalOmega * h);
-                float3 vRot = mulCols(st.qCol0.xyz, st.qCol1.xyz, st.qCol2.xyz, v);
-                p = x + (h * damp) * vRot + h2 * acc;
-                float invPull = 1.0 / (1.0 + h2 * gp.globalOmega * gp.globalOmega);
-                p = gp.restPosition + (p - gp.restPosition) * invPull;
-            }
-            sOld[lid].xyz = x;
-            sPos[lid] = float4(p, gp.invMass);
-        }
-        GroupMemoryBarrierWithGroupSync();
-
-        // 2. Parallel-transported Bishop frames along predicted strand.
-        if (active && !faultedIn && k == 0u && n >= 2u) {
-            buildBishopFrames(strandBaseL, n, sRestFrame0[strandLocal], false);
-        }
-        GroupMemoryBarrierWithGroupSync();
-
-        // 2b. Exit-tangent constraint for brush/tail strands emerging from the hair tie.
-        if (active && !faultedIn && k == 1u && (g.flags & GROOM_BRUSH_TAIL) != 0u && gp.invMass > 0.0) {
-            float l0 = max(sOld[lid - 1u].w, 1e-4);
-            float3 p0 = sPos[lid - 1u].xyz;
-            float3 p1 = sPos[lid].xyz;
-            float3 C = (p1 - p0) / l0 - sRestTan0[strandLocal];
-            float j1 = 1.0 / l0;
-            float S = gp.invMass * j1 * j1;
-            float denom = S + gp.bendCompliance / h2;
-            if (denom > 1e-8) {
-                sPos[lid].xyz = p1 - ((gp.invMass * j1) / denom) * C;
+                float3 p;
+                if (k == 0u || gp.invMass <= 0.0) {
+                    p = gp.restPosition;
+                } else {
+                    float3 rotInertial = mulCols(st.mdCol0.xyz, st.mdCol1.xyz, st.mdCol2.xyz, x);
+                    float3 inertial = st.linInertial.xyz + rotInertial;
+                    float3 vRel = st.windMinusHead.xyz - cross(st.headAngVel.xyz, x) - v;
+                    float3 drag = dragCoeff * vRel;
+                    float3 acc = clipVec(st.gDelta.xyz + drag + volA - gp.inertiaScale * inertial, solveParams.accelCap);
+                    float damp = exp(-2.0 * zeta * gp.globalOmega * h);
+                    float3 vRot = mulCols(st.qCol0.xyz, st.qCol1.xyz, st.qCol2.xyz, v);
+                    p = x + (h * damp) * vRot + h2 * acc;
+                    float invPull = 1.0 / (1.0 + h2 * gp.globalOmega * gp.globalOmega);
+                    p = gp.restPosition + (p - gp.restPosition) * invPull;
+                }
+                sOld[lid].xyz = x;
+                sPos[lid] = float4(p, gp.invMass);
             }
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // 3. Parallel 3-color Gauss-Seidel XPBD signed rest-curvature constraints.
-        [unroll] for (uint color = 0u; color < 3u; ++color) {
-            if (active && !faultedIn && k >= 1u && k + 1u < n && ((k - 1u) % 3u) == color) {
+        // 2a. Free guides: parallel-transported Bishop frames; Pinned guides: simultaneous signed bend multipliers.
+        if (active && !faultedIn) {
+            if (tipPinned) {
+                float3 dlk = float3(0, 0, 0);
+                if (k >= 1u && k + 1u < n) {
+                    float j0 = 1.0 / max(sOld[lid - 1u].w, 1e-4);
+                    float j2 = 1.0 / max(sOld[lid].w, 1e-4);
+                    float j1 = -(j0 + j2);
+                    float4 um = sPos[lid - 1u];
+                    float4 uc = sPos[lid];
+                    float4 up = sPos[lid + 1u];
+                    float S = um.w * j0 * j0 + uc.w * j1 * j1 + up.w * j2 * j2;
+                    float3 C = j0 * um.xyz + j1 * uc.xyz + j2 * up.xyz;
+                    float denom = 3.0 * (S + gp.bendCompliance / h2);
+                    if (denom > 1e-8) dlk = -C / denom;
+                }
+                sDLen[lid] = float4(dlk, 0.0);
+            } else if (k == 0u && n >= 2u) {
+                buildBishopFrames(strandBaseL, n, sRestFrame0[strandLocal], false);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        // 2b. Free guides: brush exit-tangent constraint; Pinned guides: gather simultaneous bend into z_k (sBu).
+        if (active && !faultedIn) {
+            if (tipPinned) {
+                float3 sumD = float3(0, 0, 0);
+                if (k >= 2u) {
+                    float j2Prev = 1.0 / max(sOld[lid - 1u].w, 1e-4);
+                    sumD += j2Prev * sDLen[lid - 1u].xyz;
+                }
+                if (k >= 1u && k + 1u < n) {
+                    float j1Cur = -(1.0 / max(sOld[lid - 1u].w, 1e-4) + 1.0 / max(sOld[lid].w, 1e-4));
+                    sumD += j1Cur * sDLen[lid].xyz;
+                }
+                if (k + 2u < n) {
+                    float j0Next = 1.0 / max(sOld[lid].w, 1e-4);
+                    sumD += j0Next * sDLen[lid + 1u].xyz;
+                }
+                float4 uc = sPos[lid];
+                sBu[lid] = uc.xyz + uc.w * sumD;
+            } else if (k == 1u && (g.flags & GROOM_BRUSH_TAIL) != 0u && gp.invMass > 0.0) {
                 float l0 = max(sOld[lid - 1u].w, 1e-4);
-                float l1 = max(sOld[lid].w, 1e-4);
-                float4 pm = sPos[lid - 1u];
-                float4 pc = sPos[lid];
-                float4 pp = sPos[lid + 1u];
-                float3 targetDt = sBu[lid - 1u] * gp.restBend.x + sBv[lid - 1u] * gp.restBend.y + sBt[lid - 1u] * gp.restBend.z;
-                float3 C = (pp.xyz - pc.xyz) / l1 - (pc.xyz - pm.xyz) / l0 - targetDt;
-                float j0 = 1.0 / l0;
-                float j1 = -(1.0 / l0 + 1.0 / l1);
-                float j2 = 1.0 / l1;
-                float S = pm.w * j0 * j0 + pc.w * j1 * j1 + pp.w * j2 * j2;
+                float3 p0 = sPos[lid - 1u].xyz;
+                float3 p1 = sPos[lid].xyz;
+                float3 C = (p1 - p0) / l0 - sRestTan0[strandLocal];
+                float j1 = 1.0 / l0;
+                float S = gp.invMass * j1 * j1;
                 float denom = S + gp.bendCompliance / h2;
                 if (denom > 1e-8) {
-                    float3 dl = -C / denom;
-                    sPos[lid - 1u].xyz = pm.xyz + (pm.w * j0) * dl;
-                    sPos[lid].xyz      = pc.xyz + (pc.w * j1) * dl;
-                    sPos[lid + 1u].xyz = pp.xyz + (pp.w * j2) * dl;
+                    sPos[lid].xyz = p1 - ((gp.invMass * j1) / denom) * C;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        // 3. Free guides: 3-color Gauss-Seidel signed bend; Pinned guides: tridiagonal LDL^T stretch projection
+        //    interleaved across the same 3 uniform workgroup barriers (zero extra barriers!).
+        [unroll] for (uint color = 0u; color < 3u; ++color) {
+            if (active && !faultedIn) {
+                if (tipPinned) {
+                    if (color == 0u) {
+                        // Publish t_k into sDLen and RHS c_k = dot(t_k, z_{k+1} - z_k) into sContactN.x.
+                        sDLen[lid].xyz = pre.edgeTanL.xyz;
+                        float cVal = (k + 1u < n) ? dot(pre.edgeTanL.xyz, sBu[lid + 1u] - sBu[lid]) : 0.0;
+                        sContactN[lid].x = cVal;
+                    } else if (color == 1u) {
+                        // Lane 0 performs exact precomputed LDL^T forward/backward substitution.
+                        if (k == 0u && n >= 2u) {
+                            float prevRhs = sContactN[strandBaseL].x;
+                            sContactN[strandBaseL].y = prevRhs;
+                            for (uint i = 1u; i + 1u < n; ++i) {
+                                float L = sBt[strandBaseL + i].x;
+                                prevRhs = sContactN[strandBaseL + i].x - L * prevRhs;
+                                sContactN[strandBaseL + i].y = prevRhs;
+                            }
+                            float nextLam = 0.0;
+                            for (int i = int(n) - 2; i >= 0; --i) {
+                                uint ui = uint(i);
+                                float invD = sBt[strandBaseL + ui].y;
+                                float nextL = (ui + 2u < n) ? sBt[strandBaseL + ui + 1u].x : 0.0;
+                                float lam = sContactN[strandBaseL + ui].y * invD - nextL * nextLam;
+                                sContactN[strandBaseL + ui].y = lam;
+                                nextLam = lam;
+                            }
+                        }
+                    } else {
+                        // Gather adjacent multipliers into projected displacement d_k (sBv).
+                        float3 dk = float3(0, 0, 0);
+                        if (k >= 1u && k + 1u < n && gp.invMass > 0.0) {
+                            float3 tCurr = sDLen[lid].xyz;
+                            float3 tPrev = sDLen[lid - 1u].xyz;
+                            float lamCurr = sContactN[lid].y;
+                            float lamPrev = sContactN[lid - 1u].y;
+                            dk = sBu[lid] + gp.invMass * (tCurr * lamCurr - tPrev * lamPrev);
+                        }
+                        sBv[lid] = dk;
+                    }
+                } else if (k >= 1u && k + 1u < n && ((k - 1u) % 3u) == color) {
+                    float l0 = max(sOld[lid - 1u].w, 1e-4);
+                    float l1 = max(sOld[lid].w, 1e-4);
+                    float4 pm = sPos[lid - 1u];
+                    float4 pc = sPos[lid];
+                    float4 pp = sPos[lid + 1u];
+                    float3 targetDt = sBu[lid - 1u] * gp.restBend.x + sBv[lid - 1u] * gp.restBend.y + sBt[lid - 1u] * gp.restBend.z;
+                    float3 C = (pp.xyz - pc.xyz) / l1 - (pc.xyz - pm.xyz) / l0 - targetDt;
+                    float j0 = 1.0 / l0;
+                    float j1 = -(1.0 / l0 + 1.0 / l1);
+                    float j2 = 1.0 / l1;
+                    float S = pm.w * j0 * j0 + pc.w * j1 * j1 + pp.w * j2 * j2;
+                    float denom = S + gp.bendCompliance / h2;
+                    if (denom > 1e-8) {
+                        float3 dl = -C / denom;
+                        sPos[lid - 1u].xyz = pm.xyz + (pm.w * j0) * dl;
+                        sPos[lid].xyz      = pc.xyz + (pc.w * j1) * dl;
+                        sPos[lid + 1u].xyz = pp.xyz + (pp.w * j2) * dl;
+                    }
                 }
             }
             GroupMemoryBarrierWithGroupSync();
         }
 
-        // 4. Root-to-tip DFTL inextensibility + capsule contact + exact two-ended reach annulus.
-        if (active && !faultedIn && k == 0u && n >= 2u) {
-            float3 parent = sPos[strandBaseL].xyz;
-            sDLen[strandBaseL] = float4(0, 0, 0, 0);
-            sContactN[strandBaseL] = float4(0, 0, 0, 0);
-            const bool tipPinned = (sPos[strandBaseL + n - 1u].w <= 0.0);
-            const float3 tipTarget = sPos[strandBaseL + n - 1u].xyz;
+        // 4. Free guides: root-to-tip DFTL + capsule contact; Pinned guides: parallel edge-strain & capsule support bounds.
+        if (active && !faultedIn) {
             const uint capBase = sub * solveParams.capsuleCount;
-
-            for (uint i = 1u; i < n; ++i) {
-                uint idx = strandBaseL + i;
-                float segLen = max(sOld[idx - 1u].w, 1e-4);
-                if (tipPinned && i + 1u == n) {
-                    sDLen[idx] = float4(0, 0, 0, 0);
-                    sContactN[idx] = float4(0, 0, 0, 0);
-                    sPos[idx].xyz = tipTarget;
-                    parent = tipTarget;
-                    continue;
-                }
-
-                float3 cand = sPos[idx].xyz;
-                float3 u = safeNormalize(cand - parent, sBt[idx - 1u]);
-                float3 ftlPos = parent + u * segLen;
-                sDLen[idx].xyz = ftlPos - cand;
-
-                bool anyHit = false;
-                float3 lastN = float3(0, 1, 0);
-                float maxFric = 0.0;
-                for (uint ci = 0u; ci < solveParams.capsuleCount; ++ci) {
-                    float3 hn;
-                    if (projectDirectionCapsule(parent, u, segLen, capsules[capBase + ci], solveParams.contactMargin, hn)) {
-                        anyHit = true;
-                        lastN = hn;
-                        maxFric = max(maxFric, capsules[capBase + ci].friction);
+            if (tipPinned) {
+                float sLocal = 1.0;
+                if (k + 1u < n) {
+                    float3 e = restPoints[globalPt + 1u].restPosition - gp.restPosition;
+                    float3 dy = sBv[lid + 1u] - sBv[lid];
+                    float B = pre.edgeBInvD.x;
+                    float nu = abs(dot(e, dy));
+                    float rho = dot(dy, dy);
+                    if (2.0 * nu + rho > B) {
+                        if (B <= 0.0) {
+                            sLocal = 0.0;
+                        } else {
+                            float den = nu + sqrt(max(0.0, nu * nu + rho * B));
+                            sLocal = min(sLocal, den > 1e-20 ? (B / den) : 0.0);
+                        }
                     }
                 }
-                if (anyHit && solveParams.capsuleCount > 1u) {
+                if (k > 0u && k + 1u < n && gp.invMass > 0.0) {
+                    float3 dk = sBv[lid];
+                    for (uint ci = 0u; ci < solveParams.capsuleCount; ++ci) {
+                        HeadCapsule co = capsules[capBase + ci];
+                        float3 cn, cen;
+                        float cTarget;
+                        evalCapsuleContact(gp.restPosition, co, solveParams.contactMargin, cn, cTarget, cen);
+                        float gap = min(dot(cn, gp.restPosition - co.a) - co.radiusA,
+                                        dot(cn, gp.restPosition - co.b) - co.radiusB) - solveParams.contactMargin;
+                        float approach = -dot(cn, dk);
+                        if (approach > gap) {
+                            sLocal = min(sLocal, max(gap, 0.0) / max(approach, 1e-15));
+                        }
+                    }
+                }
+                sContactN[lid].z = sLocal;
+            } else if (k == 0u && n >= 2u) {
+                float3 parent = sPos[strandBaseL].xyz;
+                sDLen[strandBaseL] = float4(0, 0, 0, 0);
+                sContactN[strandBaseL] = float4(0, 0, 0, 0);
+
+                for (uint i = 1u; i < n; ++i) {
+                    uint idx = strandBaseL + i;
+                    float segLen = max(sOld[idx - 1u].w, 1e-4);
+                    float3 cand = sPos[idx].xyz;
+                    float3 u = safeNormalize(cand - parent, sBt[idx - 1u]);
+                    float3 ftlPos = parent + u * segLen;
+                    sDLen[idx].xyz = ftlPos - cand;
+
+                    bool anyHit = false;
+                    float3 lastN = float3(0, 1, 0);
+                    float maxFric = 0.0;
                     for (uint ci = 0u; ci < solveParams.capsuleCount; ++ci) {
                         float3 hn;
                         if (projectDirectionCapsule(parent, u, segLen, capsules[capBase + ci], solveParams.contactMargin, hn)) {
+                            anyHit = true;
                             lastN = hn;
                             maxFric = max(maxFric, capsules[capBase + ci].friction);
                         }
                     }
-                }
-
-                // Exact polygon-inequality reach annulus [remMin, remMax] for remaining edges i..n-1.
-                if (tipPinned) {
-                    float remMax = 0.0;
-                    float remLongest = 0.0;
-                    for (uint j = i; j + 1u < n; ++j) {
-                        float ej = max(sOld[strandBaseL + j].w, 1e-4);
-                        remMax += ej;
-                        remLongest = max(remLongest, ej);
-                    }
-                    float remMin = max(0.0, 2.0 * remLongest - remMax);
-                    float3 toTip = tipTarget - parent;
-                    float distTip = length(toTip);
-                    if (distTip > 1e-5) {
-                        float3 dirTip = toTip / distTip;
-                        float invDen = 1.0 / max(2.0 * distTip * segLen, 1e-6);
-                        float cosLo = clamp((distTip * distTip + segLen * segLen - remMax * remMax) * invDen, -1.0, 1.0);
-                        float cosHi = clamp((distTip * distTip + segLen * segLen - remMin * remMin) * invDen, -1.0, 1.0);
-                        if (cosLo > cosHi) {
-                            float mid = 0.5 * (cosLo + cosHi);
-                            cosLo = cosHi = mid;
-                        }
-                        float curDot = dot(u, dirTip);
-                        float clampedDot = clamp(curDot, cosLo, cosHi);
-                        if (abs(clampedDot - curDot) > 1e-6) {
-                            float3 perp = u - curDot * dirTip;
-                            float pLen = length(perp);
-                            if (pLen > 1e-6) {
-                                perp /= pLen;
-                            } else {
-                                float3 ref = abs(dirTip.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0);
-                                perp = safeNormalize(cross(dirTip, ref), float3(1, 0, 0));
-                            }
-                            u = safeNormalize(clampedDot * dirTip + sqrt(max(0.0, 1.0 - clampedDot * clampedDot)) * perp, dirTip);
-
-                            // If clamping onto the reach annulus re-entered a capsule, slide along the feasible circle
-                            // dot(u, dirTip) = clampedDot toward the capsule's outward normal component perpendicular to dirTip.
-                            for (uint ci = 0u; ci < solveParams.capsuleCount; ++ci) {
-                                float3 cn, cen;
-                                float cTarget;
-                                if (evalCapsuleContact(parent + u * segLen, capsules[capBase + ci], solveParams.contactMargin, cn, cTarget, cen)) {
-                                    anyHit = true;
-                                    lastN = cn;
-                                    maxFric = max(maxFric, capsules[capBase + ci].friction);
-                                    float3 nPerp = cn - dot(cn, dirTip) * dirTip;
-                                    if (dot(nPerp, nPerp) > 1e-8) {
-                                        nPerp = normalize(nPerp);
-                                        u = safeNormalize(clampedDot * dirTip + sqrt(max(0.0, 1.0 - clampedDot * clampedDot)) * nPerp, dirTip);
-                                    }
-                                }
+                    if (anyHit && solveParams.capsuleCount > 1u) {
+                        for (uint ci = 0u; ci < solveParams.capsuleCount; ++ci) {
+                            float3 hn;
+                            if (projectDirectionCapsule(parent, u, segLen, capsules[capBase + ci], solveParams.contactMargin, hn)) {
+                                lastN = hn;
+                                maxFric = max(maxFric, capsules[capBase + ci].friction);
                             }
                         }
                     }
-                }
 
-                sContactN[idx] = anyHit ? float4(lastN, maxFric) : float4(0, 0, 0, 0);
-                parent = parent + u * segLen;
-                sPos[idx].xyz = parent;
+                    sContactN[idx] = anyHit ? float4(lastN, maxFric) : float4(0, 0, 0, 0);
+                    parent = parent + u * segLen;
+                    sPos[idx].xyz = parent;
+                }
             }
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // 5. Parallel DFTL velocity history correction + tangential contact friction.
+        // 5. Velocity update (DFTL history + friction on free guides; shared-s displacement & uniform speed cap on pinned guides).
+        float3 vCandPinned = float3(0, 0, 0);
         if (active && !faultedIn) {
-            float3 xNew = sPos[lid].xyz;
-            if (k == 0u || gp.invMass <= 0.0) {
-                v = float3(0, 0, 0);
-                x = gp.restPosition;
-            } else {
-                float3 dNext = (k + 1u < n) ? sDLen[lid + 1u].xyz : float3(0, 0, 0);
-                float3 vCand = (xNew - x - sd * dNext) / h;
-                float4 cInfo = sContactN[lid];
-                if (cInfo.w > 0.0) {
-                    float3 cn = cInfo.xyz;
-                    float vn = dot(vCand, cn);
-                    float3 vt = vCand - vn * cn;
-                    vt *= max(0.0, 1.0 - 0.15 * cInfo.w);
-                    vCand = max(0.0, vn) * cn + vt;
+            if (tipPinned) {
+                float s = 1.0;
+                for (uint j = 0u; j < n; ++j) s = min(s, sContactN[strandBaseL + j].z);
+                if (k == 0u || gp.invMass <= 0.0) {
+                    x = gp.restPosition;
+                    vCandPinned = float3(0, 0, 0);
+                } else {
+                    float3 xNew = gp.restPosition + s * sBv[lid];
+                    vCandPinned = (xNew - x) / h;
+                    x = xNew;
                 }
-                v = clipVec(vCand, solveParams.velCap);
-                x = xNew;
+                sDLen[lid].w = dot(vCandPinned, vCandPinned);
+            } else {
+                float3 xNew = sPos[lid].xyz;
+                if (k == 0u || gp.invMass <= 0.0) {
+                    v = float3(0, 0, 0);
+                    x = gp.restPosition;
+                } else {
+                    float3 dNext = (k + 1u < n) ? sDLen[lid + 1u].xyz : float3(0, 0, 0);
+                    float3 vCand = (xNew - x - sd * dNext) / h;
+                    float4 cInfo = sContactN[lid];
+                    if (cInfo.w > 0.0) {
+                        float3 cn = cInfo.xyz;
+                        float vn = dot(vCand, cn);
+                        float3 vt = vCand - vn * cn;
+                        vt *= max(0.0, 1.0 - 0.15 * cInfo.w);
+                        vCand = max(0.0, vn) * cn + vt;
+                    }
+                    v = clipVec(vCand, solveParams.velCap);
+                    x = xNew;
+                }
             }
         }
         GroupMemoryBarrierWithGroupSync();
+
+        if (active && !faultedIn && tipPinned) {
+            float maxV2 = solveParams.velCap * solveParams.velCap;
+            for (uint j = 0u; j < n; ++j) maxV2 = max(maxV2, sDLen[strandBaseL + j].w);
+            float vScale = solveParams.velCap / sqrt(maxV2);
+            v = (k == 0u || gp.invMass <= 0.0) ? float3(0, 0, 0) : (vCandPinned * vScale);
+        }
     }
 
     // Reconstruct final Bishop frames in shared memory.
@@ -679,72 +797,103 @@ void strandSolveCS(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
     }
 }
 
-// Helper: sample one guide at arc coordinate arcS and displayAlpha, checking ADR 0013 validity.
-bool sampleGuideAt(uint gid, float arcS, float alpha,
-                   out float3 outPos, out float3 outRestPos, out float4 outQRest, out float4 outQCurr, out float outBound) {
+// Precompute display-alpha guide positions, validity flags, and frame deltas once per displayed frame
+// (48k threads instead of 2.4M per-strand evaluations), keeping the working set compact in L2 cache.
+[numthreads(64, 1, 1)]
+void guideInterpCS(uint3 tid : SV_DispatchThreadID) {
+    const uint stride = max(1u, displayParams.slotStride);
+    const uint gIdx = tid.x / stride;
+    const uint k = tid.x % stride;
+    if (gIdx >= displayParams.guideCount) return;
+
+    GuideStrand gs = guides[gIdx];
+    if (k >= gs.pointCount) return;
+    const uint pt = gs.firstPoint + k;
+
+    GuidePoint rp = restPoints[pt];
+    float bound = guideTravelBounds[gIdx];
+    float3 pPrev = prevGuidePos[pt].xyz;
+    float3 pCurr = currGuidePos[pt].xyz;
+    float4 qPrev = prevGuideFrames[pt];
+    float4 qCurr = currGuideFrames[pt];
+
+    bool currOk = isValidVec3(pCurr, rp.restPosition, bound)
+               && isValidQuat(qCurr)
+               && isValidQuat(rp.restFrame);
+    DisplayGuidePoint outPt;
+    outPt.restPosPad = float4(rp.restPosition, 0.0);
+    if (!currOk) {
+        InterlockedOr(guideFaults[gIdx], 1u);
+        outPt.dispPosOk = float4(rp.restPosition, -1.0);
+        outPt.qDelta = float4(0, 0, 0, 1);
+        displayGuides[pt] = outPt;
+        return;
+    }
+
+    // If the previous tick snapshot held a poisoned state that the latest solve tick already
+    // reset cleanly to rest, select the valid current snapshot instead of re-flagging a fault.
+    bool prevOk = isValidVec3(pPrev, rp.restPosition, bound) && isValidQuat(qPrev);
+    float3 safePrev = prevOk ? pPrev : pCurr;
+    float4 safeQPrev = prevOk ? qPrev : qCurr;
+
+    float alpha = displayParams.displayAlpha;
+    float3 pDisp = lerp(safePrev, pCurr, alpha);
+    float4 qDisp = nlerpHemisphere(safeQPrev, qCurr, alpha);
+    float4 qDel = quatDelta(qDisp, rp.restFrame);
+    bool dispOk = isValidVec3(pDisp, rp.restPosition, bound) && isValidQuat(qDel);
+    if (!dispOk) {
+        InterlockedOr(guideFaults[gIdx], 1u);
+        outPt.dispPosOk = float4(rp.restPosition, -1.0);
+        outPt.qDelta = float4(0, 0, 0, 1);
+        displayGuides[pt] = outPt;
+        return;
+    }
+    outPt.dispPosOk = float4(pDisp, bound);
+    outPt.qDelta = qDel;
+    displayGuides[pt] = outPt;
+}
+
+// Helper: sample pre-interpolated guide state at arc coordinate arcS (1 read on exact vertex hits, 2 on fractional).
+bool sampleDisplayGuideAt(uint gid, float arcS,
+                          out float3 outPos, out float3 outRestPos, out float4 outQDelta, out float outBound) {
     outPos = float3(0, 0, 0);
     outRestPos = float3(0, 0, 0);
-    outQRest = float4(0, 0, 0, 1);
-    outQCurr = float4(0, 0, 0, 1);
+    outQDelta = float4(0, 0, 0, 1);
     outBound = 0.5;
     if (gid >= displayParams.guideCount) return false;
 
     GuideStrand gs = guides[gid];
     if (gs.pointCount < 2u) return false;
-    float bound = guideTravelBounds[gid];
-    outBound = bound;
 
     float sClamped = clamp(arcS, 0.0, 1.0);
     float gf = sClamped * float(gs.pointCount - 1u);
     uint gi = min(gs.pointCount - 2u, uint(gf));
     float ft = gf - float(gi);
     uint idx0 = gs.firstPoint + gi;
-    uint idx1 = idx0 + 1u;
 
-    GuidePoint rp0 = restPoints[idx0];
-    GuidePoint rp1 = restPoints[idx1];
-    float3 pPrev0 = prevGuidePos[idx0].xyz;
-    float3 pPrev1 = prevGuidePos[idx1].xyz;
-    float3 pCurr0 = currGuidePos[idx0].xyz;
-    float3 pCurr1 = currGuidePos[idx1].xyz;
-    float4 qPrev0 = prevGuideFrames[idx0];
-    float4 qPrev1 = prevGuideFrames[idx1];
-    float4 qCurr0 = currGuideFrames[idx0];
-    float4 qCurr1 = currGuideFrames[idx1];
-
-    bool currOk = isValidVec3(pCurr0, rp0.restPosition, bound)
-               && isValidVec3(pCurr1, rp1.restPosition, bound)
-               && isValidQuat(qCurr0) && isValidQuat(qCurr1)
-               && isValidQuat(rp0.restFrame) && isValidQuat(rp1.restFrame);
-    if (!currOk) {
-        InterlockedOr(guideFaults[gid], 1u);
-        return false;
+    if (ft < 1e-5 || ft > (1.0 - 1e-5)) {
+        uint idx = (ft > 0.5) ? (idx0 + 1u) : idx0;
+        DisplayGuidePoint dp = displayGuides[idx];
+        if (dp.dispPosOk.w < 0.0) return false;
+        outPos = dp.dispPosOk.xyz;
+        outRestPos = dp.restPosPad.xyz;
+        outQDelta = dp.qDelta;
+        outBound = dp.dispPosOk.w;
+        return true;
     }
 
-    // If the previous tick snapshot held a poisoned state that the latest solve tick already
-    // reset cleanly to rest, select the valid current snapshot instead of re-flagging a fault.
-    bool prevOk = isValidVec3(pPrev0, rp0.restPosition, bound)
-               && isValidVec3(pPrev1, rp1.restPosition, bound)
-               && isValidQuat(qPrev0) && isValidQuat(qPrev1);
-    float3 safePrev0 = prevOk ? pPrev0 : pCurr0;
-    float3 safePrev1 = prevOk ? pPrev1 : pCurr1;
-    float4 safeQPrev0 = prevOk ? qPrev0 : qCurr0;
-    float4 safeQPrev1 = prevOk ? qPrev1 : qCurr1;
-
-    float3 g0 = lerp(safePrev0, pCurr0, alpha);
-    float3 g1 = lerp(safePrev1, pCurr1, alpha);
-    outPos = lerp(g0, g1, ft);
-    outRestPos = lerp(rp0.restPosition, rp1.restPosition, ft);
-
-    float4 q0 = nlerpHemisphere(safeQPrev0, qCurr0, alpha);
-    float4 q1 = nlerpHemisphere(safeQPrev1, qCurr1, alpha);
-    outQCurr = nlerpHemisphere(q0, q1, ft);
-    outQRest = nlerpHemisphere(rp0.restFrame, rp1.restFrame, ft);
+    DisplayGuidePoint dp0 = displayGuides[idx0];
+    DisplayGuidePoint dp1 = displayGuides[idx0 + 1u];
+    if (dp0.dispPosOk.w < 0.0 || dp1.dispPosOk.w < 0.0) return false;
+    outPos = lerp(dp0.dispPosOk.xyz, dp1.dispPosOk.xyz, ft);
+    outRestPos = lerp(dp0.restPosPad.xyz, dp1.restPosPad.xyz, ft);
+    outQDelta = nlerpHemisphere(dp0.qDelta, dp1.qDelta, ft);
+    outBound = max(dp0.dispPosOk.w, dp1.dispPosOk.w);
     return true;
 }
 
-// Reconstruct display-alpha render strand vertices from 1..3 guides using Bishop frames.
-// Writes renderPosCurr on every displayed frame and also renderPosPrev when resetHistory != 0.
+// Reconstruct display-alpha render strand vertices from 1..3 guides using pre-interpolated Bishop frame deltas.
+// Writes renderPosCurr on every displayed frame and also renderPosPrev when sIdx >= resetHistoryFromStrand.
 [numthreads(64, 1, 1)]
 void strandExpandCS(uint3 id : SV_DispatchThreadID) {
     uint ptIdx = id.x;
@@ -769,13 +918,12 @@ void strandExpandCS(uint3 id : SV_DispatchThreadID) {
     [unroll] for (uint j = 0u; j < 3u; ++j) {
         uint gid = gIds[j];
         float w = ws[j];
-        if (w <= 0.0 || gid >= displayParams.guideCount) continue;
+        if (!(w > 0.0) || gid >= displayParams.guideCount) continue;
         float3 gx, gr;
-        float4 qRest, qCurr;
+        float4 qDel;
         float gBound;
-        if (sampleGuideAt(gid, rp.arcS, displayParams.displayAlpha, gx, gr, qRest, qCurr, gBound)) {
-            float3 localOff = quatInvRotate(qRest, rp.restPosition - gr);
-            outPos += w * (gx + quatRotate(qCurr, localOff));
+        if (sampleDisplayGuideAt(gid, rp.arcS, gx, gr, qDel, gBound)) {
+            outPos += w * (gx + quatRotate(qDel, rp.restPosition - gr));
             wSum += w;
             maxBound = max(maxBound, gBound);
         } else {
@@ -794,7 +942,7 @@ void strandExpandCS(uint3 id : SV_DispatchThreadID) {
     float4 outVal = float4(safePos, safeRadius);
 
     renderPosCurr[outIdx] = outVal;
-    if (displayParams.resetHistory != 0u) {
+    if (sIdx >= displayParams.resetHistoryFromStrand) {
         renderPosPrev[outIdx] = outVal;
     }
 }
@@ -821,15 +969,14 @@ void proxyDeformCS(uint3 id : SV_DispatchThreadID) {
     [unroll] for (uint j = 0u; j < 3u; ++j) {
         uint gid = gIds[j];
         float w = ws[j];
-        if (w <= 0.0 || gid >= displayParams.guideCount) continue;
+        if (!(w > 0.0) || gid >= displayParams.guideCount) continue;
         float3 gx, gr;
-        float4 qRest, qCurr;
+        float4 qDel;
         float gBound;
-        if (sampleGuideAt(gid, b.arcS, displayParams.displayAlpha, gx, gr, qRest, qCurr, gBound)) {
-            float3 localOff = quatInvRotate(qRest, rv.position - gr);
-            outPos += w * (gx + quatRotate(qCurr, localOff));
-            outNrm += w * quatRotate(qCurr, quatInvRotate(qRest, rv.normal));
-            outTan += w * quatRotate(qCurr, quatInvRotate(qRest, rv.tangent.xyz));
+        if (sampleDisplayGuideAt(gid, b.arcS, gx, gr, qDel, gBound)) {
+            outPos += w * (gx + quatRotate(qDel, rv.position - gr));
+            outNrm += w * quatRotate(qDel, rv.normal);
+            outTan += w * quatRotate(qDel, rv.tangent.xyz);
             wSum += w;
             maxBound = max(maxBound, gBound);
         } else {

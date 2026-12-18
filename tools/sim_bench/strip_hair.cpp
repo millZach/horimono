@@ -180,6 +180,23 @@ GroomAsset makeProductionTestGroom(uint32_t numGuides, uint32_t ptsPerGuide, uin
             }
             pts[0] = root;
             pts.back() = safeTiePos;
+            for (int rep = 0; rep < 2; ++rep) {
+                std::vector<float> cum(ptsPerGuide, 0.f);
+                for (uint32_t k = 1u; k < ptsPerGuide; ++k) cum[k] = cum[k - 1u] + glm::distance(pts[k], pts[k - 1u]);
+                float total = std::max(1e-5f, cum.back());
+                std::vector<glm::vec3> res(ptsPerGuide);
+                res[0] = root;
+                res.back() = safeTiePos;
+                for (uint32_t k = 1u; k + 1u < ptsPerGuide; ++k) {
+                    float targetS = total * (static_cast<float>(k) / static_cast<float>(ptsPerGuide - 1u));
+                    uint32_t j = 0u;
+                    while (j + 2u < ptsPerGuide && cum[j + 1u] < targetS) ++j;
+                    float seg = std::max(1e-6f, cum[j + 1u] - cum[j]);
+                    float t = std::clamp((targetS - cum[j]) / seg, 0.f, 1.f);
+                    res[k] = pushOutsideCaps(glm::mix(pts[j], pts[j + 1u], t), bindHeadCaps, kRestClearance);
+                }
+                pts = std::move(res);
+            }
             flags = groomPinnedAtTie;
             omega = kTwoPi * uni(7.5f, 11.0f);
             beta = uni(0.20f, 0.35f);
@@ -254,6 +271,7 @@ GroomAsset makeProductionTestGroom(uint32_t numGuides, uint32_t ptsPerGuide, uin
         }
 
         const uint32_t firstPt = static_cast<uint32_t>(g.guidePoints.size());
+        glm::vec4 prevRestQ{0.f, 0.f, 0.f, 1.f};
         for (uint32_t k = 0; k < ptsPerGuide; ++k) {
             float s = static_cast<float>(k) / static_cast<float>(ptsPerGuide - 1u);
             glm::vec3 bend{0.f};
@@ -261,8 +279,11 @@ GroomAsset makeProductionTestGroom(uint32_t numGuides, uint32_t ptsPerGuide, uin
                 glm::vec3 dt = tang[k] - tang[k - 1u];
                 bend = {glm::dot(fu[k - 1u], dt), glm::dot(fv[k - 1u], dt), glm::dot(tang[k - 1u], dt)};
             }
+            glm::vec4 rq = quatFromBasis(fu[k], fv[k], tang[k]);
+            if (k > 0u && glm::dot(rq, prevRestQ) < 0.f) rq = -rq;
+            prevRestQ = rq;
             float invM = (k == 0u || ((flags & groomPinnedAtTie) && k + 1u == ptsPerGuide)) ? 0.f : 1.f;
-            g.guidePoints.push_back({pts[k], invM, bend, segLen[k], quatFromBasis(fu[k], fv[k], tang[k]),
+            g.guidePoints.push_back({pts[k], invM, bend, segLen[k], rq,
                                      omega * (1.f - 0.50f * s), bendComp, beta, 4e-5f * (1.f - 0.65f * s)});
         }
         g.guides.push_back({firstPt, ptsPerGuide, clump, flags, {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX}});
@@ -303,17 +324,26 @@ GroomAsset makeProductionTestGroom(uint32_t numGuides, uint32_t ptsPerGuide, uin
         rs.rootRadius = uni(3.8e-5f, 4.4e-5f);
         rs.tipRadius = uni(1.2e-5f, 1.6e-5f);
         rs.colorSeed = st * 2654435761u;
-        if ((flags & groomHeroWisp) || cm.size() < 3) {
+        if ((flags & groomHeroWisp) || cm.size() < 2) {
             rs.guides[0] = g0;
             rs.weights[0] = 1.f;
         } else {
-            size_t pos = st % cm.size();
+            size_t idxInClump = 0;
+            for (size_t ci = 0; ci < cm.size(); ++ci) {
+                if (cm[ci] == g0) { idxInClump = ci; break; }
+            }
             rs.guides[0] = g0;
-            rs.guides[1] = cm[(pos + 1) % cm.size()];
-            rs.guides[2] = cm[(pos + 2) % cm.size()];
-            rs.weights[0] = 0.65f;
-            rs.weights[1] = 0.22f;
-            rs.weights[2] = 0.13f;
+            if (cm.size() == 2 || ((st & 3u) == 1u && (flags & groomBrushTail))) {
+                rs.guides[1] = cm[(idxInClump + 1) % cm.size()];
+                rs.weights[0] = 0.70f;
+                rs.weights[1] = 0.30f;
+            } else {
+                rs.guides[1] = cm[(idxInClump + 1) % cm.size()];
+                rs.guides[2] = cm[(idxInClump + 2) % cm.size()];
+                rs.weights[0] = 0.65f;
+                rs.weights[1] = 0.22f;
+                rs.weights[2] = 0.13f;
+            }
         }
         float ou = normDist(rng), ov = normDist(rng);
         for (uint32_t k = 0; k < ptsPerGuide; ++k) {
@@ -347,10 +377,33 @@ GroomAsset makeProductionTestGroom(uint32_t numGuides, uint32_t ptsPerGuide, uin
                 vert.uv = {side * 0.25f, s};
                 g.proxyOpaque.vertices.push_back(vert);
                 GroomProxyBinding b{};
+                const auto& lockCm = clumpMembers[g.guides[gId].clumpId];
+                size_t idxInClump = 0;
+                for (size_t ci = 0; ci < lockCm.size(); ++ci) {
+                    if (lockCm[ci] == gId) { idxInClump = ci; break; }
+                }
                 b.guides[0] = gId;
-                b.weights[0] = 1.f;
+                if ((lock % 3u) == 1u && lockCm.size() >= 2u) {
+                    b.guides[1] = lockCm[(idxInClump + 1u) % lockCm.size()];
+                    b.weights[0] = 0.70f;
+                    b.weights[1] = 0.30f;
+                } else if ((lock % 3u) == 2u && lockCm.size() >= 3u) {
+                    b.guides[1] = lockCm[(idxInClump + 1u) % lockCm.size()];
+                    b.guides[2] = lockCm[(idxInClump + 2u) % lockCm.size()];
+                    b.weights[0] = 0.60f;
+                    b.weights[1] = 0.25f;
+                    b.weights[2] = 0.15f;
+                } else {
+                    b.weights[0] = 1.f;
+                }
                 b.arcS = s;
-                b.restOffset = off;
+                glm::vec3 avgC{0.f};
+                for (int j = 0; j < 3; ++j) {
+                    if (b.weights[j] > 0.f && b.guides[j] < numGuides) {
+                        avgC += b.weights[j] * glm::mix(guideXyz[b.guides[j]][gi], guideXyz[b.guides[j]][gi + 1u], ft);
+                    }
+                }
+                b.restOffset = vert.position - avgC;
                 g.proxyBindings.push_back(b);
             }
         }
@@ -385,10 +438,33 @@ GroomAsset makeProductionTestGroom(uint32_t numGuides, uint32_t ptsPerGuide, uin
                 vert.uv = {static_cast<float>(side), s};
                 g.proxyMasked.vertices.push_back(vert);
                 GroomProxyBinding b{};
+                const auto& lockCm = clumpMembers[g.guides[gId].clumpId];
+                size_t idxInClump = 0;
+                for (size_t ci = 0; ci < lockCm.size(); ++ci) {
+                    if (lockCm[ci] == gId) { idxInClump = ci; break; }
+                }
                 b.guides[0] = gId;
-                b.weights[0] = 1.f;
+                if ((rib % 3u) == 1u && lockCm.size() >= 2u) {
+                    b.guides[1] = lockCm[(idxInClump + 1u) % lockCm.size()];
+                    b.weights[0] = 0.70f;
+                    b.weights[1] = 0.30f;
+                } else if ((rib % 3u) == 2u && lockCm.size() >= 3u) {
+                    b.guides[1] = lockCm[(idxInClump + 1u) % lockCm.size()];
+                    b.guides[2] = lockCm[(idxInClump + 2u) % lockCm.size()];
+                    b.weights[0] = 0.60f;
+                    b.weights[1] = 0.25f;
+                    b.weights[2] = 0.15f;
+                } else {
+                    b.weights[0] = 1.f;
+                }
                 b.arcS = s;
-                b.restOffset = off;
+                glm::vec3 avgC{0.f};
+                for (int j = 0; j < 3; ++j) {
+                    if (b.weights[j] > 0.f && b.guides[j] < numGuides) {
+                        avgC += b.weights[j] * glm::mix(guideXyz[b.guides[j]][gi], guideXyz[b.guides[j]][gi + 1u], ft);
+                    }
+                }
+                b.restOffset = vert.position - avgC;
                 g.proxyBindings.push_back(b);
             }
         }
@@ -879,9 +955,9 @@ struct MotionDef {
 MotionDef makeFastHeadTurnMotion(const std::string& name = "head_turn") {
     MotionDef m;
     m.name = name;
-    m.totalTicks = 144u;    // 10 rest + 12 turn + 12 return + 110 settle/rest
+    m.totalTicks = 154u;    // 10 rest + 12 turn + 12 return + 120 settle (2.0 s)
     m.motionEndTick = 34u;
-    m.restTailStart = 124u;
+    m.restTailStart = 130u;
     m.primaryAxis = 0;
     m.trackRootZ = false;
     m.camDist = 0.78f;
@@ -904,9 +980,9 @@ MotionDef makeFastHeadTurnMotion(const std::string& name = "head_turn") {
 MotionDef makeRunStartStopMotion() {
     MotionDef m;
     m.name = "run_start_stop";
-    m.totalTicks = 216u;    // 6 rest + 60 accel + 60 hold + 15 stop + 75 settle (1.25 s)
+    m.totalTicks = 262u;    // 6 rest + 60 accel + 60 hold + 15 stop + 121 settle (2.0 s)
     m.motionEndTick = 141u;
-    m.restTailStart = 200u;
+    m.restTailStart = 236u;
     m.primaryAxis = 1;
     m.trackRootZ = true;
     m.camDist = 0.82f;
@@ -941,9 +1017,9 @@ MotionDef makeRunStartStopMotion() {
 MotionDef makeJumpLandingMotion() {
     MotionDef m;
     m.name = "jump_landing";
-    m.totalTicks = 132u;    // 6 rest + 36 flight (0.6 s) + 90 settle (1.5 s)
+    m.totalTicks = 162u;    // 6 rest + 36 flight (0.6 s) + 120 settle (2.0 s)
     m.motionEndTick = 42u;
-    m.restTailStart = 116u;
+    m.restTailStart = 138u;
     m.primaryAxis = 2;
     m.trackRootZ = false;
     m.camDist = 1.25f;      // Wide enough to frame the full 0.44 m flight arc cleanly
@@ -962,9 +1038,9 @@ MotionDef makeJumpLandingMotion() {
 MotionDef makeGustMotion() {
     MotionDef m;
     m.name = "gust";
-    m.totalTicks = 216u;    // 12 calm + 120 gust (2.0 s) + 84 calm settle (1.4 s)
+    m.totalTicks = 252u;    // 12 calm + 120 gust (2.0 s) + 120 calm settle (2.0 s)
     m.motionEndTick = 132u;
-    m.restTailStart = 198u;
+    m.restTailStart = 228u;
     m.primaryAxis = 3;
     m.trackRootZ = false;
     m.camDist = 0.80f;
@@ -1022,6 +1098,7 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
     float maxTailTrailMm = 0.f, maxWispTrailMm = 0.f, maxHeadTurnDeg = 0.f;
     float maxEdgeStrain = 0.f, maxTieErrorMm = 0.f, maxTieLastStrain = 0.f, maxPenMm = 0.f;
     float finalRestMaxMm = 0.f;
+    uint32_t nonFiniteCount = 0u;
     uint32_t restDiffMaxPx = 0u;
     uint32_t lastTickAbove05mm = motion.motionEndTick;
     uint32_t lastTickAbove20mm = motion.motionEndTick;
@@ -1064,6 +1141,7 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
             for (uint32_t k = 0; k < gd.pointCount; ++k) {
                 uint32_t pt = gd.firstPoint + k;
                 glm::vec3 p = glm::vec3(pos[pt]);
+                if (!std::isfinite(p.x + p.y + p.z)) ++nonFiniteCount;
                 float drift = glm::distance(p, groom.guidePoints[pt].restPosition);
                 tickMaxDrift = std::max(tickMaxDrift, drift);
                 if (k + 1u < gd.pointCount) {
@@ -1206,10 +1284,10 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
     if (captureImages) {
         const uint32_t sheetW = cols * cellW;
         const uint32_t sheetH = rows * cellH;
-        const char* viewNames[2]{"side", "behind"};
+        const char* cameraViews[2]{"side", "behind"};
         for (int v = 0; v < 2; ++v) {
-            savePng(outDir / (motion.name + "_" + viewNames[v] + ".png"), sheetW, sheetH, sheets[v].data());
-            savePng(outDir / (motion.name + "_" + viewNames[v] + "_diff8x.png"), sheetW, sheetH, diffSheets[v].data());
+            savePng(outDir / (motion.name + "_" + cameraViews[v] + ".png"), sheetW, sheetH, sheets[v].data());
+            savePng(outDir / (motion.name + "_" + cameraViews[v] + "_diff8x.png"), sheetW, sheetH, diffSheets[v].data());
         }
     }
 
@@ -1219,6 +1297,7 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
     if (motion.primaryAxis == 0) std::cout << " trailDeg=" << maxHeadTurnDeg << " deg";
     std::cout << " settle(<0.5mm)=" << std::setprecision(2) << settle05s << "s (<2mm)=" << settle20s
               << "s swings=" << visibleSwings
+              << " nonFinite=" << nonFiniteCount
               << " strain=" << std::setprecision(5) << maxEdgeStrain
               << " pen=" << std::setprecision(3) << maxPenMm << "mm"
               << " tieErr=" << maxTieErrorMm << "mm"
@@ -1236,6 +1315,7 @@ nlohmann::json runMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& r
         {"settle_05mm_s", settle05s},
         {"settle_20mm_s", settle20s},
         {"visible_swings_past_rest", visibleSwings},
+        {"non_finite_count", nonFiniteCount},
         {"max_edge_strain", maxEdgeStrain},
         {"max_tie_error_mm", maxTieErrorMm},
         {"max_tie_last_edge_strain", maxTieLastStrain},
@@ -1512,6 +1592,9 @@ nlohmann::json runHairStripSuite(Gpu& gpu, const BenchOptions& opt) {
         }
         std::cout << "GPU 600-tick rest holds: maxDrift=" << std::fixed << std::setprecision(6)
                   << maxRestDriftMm << " mm (<0.05), last60Step=" << maxStepLast60Mm << " mm (<0.001)\n";
+        if (maxRestDriftMm >= 0.05f || maxStepLast60Mm >= 0.001f) {
+            throw std::runtime_error("GPU 600-tick rest-holds check exceeded tolerance!");
+        }
         out["gpu_rest_600"] = {{"max_drift_mm", maxRestDriftMm}, {"max_step_last60_mm", maxStepLast60Mm}};
     }
 

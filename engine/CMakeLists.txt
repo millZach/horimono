@@ -18,6 +18,7 @@ target_link_libraries(tatara
     PUBLIC glm::glm-header-only
     PRIVATE SDL3::SDL3 volk::volk Vulkan::Headers GPUOpen::VulkanMemoryAllocator
             imgui::imgui nlohmann_json::nlohmann_json tatara_physics)
+target_sources(tatara PRIVATE src/hair_sim.cpp)
 
 function(tatara_shader source entry profile)
     set(out "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${shader_dir}/${entry}.spv")
@@ -59,6 +60,10 @@ function(tatara_shader_set shader_dir)
     tatara_shader(scale scalePS ps)
     tatara_shader(overlay overlayVS vs)
     tatara_shader(overlay overlayPS ps)
+    tatara_shader(hair_sim strandSolveCS cs)
+    tatara_shader(hair_sim guideInterpCS cs)
+    tatara_shader(hair_sim strandExpandCS cs)
+    tatara_shader(hair_sim proxyDeformCS cs)
     install(FILES ${outputs} DESTINATION "${shader_dir}")
     set(shader_outputs ${shader_outputs} ${outputs} PARENT_SCOPE)
 endfunction()

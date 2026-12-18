@@ -25,16 +25,14 @@ float filteredSun(int2 p) {
             int2 q = clamp(p + int2(x,y),0,int2(frame.size.xy)-1);
             float s = shadowMap[q];
             float qz = motionMap[q].z;
-            if (isfinite(s) && isfinite(qz)) {
-                // Signed depth separates a skinned mesh from its background.
-                float w = saturate(1 - abs(qz - z) / tolerance);
-                w *= 1 - .07 * (x*x+y*y);
-                if (w > 0) {
-                    sum += w*s;
-                    total += w;
-                    if (s == .5) splits += w;
-                }
-            }
+            bool ok = all(bool2(isfinite(s), isfinite(qz)));
+            // Signed depth separates a skinned mesh from its background.
+            float w = saturate(1 - abs(select(ok, qz, z) - z) / tolerance);
+            w = select(ok, w * (1 - .07 * (x*x+y*y)), 0.0);
+            float safeS = select(ok, s, 0.0);
+            sum += w * safeS;
+            total += w;
+            splits += select(all(bool2(ok, s == .5)), w, 0.0);
         }
     }
     if (total <= 0 || !isfinite(sum)) return center;
@@ -59,16 +57,13 @@ float3 indirectAt(int2 p, float3 position) {
             int2 q = indirectPixel(tap);
             float4 sample = indirectMap[tap];
             float3 qn = normalMap[q].xyz;
-            if (all(isfinite(sample)) && sample.w != 0 && all(isfinite(qn))) {
-                float2 distance = q - p;
-                float delta = abs(depthMap[q] - depth);
-                float w = saturate(dot(n, qn));
-                w = w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300);
-                if (isfinite(w) && w > 0) {
-                    total += sample.rgb * w;
-                    weight += w;
-                }
-            }
+            bool ok = all(bool3(isfinite(dot(sample, sample)), sample.w != 0, isfinite(dot(qn, qn))));
+            float2 distance = q - p;
+            float delta = abs(depthMap[q] - depth);
+            float w = saturate(dot(n, select(ok, qn, 0.0)));
+            w = select(ok, w*w*w*w * exp2(-.135 * dot(distance, distance) - delta * 7300), 0.0);
+            total += select(ok, sample.rgb, 0.0) * w;
+            weight += w;
         }
     }
     // Thin surfaces may have no matching neighbour. Trace their own

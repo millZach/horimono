@@ -60,9 +60,10 @@ bool covered(uint instance, uint primitive, float2 bary) {
 #endif
 
 Hit trace(RayDesc ray, uint flags) {
-    if (!all(isfinite(ray.Origin)) || !all(isfinite(ray.Direction)) || dot(ray.Direction, ray.Direction) <= 1e-12 ||
-        !isfinite(ray.TMin) || !isfinite(ray.TMax) || ray.TMin < 0 || ray.TMax < ray.TMin)
-        return (Hit)0;
+    float d2 = dot(ray.Direction, ray.Direction);
+    bool valid = all(bool4(isfinite(dot(ray.Origin, ray.Origin)), d2 > 1e-12, isfinite(d2),
+                           all(bool3(ray.TMin >= 0, ray.TMax >= ray.TMin, isfinite(ray.TMax)))));
+    if (!valid) return (Hit)0;
 #ifdef TATARA_COOKED
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene, flags, 0xff, ray);

@@ -215,14 +215,15 @@ TEST_CASE("windHistoryLimit scales monotonically with penumbra width and clamps 
     CHECK(tatara::windHistoryLimit(0.5f, tanRho, 0.010f) == doctest::Approx(4.f));
     // Wide distant foliage penumbra clamps to maximum 16 frames (one 4x4 stratified sun-disk cycle).
     CHECK(tatara::windHistoryLimit(30.f, tanRho, 0.001f) == doctest::Approx(16.f));
-    // Mid-range penumbra scales proportionally to blocker distance and inversely to per-frame speed.
+    // Pin exact mid-range values against 1 + 0.35 * (2 * d * tanRho) / step so factor drift fails.
     const float nearN = tatara::windHistoryLimit(4.f, tanRho, 0.002f);
+    const float midN = tatara::windHistoryLimit(6.f, tanRho, 0.002f);
     const float farN = tatara::windHistoryLimit(10.f, tanRho, 0.002f);
     const float fastN = tatara::windHistoryLimit(10.f, tanRho, 0.004f);
-    CHECK(nearN > 4.f);
-    CHECK(farN > nearN);
-    CHECK(farN <= 16.f);
-    CHECK(fastN < farN);
+    CHECK(nearN == doctest::Approx(6.8643f).epsilon(0.01f));
+    CHECK(midN == doctest::Approx(9.7965f).epsilon(0.01f));
+    CHECK(farN == doctest::Approx(15.6609f).epsilon(0.01f));
+    CHECK(fastN == doctest::Approx(8.3304f).epsilon(0.01f));
     // Tiny/zero dirtyStep safely saturates at 16 without NaN or Inf.
     CHECK(tatara::windHistoryLimit(5.f, tanRho, 0.f) == doctest::Approx(16.f));
 }
@@ -266,27 +267,30 @@ TEST_CASE("ShadowDirtyList coalesces ranges, sorts fast-first and prevents slow 
     CHECK(fastFull.boxes[1].maxPos.w <= 0.f);
 }
 
-TEST_CASE("WindPool handles slot enter, settle-before-release, slot saturation and focus easing") {
+TEST_CASE("WindPool handles slot enter, settle-before-release, budgets, easing, 14 m/s cap and long-jump snap") {
+    constexpr float dt = 1.f / 60.f;
     tatara::Scene scene;
-    scene.wind = {glm::normalize(glm::vec3(1.f, 0.f, 0.f)), 0.75f, {0.f, 0.f, 0.f}, 20.f, 15.f, 20.f};
-    // Mesh 0 = static crown; Meshes 1..3 = 3 dynamic slots shared across 5 trees.
+    scene.wind = {glm::normalize(glm::vec3(1.f, 0.f, 0.f)), 0.75f, {0.f, 0.f, 0.f}, 35.6f, 29.f, 36.5f};
+    // Mesh 0 = static crown; Meshes 1..3 = 3 dynamic slots shared across 5 near trees + 2 far trees at x=100..103.
     scene.meshes.resize(4);
-    const float xs[5] = {2.f, 5.f, 9.5f, 11.f, 14.f};
+    const float xs[7] = {2.f, 5.f, 9.5f, 11.f, 14.f, 100.f, 103.f};
     tatara::WindPool pool;
+    pool.maxActiveRanges = 96u;
+    pool.maxActiveTris = 280000u;
     pool.templates.push_back({0u, 0u, 3u, 100u, 1.f, false});
     for (uint32_t s = 0; s < 3; ++s) {
         pool.slots.push_back({0u, 1u + s, 10u, 0u, 10u * (s + 1u), 10u * s, -1, 0.f, 0.f});
     }
     pool.slotActive.assign(3, 0u);
     pool.placementsCpu.resize(3);
-    for (uint32_t i = 0; i < 5; ++i) {
+    for (uint32_t i = 0; i < 7; ++i) {
         auto xf = glm::translate(glm::mat4{1}, {xs[i], 0.f, 0.f});
         scene.objects.push_back({0u, xf, xf, i});
         pool.candidates.push_back({0u, xf, glm::mat4{1}, {xs[i], 0.f, 0.f}, -1});
     }
 
-    // 1. More trees (5) than slots (3) inside rMax=20: nearest 3 bind with reset bit set; 4th & 5th stay static.
-    CHECK(pool.update(scene, {0.f, 0.f, 0.f}));
+    // 1. More near trees (5) than slots (3) inside active radius: nearest 3 bind with reset bit; 4th & 5th stay static.
+    CHECK(pool.update(scene, {0.f, 0.f, 0.f}, dt));
     for (uint32_t i = 0; i < 3; ++i) {
         CHECK(pool.candidates[i].slot >= 0);
         const auto si = static_cast<size_t>(pool.candidates[i].slot);
@@ -298,19 +302,67 @@ TEST_CASE("WindPool handles slot enter, settle-before-release, slot saturation a
     CHECK(pool.candidates[4].slot == -1);
     CHECK(pool.resolvedMesh(scene.objects[3]) == 0u);
     CHECK(pool.resolvedMesh(scene.objects[4]) == 0u);
-    // Fade decreases smoothly toward the 4th tree cutoff so boundary trees do not pop.
     CHECK(pool.slots[static_cast<size_t>(pool.candidates[2].slot)].lastFade <
           pool.slots[static_cast<size_t>(pool.candidates[0].slot)].lastFade);
     CHECK(pool.slots[static_cast<size_t>(pool.candidates[2].slot)].lastFade > 0.f);
 
     // 2. Continuing frame clears the previousPositions reset bit while keeping the same slots.
     const int32_t slot0 = pool.candidates[0].slot;
-    CHECK(pool.update(scene, {0.f, 0.f, 0.f}));
+    CHECK(pool.update(scene, {0.f, 0.f, 0.f}, dt));
     CHECK(pool.candidates[0].slot == slot0);
     CHECK((pool.placementsCpu[static_cast<size_t>(slot0)].layout.w & 0x80000000u) == 0u);
 
-    // 3. Moving focus far away triggers a 1-frame rest settle (fade=0, still active & owned), then releases on frame 2.
-    CHECK(pool.update(scene, {100.f, 0.f, 0.f}));
+    // 3. Small 3.5 m F2 step through update(..., dt) eases smoothly (< 0.2 m on frame 1) without snapping.
+    CHECK(pool.update(scene, {3.5f, 0.f, 0.f}, dt));
+    CHECK(pool.focusCurrent.x > 0.05f);
+    CHECK(pool.focusCurrent.x < 0.20f);
+    for (int f = 0; f < 180; ++f) pool.update(scene, {3.5f, 0.f, 0.f}, dt);
+    CHECK(glm::distance(pool.focusCurrent, glm::vec3(3.5f, 0.f, 0.f)) < 0.02f);
+
+    // 4. Medium 8.0 m step (<= 10 m snap threshold) hits the 14 m/s speed cap through update(..., dt).
+    pool.focusCurrent = {0.f, 0.f, 0.f};
+    pool.update(scene, {8.0f, 0.f, 0.f}, dt);
+    CHECK(pool.focusCurrent.x == doctest::Approx(14.f * dt).epsilon(1e-4f));
+
+    // 5. Fast flight (13 m/s as in Flight::fly / fly-forward.json) trails by ~5.2 m and never trips the 10 m snap.
+    pool.focusCurrent = {0.f, 0.f, 0.f};
+    glm::vec3 flyTarget{0.f, 0.f, 0.f};
+    float maxLag = 0.f, maxStep = 0.f;
+    for (int f = 0; f < 300; ++f) {
+        flyTarget.x += 13.f * dt;
+        const glm::vec3 before = pool.focusCurrent;
+        pool.update(scene, flyTarget, dt);
+        maxLag = std::max(maxLag, glm::distance(flyTarget, pool.focusCurrent));
+        maxStep = std::max(maxStep, glm::distance(pool.focusCurrent, before));
+    }
+    CHECK(maxLag < 6.f);
+    CHECK(maxStep <= 13.5f * dt);
+
+    // 6. Long jump (> 10 m) snaps immediately on frame 1 (fails without snap): far trees bind at x=100,
+    //    then jumping 100 m back to origin reclaims leaving slots so near trees sway on the very first frame.
+    pool.update(scene, {100.f, 0.f, 0.f}, dt); // snaps to 100 m; near trees settle, far trees reclaim slots
+    CHECK(pool.focusCurrent == glm::vec3(100.f, 0.f, 0.f));
+    CHECK(pool.candidates[5].slot >= 0);
+    CHECK(pool.candidates[6].slot >= 0);
+    // Run one more frame at 100 m so any third near slot finishes releasing.
+    pool.update(scene, {100.f, 0.f, 0.f}, dt);
+    CHECK(pool.candidates[0].slot == -1);
+    CHECK(pool.candidates[1].slot == -1);
+    CHECK(pool.candidates[2].slot == -1);
+
+    // Now snap 100 m back to origin in one update(..., dt): near trees 0, 1, 2 must bind immediately on frame 1!
+    CHECK(pool.update(scene, {0.f, 0.f, 0.f}, dt));
+    CHECK(pool.focusCurrent == glm::vec3(0.f, 0.f, 0.f));
+    for (uint32_t i = 0; i < 3; ++i) {
+        REQUIRE(pool.candidates[i].slot >= 0);
+        const auto si = static_cast<size_t>(pool.candidates[i].slot);
+        CHECK(pool.slotActive[si] == 1u);
+        CHECK(pool.placementsCpu[si].anchorFade.w > 0.f);
+        CHECK((pool.placementsCpu[si].layout.w & 0x80000000u) != 0u);
+    }
+
+    // 7. Moving focus to 200 m (no trees nearby) triggers a 1-frame rest settle (fade=0, still active), then releases on frame 2.
+    CHECK(pool.update(scene, {200.f, 0.f, 0.f}, dt));
     for (uint32_t i = 0; i < 3; ++i) {
         REQUIRE(pool.candidates[i].slot >= 0);
         const auto si = static_cast<size_t>(pool.candidates[i].slot);
@@ -318,19 +370,66 @@ TEST_CASE("WindPool handles slot enter, settle-before-release, slot saturation a
         CHECK(pool.placementsCpu[si].anchorFade.w == 0.f);
         CHECK(pool.slots[si].lastFade == 0.f);
     }
-    pool.update(scene, {100.f, 0.f, 0.f});
+    pool.update(scene, {200.f, 0.f, 0.f}, dt);
     for (uint32_t i = 0; i < 3; ++i) {
         CHECK(pool.candidates[i].slot == -1);
         CHECK(pool.resolvedMesh(scene.objects[i]) == 0u);
     }
     for (uint8_t a : pool.slotActive) CHECK(a == 0u);
+}
 
-    // 4. Focus easing across a 3.5 m F2 jump moves smoothly (< 0.2 m on frame 1) and converges.
-    pool.focusCurrent = {0.f, 0.f, 0.f};
-    pool.focusInitialized = true;
-    const glm::vec3 step1 = pool.stepFocus({3.5f, 0.f, 0.f}, 1.f / 60.f);
-    CHECK(step1.x > 0.05f);
-    CHECK(step1.x < 0.20f);
-    for (int f = 0; f < 180; ++f) pool.stepFocus({3.5f, 0.f, 0.f}, 1.f / 60.f);
-    CHECK(glm::distance(pool.focusCurrent, glm::vec3(3.5f, 0.f, 0.f)) < 0.02f);
+TEST_CASE("WindPool enforces maxActiveRanges and maxActiveTris budgets with smooth cutoff fade") {
+    constexpr float dt = 1.f / 60.f;
+    tatara::Scene scene;
+    scene.wind = {glm::normalize(glm::vec3(1.f, 0.f, 0.f)), 0.75f, {0.f, 0.f, 0.f}, 35.6f, 29.f, 36.5f};
+    // 5 tree slots (not template-limited) + 1 cloth slot so global range/tri budgets are the binding limit.
+    scene.meshes.resize(8);
+    auto makePool = [&](uint32_t maxRanges, uint32_t maxTris) {
+        tatara::WindPool p;
+        p.maxActiveRanges = maxRanges;
+        p.maxActiveTris = maxTris;
+        // Template 0: 5 tree slots, 1000 tris each (static crown mesh 0, dyn meshes 1..5).
+        p.templates.push_back({0u, 0u, 5u, 1000u, 1.f, false});
+        // Template 1: 1 cloth slot, 400 tris (static mesh 6, dyn mesh 7).
+        p.templates.push_back({6u, 5u, 1u, 400u, 1.f, true});
+        for (uint32_t s = 0; s < 5; ++s)
+            p.slots.push_back({0u, 1u + s, 10u, 0u, 10u * (s + 1u), 10u * s, -1, 0.f, 0.f});
+        p.slots.push_back({1u, 7u, 10u, 0u, 60u, 50u, -1, 0.f, 0.f});
+        p.slotActive.assign(6, 0u);
+        p.placementsCpu.resize(6);
+        scene.objects.clear();
+        const float treeX[5] = {4.f, 8.f, 13.5f, 15.f, 20.f};
+        for (uint32_t i = 0; i < 5; ++i) {
+            auto xf = glm::translate(glm::mat4{1}, {treeX[i], 0.f, 0.f});
+            scene.objects.push_back({0u, xf, xf, i});
+            p.candidates.push_back({0u, xf, glm::mat4{1}, {treeX[i], 0.f, 0.f}, -1});
+        }
+        auto cxf = glm::translate(glm::mat4{1}, {22.f, 0.f, 0.f});
+        scene.objects.push_back({6u, cxf, cxf, 5u});
+        p.candidates.push_back({1u, cxf, glm::mat4{1}, {22.f, 0.f, 0.f}, -1});
+        return p;
+    };
+
+    // Range budget = 4 (cloth takes 1, leaving 3 trees: x=4, 8, 13.5; rCut shrinks to 4th tree x=15).
+    auto byRange = makePool(4u, 280000u);
+    CHECK(byRange.update(scene, {0.f, 0.f, 0.f}, dt));
+    CHECK(byRange.candidates[5].slot >= 0); // cloth prioritized ahead of trees
+    CHECK(byRange.candidates[0].slot >= 0);
+    CHECK(byRange.candidates[1].slot >= 0);
+    CHECK(byRange.candidates[2].slot >= 0);
+    CHECK(byRange.candidates[3].slot == -1);
+    CHECK(byRange.candidates[4].slot == -1);
+    // Boundary tree at x=13.5 sits inside [0.8 * 15 = 12, 15) so its fade smoothly tapers below 1.
+    CHECK(byRange.slots[static_cast<size_t>(byRange.candidates[2].slot)].lastFade < 1.f);
+    CHECK(byRange.slots[static_cast<size_t>(byRange.candidates[2].slot)].lastFade > 0.f);
+
+    // Triangle budget = 2500 (cloth takes 400, leaving 2100 -> at most 2 trees of 1000 tris: x=4, 8).
+    auto byTris = makePool(96u, 2500u);
+    CHECK(byTris.update(scene, {0.f, 0.f, 0.f}, dt));
+    CHECK(byTris.candidates[5].slot >= 0); // cloth
+    CHECK(byTris.candidates[0].slot >= 0);
+    CHECK(byTris.candidates[1].slot >= 0);
+    CHECK(byTris.candidates[2].slot == -1);
+    CHECK(byTris.candidates[3].slot == -1);
+    CHECK(byTris.candidates[4].slot == -1);
 }

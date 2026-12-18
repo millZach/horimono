@@ -195,6 +195,12 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         if (!pixels.handle)
             pixels.create(gpu_, VkDeviceSize(outputSize.width) * outputSize.height * 4,
                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        if (!hdrPixels.handle) {
+            hdrPixels.create(gpu_, VkDeviceSize(outputSize.width) * outputSize.height * 8,
+                             VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+            indirectPixels.create(gpu_, VkDeviceSize((outputSize.width + 1) / 2) * ((outputSize.height + 1) / 2) * 8,
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        }
         graph->transient("Display", format, 1, outputSize);
         graph->add("Readback", {{"Display", Access::copyFrom}, {"Resolved", Access::copyFrom},
                                 {"Indirect", Access::copyFrom}, {"Pixels", Access::readback}},

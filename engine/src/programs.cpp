@@ -113,10 +113,10 @@ void Programs::buffer(Binding slot, const Buffer& buffer) {
 void Programs::image(Binding slot, ImageView image, uint32_t element) {
     auto descriptor = write(slot);
     descriptor.dstArrayElement = element;
-    VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    if (descriptor.descriptorType == storage) layout = VK_IMAGE_LAYOUT_GENERAL;
-    else if (aspect(image.format) == VK_IMAGE_ASPECT_DEPTH_BIT) layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo info{{}, image.view, layout};
+    VkImageLayout imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (descriptor.descriptorType == storage) imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    else if (aspect(image.format) == VK_IMAGE_ASPECT_DEPTH_BIT) imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo info{{}, image.view, imageLayout};
     descriptor.pImageInfo = &info;
     vkUpdateDescriptorSets(gpu_.device, 1, &descriptor, 0, nullptr);
 }

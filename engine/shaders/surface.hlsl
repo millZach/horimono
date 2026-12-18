@@ -168,7 +168,7 @@ GBuffer shade(Varyings v, bool front, bool masked) {
             o.glow = float4(encodeOct(vNorm), 1.0, saturate(s.glow.a));
     } else if (isEyeGlobeProfile(s.profile)) {
         float scleraMask, irisFocusMask;
-        eyeGlobeMasks(v.uv, vNorm, scleraMask, irisFocusMask);
+        eyeGlobeMasks(v.uv, vNorm, s.albedo, scleraMask, irisFocusMask);
         o.base.a = scleraMask;
         o.optics = float2(irisFocusMask, 0);
         o.motion.w = float(s.profile);

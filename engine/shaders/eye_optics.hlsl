@@ -219,7 +219,7 @@ EyeOut eyePS(EyeVaryings v) {
                             Surface hs = hitSurface(rHit.instance, rHit.primitive, rHit.bary,
                                                     footprint(rHit.distance, 0.003), Tdir, prevDelta);
                             float scM, focusM;
-                            eyeGlobeMasks(hitUv, hs.geoNormal, scM, focusM);
+                            eyeGlobeMasks(hitUv, hs.geoNormal, hs.albedo, scM, focusM);
                             float sunVis = visibility(Q, hs.normal, frame.sun.xyz, -Tdir, 0.00005);
                             float3 inc = (frame.controls.y & Effect::indirect)
                                        ? traceIndirect(uint2(pixel), Q, hs.normal, -Tdir, 0.00010)

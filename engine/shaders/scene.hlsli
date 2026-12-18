@@ -227,10 +227,14 @@ float smootherstep01(float edge0, float edge1, float x) {
     return t * t * t * (t * (t * 6 - 15) + 10);
 }
 
-void eyeGlobeMasks(float2 uv, float3 geoN, out float scleraMask, out float irisFocusMask) {
+void eyeGlobeMasks(float2 uv, float3 geoN, float3 albedo, out float scleraMask, out float irisFocusMask) {
     float r = length(uv - 0.5);
-    scleraMask = smoothstep(0.26, 0.30, r);
-    float irisAnnulus = smoothstep(0.089, 0.137, r) * (1.0 - smoothstep(0.235, 0.281, r));
+    float luma = dot(albedo, float3(0.2126, 0.7152, 0.0722));
+    // Luminance-gated sclera and pupil bounds adapt to larger iris / smaller pupil maps
+    // without letting sclera SSS wash out a soft feathered iris rim.
+    scleraMask = smoothstep(0.22, 0.30, r) * smoothstep(0.11, 0.22, luma);
+    float irisAnnulus = smoothstep(0.008, 0.022, luma) * (1.0 - smoothstep(0.11, 0.22, luma))
+                      * (1.0 - smoothstep(0.275, 0.305, r));
     float slope = smootherstep01(-0.285, -0.052, geoN.y);
     irisFocusMask = irisAnnulus * slope;
 }

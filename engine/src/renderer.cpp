@@ -531,7 +531,6 @@ void Renderer::parameters(const Camera& camera, float dt) {
     if (!options_.referenceShadowSamples) {
         ShadowStateData sdata{};
         const float aspect = outW / outH;
-        const float projScale = 1.f / std::tan(.5f * glm::radians(camera.verticalFov));
         const float sunDelta = frameNumber
             ? 2.f * std::asin(std::min(1.f, .5f * glm::length(daylight.direction - previousSunDir))) : 0.f;
         const bool sunMoved = frameNumber && (delta > 1e-6f || sunDelta > 1e-4f);

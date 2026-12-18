@@ -135,11 +135,13 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: sim_bench [--fixtures DIR] [--out DIR] [--warmup N] [--frames N] "
-                         "[--only all|strand|draw|rt|cloth] [--validate] [--wait-idle] [--max-wait SEC]\n";
+            std::cout << "Usage: sim_bench [--fixtures DIR] [--out DIR] [--groom FILE] [--rig FILE] [--warmup N] [--frames N] "
+                         "[--only all|strand|draw|rt|cloth|strip-hair|check-groom] [--validate] [--wait-idle] [--max-wait SEC]\n";
             return 0;
         } else if (arg == "--fixtures") opt.fixturesDir = next();
         else if (arg == "--out") opt.outDir = next();
+        else if (arg == "--groom") opt.groomPath = next();
+        else if (arg == "--rig") opt.rigPath = next();
         else if (arg == "--warmup") opt.warmup = static_cast<uint32_t>(std::stoul(next()));
         else if (arg == "--frames") opt.frames = static_cast<uint32_t>(std::stoul(next()));
         else if (arg == "--only") opt.only = next();
@@ -222,6 +224,7 @@ int main(int argc, char** argv) {
         if (all || opt.only == "rt")     runSuite("hair_rt",      [&] { return bench::runHairRtBench(gpu, opt); });
         if (all || opt.only == "cloth")  runSuite("cloth_solve",  [&] { return bench::runClothSolveBench(gpu, opt); });
         if (opt.only == "strip-hair")    runSuite("strip_hair",   [&] { return bench::runHairStripSuite(gpu, opt); });
+        if (opt.only == "check-groom")   runSuite("check_groom",  [&] { return bench::runRealGroomCheckSuite(gpu, opt); });
 
         uint64_t benchPeak = gpu.peakLocalBytes > guardBytes ? (gpu.peakLocalBytes - guardBytes) : gpu.peakLocalBytes;
         vramHoldGuard.reset();

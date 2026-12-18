@@ -1,5 +1,6 @@
 #include "bench_vk.hpp"
 #include "hair_sim.hpp"
+#include <tatara/animation.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <set>
 
 namespace bench {
 namespace {
@@ -1631,6 +1633,586 @@ nlohmann::json runHairStripSuite(Gpu& gpu, const BenchOptions& opt) {
     looseCapCfg.accelCap = 180.f;
     strips.push_back(runMotionStrip(gpu, runner, renderer, groom, looseCapCfg, makeFastHeadTurnMotion("head_turn_cap25"), stripDir, true));
 
+    out["strips"] = std::move(strips);
+    return out;
+}
+
+namespace {
+Skeleton loadSkeletonFromRig(const fs::path& rigPath) {
+    cooked::RigFiles files;
+    {
+        cooked::Reader r(rigPath);
+        cooked::rig(r, files);
+        r.finish();
+    }
+    if (files.models.empty()) throw std::runtime_error("Cooked rig has no models: " + rigPath.string());
+    const fs::path meshPath = rigPath.parent_path() / (files.models.front().hex() + ".mesh");
+    cooked::Model mdl;
+    {
+        cooked::Reader r(meshPath);
+        cooked::model(r, mdl);
+        r.finish();
+    }
+    if (mdl.skeleton.empty()) throw std::runtime_error("Cooked rig model has empty skeleton: " + meshPath.string());
+    return mdl.skeleton;
+}
+
+struct SkeletonRig {
+    Skeleton skeleton;
+    uint32_t headJoint = 0u;
+    std::vector<Transform> localPose;
+    std::vector<glm::mat4> modelJoints;
+    std::vector<glm::mat4> skinJoints;
+    glm::quat headParentBindQ{1.f, 0.f, 0.f, 0.f};
+    glm::quat headBindLocalQ{1.f, 0.f, 0.f, 0.f};
+    glm::vec3 headBindPos{0.f, kHeadBindY, 0.f};
+
+    SkeletonRig(const Skeleton& skel, uint32_t rootJointIdx) : skeleton(skel), headJoint(rootJointIdx) {
+        if (skeleton.empty()) throw std::invalid_argument("SkeletonRig requires a non-empty skeleton");
+        if (headJoint >= skeleton.size()) throw std::out_of_range("Groom rootJoint exceeds skeleton size");
+        localPose.resize(skeleton.size());
+        modelJoints.resize(skeleton.size(), glm::mat4(1.f));
+        skinJoints.resize(skeleton.size(), glm::mat4(1.f));
+        for (size_t i = 0; i < skeleton.size(); ++i) localPose[i] = skeleton[i].rest;
+        modelMatrices(skeleton, localPose, modelJoints);
+        headBindPos = glm::vec3(modelJoints[headJoint][3]);
+        headBindLocalQ = glm::normalize(skeleton[headJoint].rest.rotation);
+        const uint32_t parent = skeleton[headJoint].parent;
+        if (parent != UINT32_MAX) {
+            glm::mat3 pm(modelJoints[parent]);
+            for (int c = 0; c < 3; ++c) {
+                float len = glm::length(pm[c]);
+                if (len > 1e-6f) pm[c] /= len;
+            }
+            headParentBindQ = glm::normalize(glm::quat_cast(pm));
+        }
+        setHeadYaw(0.f);
+    }
+
+    void setHeadYaw(float yawRad) {
+        for (size_t i = 0; i < skeleton.size(); ++i) localPose[i] = skeleton[i].rest;
+        if (std::abs(yawRad) > 0.f) {
+            const glm::quat qYaw = glm::angleAxis(yawRad, glm::vec3(0.f, 1.f, 0.f));
+            localPose[headJoint].rotation = glm::normalize(glm::conjugate(headParentBindQ) * qYaw * headParentBindQ * headBindLocalQ);
+        }
+        modelMatrices(skeleton, localPose, modelJoints);
+        for (size_t i = 0; i < skeleton.size(); ++i) {
+            skinJoints[i] = modelJoints[i] * skeleton[i].inverseBind;
+        }
+    }
+
+    SimPose pose(const glm::mat4& root, float seconds) const {
+        return {root, skinJoints, modelJoints, 0u, seconds};
+    }
+};
+
+struct RealMotionDef {
+    std::string name;
+    uint32_t totalTicks{};
+    uint32_t motionEndTick{};
+    uint32_t restTailStart{};
+    int primaryAxis{}; // 0 = yaw, 2 = jump Y
+    float camDist{};
+    std::function<void(uint32_t tick, float dt, SkeletonRig& rig, glm::mat4& outRoot)> poseFn;
+};
+
+nlohmann::json runRealMotionStrip(Gpu& gpu, BenchCmd& runner, BenchStrandRenderer& renderer,
+                                  const GroomAsset& groom, const Skeleton& skeleton, HairSimConfig cfg,
+                                  const RealMotionDef& motion, const fs::path& outDir, bool captureImages) {
+    constexpr float dt = 1.f / 60.f;
+    HairSimGpu sim(gpu, groom, cfg);
+    SkeletonRig rig(skeleton, groom.rootJoint);
+    StripWind wind;
+    FixedStepDriver driver;
+
+    std::vector<uint32_t> looseTailTips, looseWispTips, looseFreeTips;
+    for (uint32_t gi = 0; gi < groom.guides.size(); ++gi) {
+        const auto& gd = groom.guides[gi];
+        uint32_t tip = gd.firstPoint + gd.pointCount - 1u;
+        if (gd.flags & groomBrushTail) looseTailTips.push_back(tip);
+        else if (gd.flags & groomHeroWisp) looseWispTips.push_back(tip);
+        else if ((gd.flags & groomPinnedAtTie) == 0u) looseFreeTips.push_back(tip);
+    }
+
+    Buffer guideReadback;
+    guideReadback.create(gpu, sim.guidePositions().bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+
+    const uint32_t cellW = renderer.w;
+    const uint32_t cellH = renderer.h;
+    const uint32_t sampledFrames = (motion.totalTicks + 1u) / 2u;
+    const uint32_t cols = sampledFrames <= 72u ? 9u : 12u;
+    const uint32_t rows = (sampledFrames + cols - 1u) / cols;
+
+    std::array<std::vector<uint8_t>, 2> sheets, diffSheets, prevFrameImg;
+    if (captureImages) {
+        for (int v = 0; v < 2; ++v) {
+            sheets[v].assign(size_t(cols * cellW) * (rows * cellH) * 4u, 20u);
+            diffSheets[v].assign(size_t(cols * cellW) * (rows * cellH) * 4u, 0u);
+            for (size_t i = 3; i < diffSheets[v].size(); i += 4) diffSheets[v][i] = 255u;
+        }
+    }
+
+    float maxTailTrailMm = 0.f, maxWispTrailMm = 0.f, maxFreeTrailMm = 0.f;
+    float maxEdgeStrain = 0.f, maxTieErrorMm = 0.f, maxTieLastStrain = 0.f, maxPenMm = 0.f;
+    float finalRestMaxMm = 0.f;
+    uint32_t nonFiniteCount = 0u;
+    uint64_t colliderHitPointTicks = 0u;
+    uint32_t restColliderHitPoints = 0u;
+    std::set<uint32_t> uniqueHitPoints;
+    uint32_t initRestDiffMaxPx = 0u;
+    uint32_t restDiffMaxPx = 0u;
+    double restDiffSumPx = 0.0;
+    uint64_t restDiffSamples = 0u;
+    uint32_t lastTickAbove05mm = motion.motionEndTick;
+    uint32_t lastTickAbove20mm = motion.motionEndTick;
+
+    std::vector<WorldCapsule> wCaps;
+    std::vector<OpaqueVert> opVerts;
+
+    for (uint32_t tick = 0u; tick < motion.totalTicks; ++tick) {
+        glm::mat4 root{1.f};
+        motion.poseFn(tick, dt, rig, root);
+        SimPose pose = rig.pose(root, static_cast<float>(tick) * dt);
+        driver.stepTick(pose, wind, sim);
+
+        auto cmd = runner.begin();
+        sim.recordSolve(cmd);
+        sim.recordDisplay(cmd, 1.0f);
+        VkBufferCopy cp{0, 0, sim.guidePositions().bytes};
+        vkCmdCopyBuffer(cmd, sim.guidePositions().handle, guideReadback.handle, 1, &cp);
+        runner.finish(motion.name + " tick " + std::to_string(tick));
+
+        evaluateColliders(groom.colliders, pose.skinJoints, pose.root, wCaps, tick == 0u, 0u);
+        const glm::mat4 headW = sim.headTransform();
+        const glm::mat4 invHead = glm::inverse(headW);
+        std::vector<WorldCapsule> hCaps;
+        hCaps.reserve(wCaps.size());
+        for (const auto& wc : wCaps) {
+            if ((wc.layers & colliderHair) == 0u) continue;
+            WorldCapsule hc = wc;
+            hc.a = glm::vec3(invHead * glm::vec4(wc.a, 1.f));
+            hc.b = glm::vec3(invHead * glm::vec4(wc.b, 1.f));
+            hCaps.push_back(hc);
+        }
+
+        const auto* pos = static_cast<const glm::vec4*>(guideReadback.read());
+        float tickMaxDrift = 0.f;
+        for (uint32_t gi = 0; gi < groom.guides.size(); ++gi) {
+            const auto& gd = groom.guides[gi];
+            for (uint32_t k = 0; k < gd.pointCount; ++k) {
+                uint32_t pt = gd.firstPoint + k;
+                glm::vec3 p = glm::vec3(pos[pt]);
+                if (!std::isfinite(p.x + p.y + p.z)) ++nonFiniteCount;
+                float drift = glm::distance(p, groom.guidePoints[pt].restPosition);
+                tickMaxDrift = std::max(tickMaxDrift, drift);
+                if (k + 1u < gd.pointCount) {
+                    float lRest = groom.guidePoints[pt].restLength;
+                    float lNow = glm::length(glm::vec3(pos[pt + 1u]) - p);
+                    float strain = std::abs(lNow - lRest) / std::max(1e-5f, lRest);
+                    maxEdgeStrain = std::max(maxEdgeStrain, strain);
+                    if ((gd.flags & groomPinnedAtTie) && k + 2u == gd.pointCount) {
+                        maxTieLastStrain = std::max(maxTieLastStrain, strain);
+                    }
+                }
+                if (groom.guidePoints[pt].invMass > 0.f) {
+                    bool ptHit = false;
+                    for (const auto& hc : hCaps) {
+                        bool hit = false;
+                        glm::vec3 proj = projectTaperedCapsule(p, hc, 0.f, &hit);
+                        if (hit) {
+                            ptHit = true;
+                            maxPenMm = std::max(maxPenMm, glm::distance(proj, p) * 1000.f);
+                        }
+                    }
+                    if (ptHit) {
+                        ++colliderHitPointTicks;
+                        uniqueHitPoints.insert(pt);
+                        if (tick == 0u) ++restColliderHitPoints;
+                    }
+                }
+            }
+            if (gd.flags & groomPinnedAtTie) {
+                uint32_t tip = gd.firstPoint + gd.pointCount - 1u;
+                maxTieErrorMm = std::max(maxTieErrorMm, glm::distance(glm::vec3(pos[tip]), groom.guidePoints[tip].restPosition) * 1000.f);
+            }
+        }
+        if (tick >= motion.motionEndTick) {
+            if (tickMaxDrift > 5e-4f) lastTickAbove05mm = tick;
+            if (tickMaxDrift > 2e-3f) lastTickAbove20mm = tick;
+        }
+        if (tick + 1u == motion.totalTicks) finalRestMaxMm = tickMaxDrift * 1000.f;
+
+        auto accumLoose = [&](const std::vector<uint32_t>& tips, float& maxMm) {
+            for (uint32_t tip : tips) {
+                float dMm = glm::distance(glm::vec3(pos[tip]), groom.guidePoints[tip].restPosition) * 1000.f;
+                maxMm = std::max(maxMm, dMm);
+            }
+        };
+        accumLoose(looseTailTips, maxTailTrailMm);
+        accumLoose(looseWispTips, maxWispTrailMm);
+        accumLoose(looseFreeTips, maxFreeTrailMm);
+
+        if (captureImages) {
+            tessellateBodyCapsulesHeadLocal(wCaps, headW, opVerts);
+            const float focusY = (motion.primaryAxis == 2) ? (rig.headBindPos.y + 0.22f) : (rig.headBindPos.y + 0.04f);
+
+            Camera cams[2];
+            cams[0].eye = {motion.camDist, focusY + 0.02f, rig.headBindPos.z + 0.02f};
+            cams[0].verticalFov = 36.f;
+            cams[0].aimAt({0.f, focusY, rig.headBindPos.z - 0.02f});
+            cams[1].eye = {0.f, focusY + 0.03f, rig.headBindPos.z - motion.camDist};
+            cams[1].verticalFov = 36.f;
+            cams[1].aimAt({0.f, focusY, rig.headBindPos.z});
+
+            for (int v = 0; v < 2; ++v) {
+                auto img = renderer.renderFrame(runner, sim.renderPositions(), sim.strandCount(), sim.pointsPerStrand(),
+                                                opVerts, cams[v], headW, motion.name + (v == 0 ? " side" : " behind"));
+                std::vector<uint8_t> diffImg(img.size(), 0u);
+                for (size_t i = 3; i < diffImg.size(); i += 4) diffImg[i] = 255u;
+                if (!prevFrameImg[v].empty()) {
+                    for (size_t i = 0; i < img.size(); i += 4) {
+                        for (int c = 0; c < 3; ++c) {
+                            uint32_t d = static_cast<uint32_t>(std::abs(int(img[i + c]) - int(prevFrameImg[v][i + c])));
+                            if (tick >= 1u && tick <= 5u) initRestDiffMaxPx = std::max(initRestDiffMaxPx, d);
+                            if (tick >= motion.restTailStart) {
+                                restDiffMaxPx = std::max(restDiffMaxPx, d);
+                                restDiffSumPx += static_cast<double>(d);
+                                ++restDiffSamples;
+                            }
+                            diffImg[i + c] = static_cast<uint8_t>(std::min(255u, d * 8u));
+                        }
+                    }
+                }
+                prevFrameImg[v] = img;
+
+                if ((tick % 2u) == 0u) {
+                    const uint32_t cellIdx = tick / 2u;
+                    const uint32_t cx = (cellIdx % cols) * cellW;
+                    const uint32_t cy = (cellIdx / cols) * cellH;
+                    const uint32_t sheetW = cols * cellW;
+                    const uint32_t sheetH = rows * cellH;
+                    for (uint32_t y = 0; y < cellH; ++y) {
+                        std::memcpy(&sheets[v][(size_t(cy + y) * sheetW + cx) * 4u],
+                                    &img[size_t(y) * cellW * 4u], cellW * 4u);
+                        std::memcpy(&diffSheets[v][(size_t(cy + y) * sheetW + cx) * 4u],
+                                    &diffImg[size_t(y) * cellW * 4u], cellW * 4u);
+                    }
+                    char buf[16];
+                    std::snprintf(buf, sizeof(buf), "F%03u", tick);
+                    drawBitmapLabel(sheets[v], sheetW, sheetH, cx + 4u, cy + 4u, buf);
+                    drawBitmapLabel(diffSheets[v], sheetW, sheetH, cx + 4u, cy + 4u, buf);
+                }
+            }
+        }
+    }
+
+    const float settle05s = static_cast<float>(lastTickAbove05mm - motion.motionEndTick) * dt;
+    const float settle20s = static_cast<float>(lastTickAbove20mm - motion.motionEndTick) * dt;
+    const double restDiffMeanPx = restDiffSamples > 0u ? (restDiffSumPx / static_cast<double>(restDiffSamples)) : 0.0;
+
+    if (captureImages) {
+        const uint32_t sheetW = cols * cellW;
+        const uint32_t sheetH = rows * cellH;
+        const char* cameraViews[2]{"side", "behind"};
+        for (int v = 0; v < 2; ++v) {
+            savePng(outDir / (motion.name + "_" + cameraViews[v] + ".png"), sheetW, sheetH, sheets[v].data());
+            savePng(outDir / (motion.name + "_" + cameraViews[v] + "_diff8x.png"), sheetW, sheetH, diffSheets[v].data());
+        }
+    }
+
+    std::cout << "  [" << motion.name << "] maxTrail=" << std::fixed << std::setprecision(1)
+              << std::max({maxTailTrailMm, maxWispTrailMm, maxFreeTrailMm})
+              << " mm (tail=" << maxTailTrailMm << " wisp=" << maxWispTrailMm << " free=" << maxFreeTrailMm << ")"
+              << " settle(<0.5mm)=" << std::setprecision(2) << settle05s << "s (<2mm)=" << settle20s << "s"
+              << " nonFinite=" << nonFiniteCount
+              << " strain=" << std::setprecision(5) << maxEdgeStrain
+              << " colHits=" << colliderHitPointTicks << " (uniquePts=" << uniqueHitPoints.size()
+              << ", rest=" << restColliderHitPoints << ", maxPen=" << std::setprecision(3) << maxPenMm << "mm)"
+              << " tieErr=" << maxTieErrorMm << "mm"
+              << " restEnd=" << finalRestMaxMm << "mm"
+              << " initRestDiffMaxPx=" << initRestDiffMaxPx
+              << " restDiffMaxPx=" << restDiffMaxPx
+              << " restDiffMeanPx=" << std::setprecision(5) << restDiffMeanPx << "\n";
+
+    return {
+        {"motion", motion.name},
+        {"max_tip_trail_mm", std::max({maxTailTrailMm, maxWispTrailMm, maxFreeTrailMm})},
+        {"brush_tail_max_mm", maxTailTrailMm},
+        {"wisp_max_mm", maxWispTrailMm},
+        {"free_max_mm", maxFreeTrailMm},
+        {"settle_05mm_s", settle05s},
+        {"settle_20mm_s", settle20s},
+        {"non_finite_count", nonFiniteCount},
+        {"max_edge_strain", maxEdgeStrain},
+        {"max_tie_error_mm", maxTieErrorMm},
+        {"max_tie_last_edge_strain", maxTieLastStrain},
+        {"collider_hit_point_ticks", colliderHitPointTicks},
+        {"unique_points_entering_collider", uniqueHitPoints.size()},
+        {"rest_collider_hit_points", restColliderHitPoints},
+        {"max_penetration_mm", maxPenMm},
+        {"rest_return_max_mm", finalRestMaxMm},
+        {"init_rest_diff_max_px", initRestDiffMaxPx},
+        {"rest_diff_max_px", restDiffMaxPx},
+        {"rest_diff_mean_px", restDiffMeanPx},
+    };
+}
+} // namespace
+
+nlohmann::json runRealGroomCheckSuite(Gpu& gpu, const BenchOptions& opt) {
+    std::cout << "\n=== Cooked Groom Check (10s Rest CPU/GPU, Head-Turn & Jump Strips, 20k/35k/50k Timings) ===\n";
+    if (opt.groomPath.empty()) throw std::invalid_argument("--only check-groom requires --groom <path.groom>");
+    const bool shortValidate = (opt.frames <= 5u);
+
+    GroomAsset groom;
+    {
+        cooked::Reader r(opt.groomPath);
+        cooked::groom(r, groom);
+        r.finish();
+    }
+    const uint64_t groomBytes = fs::file_size(opt.groomPath);
+
+    fs::path rigPath = opt.rigPath;
+    if (rigPath.empty()) {
+        fs::path candidate = opt.groomPath;
+        candidate.replace_extension(".rig");
+        if (fs::is_regular_file(candidate)) rigPath = candidate;
+    }
+    if (rigPath.empty() || !fs::is_regular_file(rigPath)) {
+        throw std::runtime_error("Missing cooked rig for --only check-groom (pass --rig <path.rig>)");
+    }
+    const Skeleton skeleton = loadSkeletonFromRig(rigPath);
+    if (skeletonCompatibilityKey(skeleton) != groom.skeletonKey) {
+        throw std::runtime_error("Groom skeletonKey does not match rig skeleton: " + rigPath.string());
+    }
+
+    std::cout << "Loaded " << opt.groomPath << " (" << groomBytes << " B): "
+              << groom.guides.size() << " guides x " << (groom.guides.empty() ? 0u : groom.guides[0].pointCount)
+              << ", " << groom.strands.size() << " strands x " << (groom.strands.empty() ? 0u : groom.strands[0].pointCount)
+              << ", " << groom.colliders.size() << " hair colliders, "
+              << (groom.proxyOpaque.indices.size() / 3) << " opaque + "
+              << (groom.proxyMasked.indices.size() / 3) << " masked proxy tris\n";
+
+    BenchCmd runner(gpu);
+    nlohmann::json out{
+        {"groom_path", opt.groomPath.string()},
+        {"rig_path", rigPath.string()},
+        {"groom_bytes", groomBytes},
+        {"guides", groom.guides.size()},
+        {"strands", groom.strands.size()},
+        {"hair_colliders", groom.colliders.size()},
+        {"proxy_opaque_tris", groom.proxyOpaque.indices.size() / 3},
+        {"proxy_masked_tris", groom.proxyMasked.indices.size() / 3},
+    };
+
+    // 1. Check 3: 10-second rest holds (600 ticks at 60 Hz) on CPU reference and GPU paths.
+    const uint32_t restTicks = shortValidate ? 10u : 600u;
+    {
+        constexpr float dt = 1.f / 60.f;
+        HairSimCpu cpu(groom);
+        SkeletonRig rig(skeleton, groom.rootJoint);
+        StripWind wind;
+        FixedStepDriver driver;
+        driver.stepTick(rig.pose(glm::mat4(1.f), 0.f), wind, cpu);
+
+        float maxDriftMm = 0.f, maxStepLast60Mm = 0.f;
+        uint32_t cpuNonFinite = 0u;
+        std::vector<glm::vec4> prevPts(cpu.guidePositions().begin(), cpu.guidePositions().end());
+        for (uint32_t tick = 1u; tick <= restTicks; ++tick) {
+            driver.stepTick(rig.pose(glm::mat4(1.f), static_cast<float>(tick) * dt), wind, cpu);
+            const auto cur = cpu.guidePositions();
+            for (size_t i = 0; i < cur.size(); ++i) {
+                glm::vec3 p = glm::vec3(cur[i]);
+                if (!std::isfinite(p.x + p.y + p.z)) ++cpuNonFinite;
+                maxDriftMm = std::max(maxDriftMm, glm::distance(p, groom.guidePoints[i].restPosition) * 1000.f);
+                if (restTicks >= 60u && tick > restTicks - 60u) {
+                    maxStepLast60Mm = std::max(maxStepLast60Mm, glm::distance(p, glm::vec3(prevPts[i])) * 1000.f);
+                }
+            }
+            prevPts.assign(cur.begin(), cur.end());
+        }
+        std::cout << "CPU " << restTicks << "-tick rest holds: maxDrift=" << std::fixed << std::setprecision(6)
+                  << maxDriftMm << " mm (2A threshold <0.05), last60Step=" << maxStepLast60Mm
+                  << " mm (2A threshold <0.001), nonFinite=" << cpuNonFinite << "\n";
+        out["cpu_rest"] = {
+            {"ticks", restTicks},
+            {"max_drift_mm", maxDriftMm},
+            {"max_step_last60_mm", maxStepLast60Mm},
+            {"non_finite", cpuNonFinite},
+        };
+    }
+
+    {
+        constexpr float dt = 1.f / 60.f;
+        HairSimGpu sim(gpu, groom);
+        SkeletonRig rig(skeleton, groom.rootJoint);
+        StripWind wind;
+        FixedStepDriver driver;
+        driver.stepTick(rig.pose(glm::mat4(1.f), 0.f), wind, sim);
+        {
+            auto cmd = runner.begin();
+            sim.recordSolve(cmd);
+            runner.finish("real groom gpu rest init");
+        }
+        Buffer rb;
+        rb.create(gpu, sim.guidePositions().bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        float maxDriftMm = 0.f, maxStepLast60Mm = 0.f;
+        uint32_t gpuNonFinite = 0u;
+        std::vector<glm::vec4> prevPts;
+        for (uint32_t tick = 1u; tick <= restTicks; ++tick) {
+            driver.stepTick(rig.pose(glm::mat4(1.f), static_cast<float>(tick) * dt), wind, sim);
+            const bool sampleTick = (tick == 1u || tick == 10u || (tick % 60u) == 0u ||
+                                     (restTicks >= 60u && tick >= restTicks - 60u) || tick == restTicks);
+            auto cmd = runner.begin();
+            sim.recordSolve(cmd);
+            if (sampleTick) {
+                VkBufferCopy cp{0, 0, sim.guidePositions().bytes};
+                vkCmdCopyBuffer(cmd, sim.guidePositions().handle, rb.handle, 1, &cp);
+            }
+            runner.finish("real groom gpu rest tick " + std::to_string(tick));
+            if (sampleTick) {
+                const auto* cur = static_cast<const glm::vec4*>(rb.read());
+                for (uint32_t i = 0; i < sim.guidePointCount(); ++i) {
+                    glm::vec3 p = glm::vec3(cur[i]);
+                    if (!std::isfinite(p.x + p.y + p.z)) ++gpuNonFinite;
+                    maxDriftMm = std::max(maxDriftMm, glm::distance(p, groom.guidePoints[i].restPosition) * 1000.f);
+                    if (restTicks >= 60u && tick > restTicks - 60u && !prevPts.empty()) {
+                        maxStepLast60Mm = std::max(maxStepLast60Mm, glm::distance(p, glm::vec3(prevPts[i])) * 1000.f);
+                    }
+                }
+                if (restTicks >= 60u && tick >= restTicks - 60u) prevPts.assign(cur, cur + sim.guidePointCount());
+            }
+        }
+        std::cout << "GPU " << restTicks << "-tick rest holds: maxDrift=" << std::fixed << std::setprecision(6)
+                  << maxDriftMm << " mm (2A threshold <0.05), last60Step=" << maxStepLast60Mm
+                  << " mm (2A threshold <0.001), nonFinite=" << gpuNonFinite << "\n";
+        out["gpu_rest"] = {
+            {"ticks", restTicks},
+            {"max_drift_mm", maxDriftMm},
+            {"max_step_last60_mm", maxStepLast60Mm},
+            {"non_finite", gpuNonFinite},
+        };
+    }
+
+    // 2. Check 5: GPU timings at 20,000, 35,000, and 50,000 strands + proxy deform & BLAS refit.
+    {
+        nlohmann::json timings = nlohmann::json::object();
+        const uint32_t totalStrands = static_cast<uint32_t>(groom.strands.size());
+        const std::array<uint32_t, 3> tiers{20000u, 35000u, 50000u};
+        for (uint32_t tier : tiers) {
+            const uint32_t active = std::min(tier, totalStrands);
+            HairSimGpu sim(gpu, groom);
+            ProxyBlas blas(gpu, sim);
+            SkeletonRig rig(skeleton, groom.rootJoint);
+            StripWind wind;
+            wind.fn = [](float t) { return glm::vec3(2.5f * std::sin(t * 2.1f), 0.f, -1.0f); };
+            FixedStepDriver driver;
+            TimerPool timers(gpu, 8);
+            constexpr float dt = 1.f / 60.f;
+
+            driver.stepTick(rig.pose(glm::mat4(1.f), 0.f), wind, sim);
+            {
+                auto cmd = runner.begin();
+                sim.recordSolve(cmd);
+                sim.recordDisplay(cmd, 1.0f, active);
+                blas.record(cmd, false);
+                runner.finish("real groom timing init " + std::to_string(active));
+            }
+
+            std::vector<double> solveMs, expandMs, proxyMs, blasMs;
+            solveMs.reserve(opt.frames);
+            expandMs.reserve(opt.frames);
+            proxyMs.reserve(opt.frames);
+            blasMs.reserve(opt.frames);
+
+            for (uint32_t f = 0; f < opt.warmup + opt.frames; ++f) {
+                float t = static_cast<float>(f + 1u) * dt;
+                float yaw = 0.7f * std::sin(t * 10.0f);
+                rig.setHeadYaw(yaw);
+                driver.stepTick(rig.pose(glm::mat4(1.f), t), wind, sim);
+
+                auto cmd = runner.begin();
+                timers.reset(cmd);
+                timers.mark(cmd, 0);
+                sim.recordSolve(cmd);
+                timers.mark(cmd, 1);
+                sim.recordExpand(cmd, 0.5f, active);
+                timers.mark(cmd, 2);
+                sim.recordProxyDeform(cmd, 0.5f);
+                timers.mark(cmd, 3);
+                blas.record(cmd, true);
+                timers.mark(cmd, 4);
+                runner.finish("real groom timing " + std::to_string(active) + " f" + std::to_string(f));
+
+                if (f >= opt.warmup) {
+                    auto ts = timers.read(5u, "real groom timing");
+                    solveMs.push_back(timers.deltaMs(ts, 0, 1));
+                    expandMs.push_back(timers.deltaMs(ts, 1, 2));
+                    proxyMs.push_back(timers.deltaMs(ts, 2, 3));
+                    blasMs.push_back(timers.deltaMs(ts, 3, 4));
+                }
+            }
+            Stats sSolve = summarize(solveMs), sExpand = summarize(expandMs);
+            Stats sProxy = summarize(proxyMs), sBlas = summarize(blasMs);
+            const std::string key = std::to_string(tier);
+            printRow("real_solve (" + std::to_string(groom.guides.size()) + "g, tier=" + key + ")", sSolve);
+            printRow("real_expand (" + std::to_string(active) + " strands)", sExpand);
+            if (tier == 50000u) {
+                printRow("real_proxy_deform", sProxy);
+                printRow("real_proxy_blas_refit", sBlas);
+            }
+            timings["tier_" + key] = {
+                {"active_strands", active},
+                {"solve", statsJson(sSolve)},
+                {"expand", statsJson(sExpand)},
+                {"proxy_deform", statsJson(sProxy)},
+                {"proxy_blas_refit", statsJson(sBlas)},
+            };
+        }
+        out["timings"] = std::move(timings);
+    }
+
+    if (shortValidate) {
+        std::cout << "Short validation run complete (motion strips skipped when --frames <= 5).\n";
+        return out;
+    }
+
+    // 3. Check 4: head_turn and jump_landing motions with frame strips + 8x diff strips.
+    fs::create_directories(opt.outDir);
+    std::cout << "\nCapturing real groom motion strips (head_turn, jump_landing) -> " << opt.outDir << "\n";
+    HairSimGpu dummyForInit(gpu, groom);
+    BenchStrandRenderer renderer(gpu, 256u, 256u, 32768u, dummyForInit.renderPositions());
+
+    RealMotionDef headTurn{
+        "head_turn", 154u, 34u, 130u, 0, 0.78f,
+        [](uint32_t tick, float, SkeletonRig& rig, glm::mat4& outRoot) {
+            outRoot = glm::mat4(1.f);
+            float yaw = 0.f;
+            if (tick >= 10u && tick <= 22u) {
+                float u = static_cast<float>(tick - 10u) / 12.f;
+                yaw = glm::radians(120.f) * 0.5f * (1.f - std::cos(kPi * u));
+            } else if (tick > 22u && tick <= 34u) {
+                float u = static_cast<float>(tick - 22u) / 12.f;
+                yaw = glm::radians(120.f) * 0.5f * (1.f + std::cos(kPi * u));
+            }
+            rig.setHeadYaw(yaw);
+        },
+    };
+    RealMotionDef jumpLanding{
+        "jump_landing", 162u, 42u, 138u, 2, 1.52f,
+        [](uint32_t tick, float dt, SkeletonRig& rig, glm::mat4& outRoot) {
+            rig.setHeadYaw(0.f);
+            constexpr float T = 0.60f;
+            constexpr float v0 = 0.5f * 9.81f * T;
+            float t = tick > 6u ? static_cast<float>(tick - 6u) * dt : 0.f;
+            float y = (t > 0.f && t < T) ? std::max(0.f, v0 * t - 0.5f * 9.81f * t * t) : 0.f;
+            outRoot = glm::translate(glm::mat4(1.f), {0.f, y, 0.f});
+        },
+    };
+
+    HairSimConfig adrCfg{};
+    nlohmann::json strips = nlohmann::json::array();
+    strips.push_back(runRealMotionStrip(gpu, runner, renderer, groom, skeleton, adrCfg, headTurn, opt.outDir, true));
+    strips.push_back(runRealMotionStrip(gpu, runner, renderer, groom, skeleton, adrCfg, jumpLanding, opt.outDir, true));
     out["strips"] = std::move(strips);
     return out;
 }

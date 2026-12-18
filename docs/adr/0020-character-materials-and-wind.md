@@ -59,13 +59,13 @@ Deform (Skin + Wind) → Instances (Batched BLAS refit + TLAS)
   → Clear eyes → Temporal AA → Bloom → Display (+ Clear glint)
 ```
 
-Target incremental budget on the RTX 4060 (verified across all eight milestone yard runs — close-look and follow × 1920×1080 and 2560×1600 Auto × hours 7.5 and 22 — keeping total frame <= 13.3 ms mean, <= 16.6 ms p99, <= 25 ms max, <= 6 GB VRAM; measured figures are recorded in the milestone 2 materials result and updated once timed):
+Target incremental budget on the RTX 4060 across the eight official milestone yard runs (`yard-walk` and `yard-close` × 1920×1080 and 2560×1600 Auto × hours 7.5 and 22 — limit <= 13.3 ms mean, <= 16.6 ms p99, <= 25 ms max, <= 6 GB VRAM; currently six of eight meet all limits, while the two night close-look runs at hour 22 meet mean, max and VRAM but exceed 16.6 ms p99 at 18.343 ms (+1.743 ms) at 1920×1080 and 18.594 ms (+1.994 ms) at 2560×1600):
 
 - Skin SSS, chord backlighting and dual-lobe GGX: `0.5–1.0 ms`, `~32–48 MiB` scratch (omitted on scenes without skin).
 - Clear eyes forward optical pass: `<= 0.1 ms` (consumers gated by `clearBounds`), `~32 MiB` optical attachments (omitted on scenes without clear layers).
 - Hair BSDF + fractional shadow transmittance: `<= 0.4 ms`, `0 MiB` extra G-buffer.
 - Cloth sheen + thin-edge transmission: `<= 0.1 ms`, `0 MiB`.
-- Wind deformation + batched BLAS refits (`35.6 m` active radius, per-placement C with split static trunks, plus conservative `skinRect` tiled dispatch for `Skin light`/`Skin X`): measured on RTX 4060 at `+~0.8–0.9 ms` (`~32 MiB` dynamic BLAS including character + `~2.2 MiB` batched scratch), keeping all eight milestone Auto runs within 13.3 ms mean / 16.6 ms p99 / 25 ms max / 6 GB VRAM.
+- Wind deformation + batched BLAS refits (`35.6 m` active radius, per-placement C with split static trunks, plus conservative `skinRect` tiled dispatch for `Skin light`/`Skin X`): measured on RTX 4060 at `+~0.8–0.9 ms` (`~32 MiB` dynamic BLAS including character + `~2.2 MiB` batched scratch). On the official scripted runs, all four walks and both daytime close-look runs stay within 13.3 ms mean / 16.6 ms p99 / 25 ms max / 6 GB VRAM; both night close-look runs (`1920×1080` and `2560×1600` at hour 22) remain within mean (`12.257` / `12.343 ms`), max (`19.642` / `20.120 ms`) and VRAM (`2.08`–`2.09 GiB`) but exceed the `16.6 ms` p99 limit (`18.343 ms` and `18.594 ms`) during initial close-up zoom and Auto render-scale reallocations.
 
 ## Considered options
 

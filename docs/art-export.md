@@ -73,9 +73,9 @@ Named views fixed to a character (such as `ref-face`, `ref-front`, `ref-side`, `
   "cameras": [
     {
       "name": "ref-face",
-      "position": [-0.073206, 1.565, 0.993203],
-      "rotation": [0.004738, -0.038387, 0.000182, 0.999252],
-      "vertical_fov_degrees": 23.913168,
+      "position": [0.0, 1.55, 1.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "vertical_fov_degrees": 24.0,
       "pose": "portrait",
       "hour": 15.5,
       "light_azimuth_degrees": 38.0
@@ -86,7 +86,7 @@ Named views fixed to a character (such as `ref-face`, `ref-front`, `ref-side`, `
 
 - **Coordinates.** Camera `position` (metres) and `rotation` (unit `xyzw` quaternion, camera looking along local `-Z` with `+Y` up) are in the rig's glTF space (`+Y` up, character faces `+Z`).
 - **Poses.** `"poses"` is an optional map of pose name to joint-local glTF transforms (`translation`, `rotation`, `scale`). Any omitted joint or channel keeps that joint's bind rest transform. A camera without `"pose"` uses the bind rest pose. The cooker validates every joint name against the rig's skeleton and bakes the full pose into `<name>.rig`.
-- **Lighting (yard comparisons).** Character reference cameras are lit by the yard's own real light at a stated hour — never a studio lamp, keeping ADR 0012's fixed exposure and Khronos PBR Neutral curve intact. Each camera may specify a default `"hour"` (used when `--time` is not passed; `--time` always overrides it) and an optional `"light_azimuth_degrees"` (angle to the viewer's left from the camera-to-subject axis). When `"light_azimuth_degrees"` is present, the game stands the character at `player-start` and turns the rig and camera together about `+Y` so the active directional light sits at that angle to the viewed side. For Arata's comparison views, `"hour": 15.5` (normal afternoon yard daylight at ~47° elevation, outside the low-morning 07:30 sun-strength ramp so sunlit skin and ivory cloth keep their midtones, clearing all roofs and trees at `player-start`) and `"light_azimuth_degrees": 38.0` light the face, front, side and back evenly from viewer's front-left against the calm south plaster wall and open sky.
+- **Lighting (yard comparisons).** Character reference cameras are lit by the yard's own real light at a stated hour — never a studio lamp, keeping ADR 0012's fixed exposure and Khronos PBR Neutral curve intact. Each camera carries its own optional default `"hour"` (used when `--time` is not passed; `--time` always overrides it) and its own optional `"light_azimuth_degrees"` (angle to the viewer's left from the camera-to-subject axis), so portrait and body views can pick different sun heights and side angles. When `"light_azimuth_degrees"` is present, the game stands the character at `player-start` and turns the rig and camera together about `+Y` so the active directional light sits at that angle to the viewed side.
 
 ## The scene file
 

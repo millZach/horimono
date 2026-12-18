@@ -593,10 +593,19 @@ void clothTickSetupCS(uint3 id : SV_DispatchThreadID) {
 // ============================================================================
 // 2. Prediction: pinned follow exact skinned pose; free integrate gravity, damping & aerodynamic wind drag
 // ============================================================================
+groupshared WorldCapsule gsPredCaps[MAX_CAPSULES_PER_SLOT];
+
 [numthreads(64, 1, 1)]
-void clothPredictCS(uint3 id : SV_DispatchThreadID) {
+void clothPredictCS(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     uint slot = pc.tickSlot & 3u;
     ClothSimParams sp = simParamsBuf[slot];
+    bool doPreCollide = (pc.tickSlot >> 16u) != 0u;
+    uint capCount = doPreCollide ? min(sp.capsuleCount, MAX_CAPSULES_PER_SLOT) : 0u;
+    if (gtid.x < capCount) {
+        gsPredCaps[gtid.x] = capsules[slot * MAX_CAPSULES_PER_SLOT + gtid.x];
+    }
+    if (doPreCollide) GroupMemoryBarrierWithGroupSync();
+
     uint i = id.x;
     if (i >= sp.particleCount) return;
 
@@ -618,7 +627,9 @@ void clothPredictCS(uint3 id : SV_DispatchThreadID) {
     }
 
     ClothParticle pt = particles[i];
-    float tau1 = float(pc.substep + 1u) / float(max(1u, sp.substeps));
+    float invSub = 1.0 / float(max(1u, sp.substeps));
+    float tau0 = float(pc.substep) * invSub;
+    float tau1 = float(pc.substep + 1u) * invSub;
     float3 sRef = lerp(skinnedStart[i].xyz, skinnedEnd[i].xyz, tau1);
 
     if (pt.invMass <= 0.0) {
@@ -651,6 +662,15 @@ void clothPredictCS(uint3 id : SV_DispatchThreadID) {
     float3 vNext = vWind - vRelN * exp(-kn * h) - vRelT * exp(-kt * h);
 
     float3 p = x + vNext * h;
+
+    // Fused pre-strain swept body capsule collision (1-to-1 per particle, bit-identical to separate clothCollideCS).
+    if (doPreCollide) {
+        bool swept = (sp.flags & SIM_FLAG_SWEPT) != 0u;
+        float margin = pt.thickness + sp.collisionMargin + float(pt.layer) * 0.004;
+        for (uint ci = 0u; ci < capCount; ++ci) {
+            resolveSweptTaperedCapsule(p, x, gsPredCaps[ci], tau0, tau1, margin, swept);
+        }
+    }
     posPred[i] = float4(p, pt.invMass);
 }
 
@@ -658,15 +678,7 @@ void clothPredictCS(uint3 id : SV_DispatchThreadID) {
 // 2b. Prefactored Global Projective Dynamics Membrane Solve (3-level BFS-separator block elimination)
 //     Two-sided at exact cooked warp/weft/shear stiffness -> kills 40-row gravity sag in 1 solve.
 // ============================================================================
-[numthreads(64, 1, 1)]
-void clothPdTriCS(uint3 id : SV_DispatchThreadID) {
-    uint slot = pc.tickSlot & 3u;
-    ClothSimParams sp = simParamsBuf[slot];
-    if ((sp.flags & SIM_FLAG_FORCE_RESET) != 0u || faultBuf[2] != 0u) return;
-    uint ti = id.x;
-    if (ti >= sp.triangleCount) return;
-
-    ClothTriangle tri = triangles[ti];
+void evalPdTriForce(ClothTriangle tri, out float3 r1, out float3 r2) {
     float3 p0 = posPred[tri.i0].xyz;
     float3 p1 = posPred[tri.i1].xyz;
     float3 p2 = posPred[tri.i2].xyz;
@@ -684,8 +696,8 @@ void clothPdTriCS(uint3 id : SV_DispatchThreadID) {
     float l2 = length(f2);
     float3 u1 = l1 > 1e-7 ? (f1 / l1) : float3(0.0, 0.0, 0.0);
     float3 u2 = l2 > 1e-7 ? (f2 / l2) : float3(0.0, 0.0, 0.0);
-    float3 r1 = l1 > 1e-7 ? k1 * (u1 - f1) : float3(0.0, 0.0, 0.0);
-    float3 r2 = l2 > 1e-7 ? k2 * (u2 - f2) : float3(0.0, 0.0, 0.0);
+    r1 = l1 > 1e-7 ? k1 * (u1 - f1) : float3(0.0, 0.0, 0.0);
+    r2 = l2 > 1e-7 ? k2 * (u2 - f2) : float3(0.0, 0.0, 0.0);
 
     float d = length(cross(f1, f2));
     if (d > 1e-5 && kp > 0.0 && l1 > 1e-7 && l2 > 1e-7) {
@@ -699,7 +711,18 @@ void clothPdTriCS(uint3 id : SV_DispatchThreadID) {
         r1 += kp * (R1 - u1);
         r2 += kp * (R2 - u2);
     }
+}
 
+[numthreads(64, 1, 1)]
+void clothPdTriCS(uint3 id : SV_DispatchThreadID) {
+    uint slot = pc.tickSlot & 3u;
+    ClothSimParams sp = simParamsBuf[slot];
+    if ((sp.flags & SIM_FLAG_FORCE_RESET) != 0u || faultBuf[2] != 0u) return;
+    uint ti = id.x;
+    if (ti >= sp.triangleCount) return;
+
+    float3 r1, r2;
+    evalPdTriForce(triangles[ti], r1, r2);
     pdTriForce[ti * 2u + 0u] = float4(r1, 0.0);
     pdTriForce[ti * 2u + 1u] = float4(r2, 0.0);
 }
@@ -714,6 +737,7 @@ void clothPdRhsCS(uint3 id : SV_DispatchThreadID) {
     uint f = id.x;
     if (f >= freeCount) return;
 
+    bool inlineTri = (pc.tickSlot >> 16u) != 0u;
     uint offFreeToP = pdMetaBuf[2];
     uint pi = pdMetaBuf[offFreeToP + f];
     uint2 span = vertTriSpan[pi];
@@ -733,8 +757,13 @@ void clothPdRhsCS(uint3 id : SV_DispatchThreadID) {
             q1 = tri.dmInvCol0.y;
             q2 = tri.dmInvCol1.y;
         }
-        float3 r1 = pdTriForce[ti * 2u + 0u].xyz;
-        float3 r2 = pdTriForce[ti * 2u + 1u].xyz;
+        float3 r1, r2;
+        if (inlineTri) {
+            evalPdTriForce(tri, r1, r2);
+        } else {
+            r1 = pdTriForce[ti * 2u + 0u].xyz;
+            r2 = pdTriForce[ti * 2u + 1u].xyz;
+        }
         acc += q1 * r1 + q2 * r2;
     }
     pdWorkA[f] = float4(acc, 0.0);
@@ -1245,46 +1274,84 @@ void clothCollideCS(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if ((sp.flags & SIM_FLAG_FORCE_RESET) != 0u || faultBuf[2] != 0u) return;
     uint i = id.x;
     if (i >= sp.particleCount) return;
 
+    uint modeBits = pc.tickSlot >> 16u;
+    bool postPass = (modeBits & 1u) != 0u;
+    bool fuseIntegrate = (modeBits & 2u) != 0u;
+
+    bool forceReset = (sp.flags & SIM_FLAG_FORCE_RESET) != 0u;
+    if (forceReset || faultBuf[2] != 0u) {
+        if (fuseIntegrate && pc.substep + 1u == sp.substeps && i == 0u) {
+            faultBuf[0] = 0u;
+            faultBuf[2] = 0u;
+        }
+        return;
+    }
+
     ClothParticle pt = particles[i];
     float4 p = posPred[i];
-    if (p.w <= 0.0) return;
-
-    float tau0 = float(pc.substep) / float(max(1u, sp.substeps));
-    float tau1 = float(pc.substep + 1u) / float(max(1u, sp.substeps));
+    float invSub = 1.0 / float(max(1u, sp.substeps));
+    float tau0 = float(pc.substep) * invSub;
+    float tau1 = float(pc.substep + 1u) * invSub;
     float3 xOld = posCurr[i].xyz;
     float3 sRef = lerp(skinnedStart[i].xyz, skinnedEnd[i].xyz, tau1);
 
-    // 1. Max-distance tether & backstop sphere (on post-strain pass).
-    bool postPass = (pc.tickSlot >> 16u) != 0u;
-    if (postPass) {
-        if (pt.maxDistance > 0.0) {
-            float3 off = p.xyz - sRef;
-            float d = length(off);
-            if (d > pt.maxDistance) p.xyz = sRef + off * (pt.maxDistance / d);
-        }
-        if (pt.backstopRadius > 0.0) {
-            float3 sNrm = skinnedNormal[i].xyz;
-            float3 bsCenter = sRef - sNrm * (pt.backstopRadius + pt.backstopDistance);
-            float3 off = p.xyz - bsCenter;
-            float d = length(off);
-            if (d < pt.backstopRadius && d > 1e-6) {
-                p.xyz = bsCenter + off * (pt.backstopRadius / d);
+    if (p.w > 0.0) {
+        // 1. Max-distance tether & backstop sphere (on post-strain pass).
+        if (postPass) {
+            if (pt.maxDistance > 0.0) {
+                float3 off = p.xyz - sRef;
+                float d = length(off);
+                if (d > pt.maxDistance) p.xyz = sRef + off * (pt.maxDistance / d);
+            }
+            if (pt.backstopRadius > 0.0) {
+                float3 sNrm = skinnedNormal[i].xyz;
+                float3 bsCenter = sRef - sNrm * (pt.backstopRadius + pt.backstopDistance);
+                float3 off = p.xyz - bsCenter;
+                float d = length(off);
+                if (d < pt.backstopRadius && d > 1e-6) {
+                    p.xyz = bsCenter + off * (pt.backstopRadius / d);
+                }
             }
         }
+
+        // 2. Swept linearly tapered body capsules + layer clearance floor.
+        bool swept = (sp.flags & SIM_FLAG_SWEPT) != 0u;
+        float margin = pt.thickness + sp.collisionMargin + float(pt.layer) * 0.004;
+        for (uint ci = 0u; ci < capCount; ++ci) {
+            resolveSweptTaperedCapsule(p.xyz, xOld, gsCaps[ci], tau0, tau1, margin, swept);
+        }
+
+        posPred[i] = p;
     }
 
-    // 2. Swept linearly tapered body capsules + layer clearance floor.
-    bool swept = (sp.flags & SIM_FLAG_SWEPT) != 0u;
-    float margin = pt.thickness + sp.collisionMargin + float(pt.layer) * 0.004;
-    for (uint ci = 0u; ci < capCount; ++ci) {
-        resolveSweptTaperedCapsule(p.xyz, xOld, gsCaps[ci], tau0, tau1, margin, swept);
+    // 3. Fused integration + bad-position guard (1-to-1 per particle, bit-identical to separate clothIntegrateCS).
+    if (fuseIntegrate) {
+        float bound = travelBoundFor(pt);
+        bool ok = isParticlePositionValid(p.xyz, sRef, bound);
+        if (!ok) {
+            uint prev = 0u;
+            InterlockedOr(faultBuf[0], 1u, prev);
+            if (prev == 0u) InterlockedAdd(faultBuf[1], 1u);
+            posCurr[i] = float4(sRef, pt.invMass);
+            velBuf[i] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        if (pt.invMass <= 0.0) {
+            posCurr[i] = float4(sRef, 0.0);
+            velBuf[i] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        float3 vNew = (p.xyz - xOld) / sp.h;
+        float vLen = length(vNew);
+        if (vLen > sp.maxSpeed) {
+            vNew *= (sp.maxSpeed / vLen);
+        }
+        posCurr[i] = float4(p.xyz, pt.invMass);
+        velBuf[i] = float4(vNew, 0.0);
     }
-
-    posPred[i] = p;
 }
 
 // ============================================================================
@@ -1591,6 +1658,8 @@ void clothTransferPosCS(uint3 id : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void clothNormalTangentCS(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
+    // Clear one-shot historyReset flag (faultBuf[3]) race-free after transferPosCS barrier (avoids vkCmdFillBuffer).
+    if (i == 0u) faultBuf[3] = 0u;
     if (i >= xp.bindingCount) return;
 
     uint rIdx = bindingRangeIdx[i];

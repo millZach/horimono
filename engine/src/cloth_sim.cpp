@@ -2295,9 +2295,8 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
     hingeFusedVertSum_ = hingeFused.totalGroupVerts;
     uploadOrDummy(fusedDataBuf_, fusedData, kSB);
 
-    const size_t pdTriForceElems = std::max<size_t>(1u, static_cast<size_t>(triangleCount_) * 2u);
     const size_t pdFreeElems = std::max<size_t>(1u, freeCount_);
-    pdTriForceBuf_.create(gpu_, pdTriForceElems * sizeof(glm::vec4), kSB);
+    pdTriForceBuf_.create(gpu_, sizeof(glm::vec4), kSB); // Inline pd_tri in clothPdRhsCS eliminates full triangle force buffer
     pdWorkABuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
     pdWorkBBuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
     pdOutBuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
@@ -2568,46 +2567,27 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
 
     for (uint32_t s = 0; s < substeps; ++s) {
         const std::string spfx = "s" + std::to_string(s) + ".";
-        // 1. Predict (gravity, adaptive damping, wind drag)
+        // 1+2. Fused Predict (gravity, damping, wind drag) + Pre-strain swept capsule collision
         {
-            ClothPushGpu push{0u, particleCount_, s, slot};
+            const uint32_t preColFlag = (config_.preStrainCollide && capsuleCount_ > 0u) ? (1u << 16u) : 0u;
+            ClothPushGpu push{0u, particleCount_, s, slot | preColFlag};
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, predictPipe_);
             vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
             vkCmdDispatch(cmd, pGroups, 1u, 1u);
             computeBarrier(cmd);
-            writeDispatchTimer(cmd, timers, spfx + "predict");
+            writeDispatchTimer(cmd, timers, spfx + "predict_precol");
         }
-        writeTimer(cmd, timers, q++); // [+0] end predict
+        writeTimer(cmd, timers, q++); // [+0] end predict (+ fused pre_collide)
+        writeTimer(cmd, timers, q++); // [+1] end pre-collide (fused into predict -> 0 ms)
 
-        // 2. Pre-strain swept capsule collision
-        if (config_.preStrainCollide && capsuleCount_ > 0u) {
-            ClothPushGpu push{0u, particleCount_, s, slot};
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, collidePipe_);
-            vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-            vkCmdDispatch(cmd, pGroups, 1u, 1u);
-            computeBarrier(cmd);
-            writeDispatchTimer(cmd, timers, spfx + "pre_collide");
-        }
-        writeTimer(cmd, timers, q++); // [+1] end pre-collide
-
-        // 3a. Prefactored global PD local triangle forces + CSR RHS gather
+        // 3a. Fused Global PD local triangle forces + CSR RHS gather (zero pdTriForce round-trip)
         if (config_.enableGlobalMembrane && pdNumLevels_ > 0u && freeCount_ > 0u && triangleCount_ > 0u) {
-            {
-                ClothPushGpu push{0u, triangleCount_, s, slot};
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pdTriPipe_);
-                vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-                vkCmdDispatch(cmd, (triangleCount_ + 63u) / 64u, 1u, 1u);
-                computeBarrier(cmd);
-                writeDispatchTimer(cmd, timers, spfx + "pd_tri");
-            }
-            {
-                ClothPushGpu push{0u, freeCount_, s, slot};
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pdRhsPipe_);
-                vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-                vkCmdDispatch(cmd, (freeCount_ + 63u) / 64u, 1u, 1u);
-                computeBarrier(cmd);
-                writeDispatchTimer(cmd, timers, spfx + "pd_rhs");
-            }
+            ClothPushGpu push{0u, freeCount_, s, slot | (1u << 16u)};
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pdRhsPipe_);
+            vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
+            vkCmdDispatch(cmd, (freeCount_ + 63u) / 64u, 1u, 1u);
+            computeBarrier(cmd);
+            writeDispatchTimer(cmd, timers, spfx + "pd_tri_rhs");
         }
         writeTimer(cmd, timers, q++); // [+2] end pd_tri_rhs
 
@@ -2716,27 +2696,17 @@ void ClothGpuSolver::recordStep(VkCommandBuffer cmd, const ClothGpuTimers* timer
         }
         writeTimer(cmd, timers, q++); // [+6] end proxy_layers
 
-        // 7. Post-solve tethers, backstops & swept body capsule collision LAST so body contact always wins
+        // 7+8. Fused Post-solve tethers, backstops & swept body capsule collision LAST + Integrate velocity & fault guard
         {
-            ClothPushGpu push{0u, particleCount_, s, slot | (1u << 16u)};
+            ClothPushGpu push{0u, particleCount_, s, slot | (3u << 16u)};
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, collidePipe_);
             vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
             vkCmdDispatch(cmd, pGroups, 1u, 1u);
             computeBarrier(cmd);
-            writeDispatchTimer(cmd, timers, spfx + "post_collide");
+            writeDispatchTimer(cmd, timers, spfx + "postcol_integ");
         }
-        writeTimer(cmd, timers, q++); // [+7] end post_collide
-
-        // 8. Integrate velocity + bad-position guard
-        {
-            ClothPushGpu push{0u, particleCount_, s, slot};
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, integratePipe_);
-            vkCmdPushConstants(cmd, pipeLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
-            vkCmdDispatch(cmd, pGroups, 1u, 1u);
-            computeBarrier(cmd);
-            writeDispatchTimer(cmd, timers, spfx + "integrate");
-        }
-        writeTimer(cmd, timers, q++); // [+8] end integrate
+        writeTimer(cmd, timers, q++); // [+7] end post_collide (+ fused integrate)
+        writeTimer(cmd, timers, q++); // [+8] end integrate (fused into post_collide -> 0 ms)
     }
 }
 
@@ -2812,34 +2782,42 @@ void ClothGpuSolver::recordTransfer(VkCommandBuffer cmd, const ClothGpuTransferT
     // 1. Paired-thickness & rolled-hem positions + previousPositions (bad-position select).
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, transferPosPipe_);
     vkCmdDispatch(cmd, bGroups, 1u, 1u);
-    computeBarrier(cmd,
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    writeTimer(cmd, timers, baseQ + 1u); // end transfer pos
-    writeDispatchTimer(cmd, timers, "transfer_pos");
-
-    // Clear one-shot historyReset flag (faultBuf[3]) race-free after transferPosCS completes.
-    vkCmdFillBuffer(cmd, faultBuf_.handle, 12u, 4u, 0u);
-    writeDispatchTimer(cmd, timers, "fill_fault", VK_PIPELINE_STAGE_2_TRANSFER_BIT);
-
-    // 2. Smooth area-weighted normals & UV tangents from deformed thick render mesh.
     if (renderTriCount_ > 0u) {
+        computeBarrier(cmd);
+        writeTimer(cmd, timers, baseQ + 1u); // end transfer pos
+        writeDispatchTimer(cmd, timers, "transfer_pos");
+
+        // 2. Smooth area-weighted normals & UV tangents + inline faultBuf[3] = 0 clear (zero vkCmdFillBuffer).
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, normalTanPipe_);
         vkCmdDispatch(cmd, bGroups, 1u, 1u);
+        computeBarrier(cmd,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+                           | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                           | VK_ACCESS_2_TRANSFER_READ_BIT);
+        writeTimer(cmd, timers, baseQ + 2u); // end transfer + normals/tangents
+        writeDispatchTimer(cmd, timers, "normals_tangents");
+    } else {
+        computeBarrier(cmd,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        writeTimer(cmd, timers, baseQ + 1u);
+        writeDispatchTimer(cmd, timers, "transfer_pos");
+        vkCmdFillBuffer(cmd, faultBuf_.handle, 12u, 4u, 0u);
+        writeDispatchTimer(cmd, timers, "fill_fault", VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+        computeBarrier(cmd,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+                           | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                           | VK_ACCESS_2_TRANSFER_READ_BIT);
+        writeTimer(cmd, timers, baseQ + 2u);
     }
-
-    // Make transfer writes and faultBuf clear visible to downstream compute/vertex/BLAS/copy stages.
-    computeBarrier(cmd,
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
-                       | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-                       | VK_ACCESS_2_TRANSFER_READ_BIT);
-    writeTimer(cmd, timers, baseQ + 2u); // end transfer + normals/tangents
-    if (renderTriCount_ > 0u) writeDispatchTimer(cmd, timers, "normals_tangents");
 }
 
 ClothGpuProfileStats ClothGpuSolver::profileStats() const {
@@ -2892,21 +2870,15 @@ ClothGpuProfileStats ClothGpuSolver::profileStats() const {
 
     // 1. tick_setup
     addPass("tick_setup", 1u, 1u, 0u, P * (80u + 16u + 16u), P * 64u);
-    // 2. predict (substeps)
-    addPass("predict", sub, sub, 0u,
-            sub * (P * (80u + 48u + 16u + 16u + 8u) + totalVertIncidentTris_ * (4u + 48u + 48u)),
+    // 2+3. Fused predict + pre_collide (substeps)
+    const uint64_t preColCap = (config_.preStrainCollide && capsuleCount_ > 0u) ? capBytesWG : 0u;
+    addPass("predict_precol", sub, sub, 0u,
+            sub * (P * (80u + 48u + 16u + 16u + 8u) + totalVertIncidentTris_ * (4u + 48u + 48u) + preColCap),
             sub * (P * 16u));
-    // 3. pre_collide
-    if (config_.preStrainCollide && capsuleCount_ > 0u) {
-        addPass("pre_collide", sub, sub, 0u,
-                sub * (P * (80u + 16u + 16u + 32u) + capBytesWG),
-                sub * (F * 16u));
-    }
-    // 4a. pd_tri + pd_rhs
+    // 4a. Fused pd_tri + pd_rhs (inline local triangle projection inside CSR gather)
     if (config_.enableGlobalMembrane && pdNumLevels_ > 0u && F > 0u && T > 0u) {
-        addPass("pd_tri", sub, sub, 0u, sub * (T * (48u + 48u)), sub * (T * 32u));
-        addPass("pd_rhs", sub, sub, 0u,
-                sub * (F * (4u + 8u) + freeVertIncidentTris_ * (4u + 48u + 32u)),
+        addPass("pd_tri_rhs", sub, sub, 0u,
+                sub * (F * (4u + 8u) + freeVertIncidentTris_ * (4u + 48u + 48u)),
                 sub * (F * 16u));
         // 4b. pd_factor (Opt 1: coalesced lower-tri col-major Q read once + SMEM gsWork, col-major T + SMEM gsNbr)
         uint32_t pdDisp = 0u;
@@ -2972,22 +2944,21 @@ ClothGpuProfileStats ClothGpuSolver::profileStats() const {
         const uint64_t pxW = lParts * 16u + uint64_t(proxyCount_) * 4u;
         addPass("proxy_layers", sub * lDisp, sub * lDisp, 0u, sub * pxR, sub * pxW);
     }
-    // 8. post_collide
-    addPass("post_collide", sub, sub, 0u,
+    // 8+9. Fused post_collide + integrate
+    addPass("postcol_integ", sub, sub, 0u,
             sub * (P * (80u + 16u + 16u + 48u) + capBytesWG),
-            sub * (F * 16u));
-    // 9. integrate
-    addPass("integrate", sub, sub, 0u, sub * (P * (80u + 32u + 32u)), sub * (P * 32u));
-    // 10. transfer_pos + fill_fault + normals_tangents
+            sub * (F * 16u + P * 32u));
+    // 10. transfer_pos + normals_tangents (faultBuf[3]=0 fused into normals_tangents when renderTriCount_ > 0)
     if (B > 0u && !asset_.renderRanges.empty()) {
         addPass("transfer_pos", 1u, 1u, 0u,
                 B * (4u + 48u + 48u + 240u + 144u + 64u),
                 B * (16u + 64u));
-        addPass("fault_fill", 0u, 0u, 1u, 0u, 4u);
         if (renderTriCount_ > 0u) {
             addPass("normals_tangents", 1u, 1u, 0u,
                     B * (4u + 48u + 8u + 64u) + totalRenderVertTris_ * (4u + 12u + 192u),
-                    B * 64u);
+                    B * 64u + 4u);
+        } else {
+            addPass("fault_fill", 0u, 0u, 1u, 0u, 4u);
         }
     }
 

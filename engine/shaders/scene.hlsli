@@ -182,6 +182,15 @@ bool isHairKind(uint flags) {
     return kind == SurfaceKind::hair || kind == SurfaceKind::hairShort;
 }
 
+bool isClothProfile(int profile) {
+    return profile == Profile::cloth || profile == Profile::clothThin;
+}
+
+bool isClothKind(uint flags) {
+    uint kind = flags & MaterialFlag::kindMask;
+    return kind == SurfaceKind::cloth || kind == SurfaceKind::clothThin;
+}
+
 bool isScatterProfile(int profile) {
     return isSkinProfile(profile) || isEyeGlobeProfile(profile);
 }
@@ -274,6 +283,10 @@ Surface loadSurface(int2 pixel) {
         s.metallic = 0;
         s.reflectance = 0.04652057;
         s.transmission = 0;
+    } else if (isClothProfile(s.profile)) {
+        s.geoNormal = decodeOctUnorm(float2(base.a, s.reflectance));
+        s.metallic = 0;
+        s.reflectance = 0.0192;
     }
 #endif
     return s;

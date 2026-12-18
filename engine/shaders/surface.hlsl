@@ -176,6 +176,11 @@ GBuffer shade(Varyings v, bool front, bool masked) {
         o.optics = float2(0.04652057, 0);
         o.motion.w = float(s.profile);
         o.glow = float4(encodeOct(s.hairTangent), s.hairVariance, saturate(s.glow.a));
+    } else if (isClothProfile(s.profile)) {
+        float2 octG = encodeOctUnorm(geoN);
+        o.base.a = octG.x;
+        o.optics = float2(octG.y, saturate(s.transmission));
+        o.motion.w = float(s.profile);
     }
 #endif
     return o;

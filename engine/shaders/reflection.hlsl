@@ -76,7 +76,7 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
     bool eyeGlobe = false;
 #ifdef TATARA_COOKED
     int profile = surfaceProfile(motionMap[pixel].w);
-    if (isHairProfile(profile)) {
+    if (isHairProfile(profile) || isClothProfile(profile)) {
         reflectionOut[pixel] = 0;
         return;
     }
@@ -101,7 +101,7 @@ void reflectionCS(uint3 id : SV_DispatchThreadID) {
         int otherProfile = surfaceProfile(motionMap[q].w);
         otherSkin = isSkinProfile(otherProfile);
         otherGlobe = isEyeGlobeProfile(otherProfile);
-        otherHair = isHairProfile(otherProfile);
+        otherHair = isHairProfile(otherProfile) || isClothProfile(otherProfile);
 #endif
         float otherR = otherSkin ? max(.26, other.w) : other.w;
         if (any(q != pixel) && !otherHair && otherSkin == skin && otherGlobe == eyeGlobe && otherR < .65 && abs(rTrace - otherR) < .06 &&

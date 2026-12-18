@@ -3,6 +3,47 @@
 #include "skin.hlsli"
 [[vk::binding(11)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> hdrOut;
 
+#ifdef TATARA_COOKED
+// Short-range thin-edge backlit translucency for closed two-sided garments (e.g. free
+// collar lapels and lower hem flaps) without lighting opaque cloth backed by skin/torso.
+float3 clothEdgeBacklight(float3 P, float3 Gp, float3 albedo) {
+    float3 L = frame.sun.xyz;
+    float muP = -dot(Gp, L);
+    if (muP <= 0.04) return 0;
+    RayDesc chord;
+    chord.Origin = P;
+    chord.Direction = L;
+    chord.TMin = 0.00018;
+    chord.TMax = 0.0075;
+    Hit hit = trace(chord, RAY_FLAG_NONE);
+    if (!hit.found || hit.distance < 0.0002) return 0;
+    Object obj = objects[hit.instance];
+    if (obj.range.w == 0xffffffffu) return 0;
+    uint first = obj.range.x + hit.primitive * 3u;
+    Vertex a = vertices[indices[first]];
+    if ((materials[a.material].flags & MaterialFlag::kindMask) != SurfaceKind::cloth) return 0;
+    Vertex b = vertices[indices[first + 1u]];
+    Vertex c = vertices[indices[first + 2u]];
+    float3 bw = float3(1 - hit.bary.x - hit.bary.y, hit.bary.x, hit.bary.y);
+    float3 nVert = a.normal * bw.x + b.normal * bw.y + c.normal * bw.z;
+    float4 dummyT = float4(1, 0, 0, 1);
+    transformBasis((float3x3)obj.transform, nVert, dummyT);
+    float3 Gq = safeNormalize(nVert, -Gp);
+    float muQ = dot(Gq, L);
+    if (muQ <= 0.05 || dot(Gp, Gq) > -0.35) return 0;
+    RayDesc ext;
+    ext.Origin = P;
+    ext.Direction = L;
+    ext.TMin = hit.distance + 0.00035 / max(0.1, muQ);
+    ext.TMax = rayLimit;
+    if (trace(ext, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).found) return 0;
+    float thickFade = exp(-hit.distance / 0.0045) * (1.0 - smoothstep(0.0055, 0.0075, hit.distance));
+    float gate = smoothstep(0.04, 0.22, muP) * smoothstep(0.35, 0.75, -dot(Gp, Gq));
+    float3 transColor = albedo * float3(1.0, 0.96, 0.90);
+    return frame.sunTint.rgb * frame.sun.w * transColor * (0.26 * thickFade * gate * muQ / PI);
+}
+#endif
+
 [numthreads(8, 8, 1)]
 void lightingCS(uint3 id : SV_DispatchThreadID) {
     int2 pixel = id.xy;
@@ -57,7 +98,11 @@ void lightingCS(uint3 id : SV_DispatchThreadID) {
     }
     float3 color = illuminate(s, p, v, filteredSun(pixel), indirect, pixel);
 #ifdef TATARA_COOKED
-    if (!isHairProfile(s.profile))
+    [branch] if (s.profile == Profile::cloth && frame.sun.w > 0 &&
+                 (frame.controls.y & Effect::shadows) != 0 && dot(s.geoNormal, frame.sun.xyz) < -0.04) {
+        color += clothEdgeBacklight(p, s.geoNormal, s.albedo);
+    }
+    if (!isHairProfile(s.profile) && !isClothProfile(s.profile))
 #endif
     {
         float3 reflected = filteredReflection(pixel, normalMap[pixel]);

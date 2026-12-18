@@ -1,4 +1,6 @@
 #include "cloth_sim.hpp"
+#include "buffer.hpp"
+#include "gpu.hpp"
 #include <tatara/application.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <algorithm>
@@ -2139,9 +2141,25 @@ void ClothCpuSolver::transfer(const ClothCpuTransferTarget& target) {
 // ClothGpuSolver (Production Vulkan 1.3 Compute Solver)
 // ============================================================================
 
+struct ClothGpuSolver::Buffers {
+    Buffer partBuf_, triBuf_, triNbrBuf_, vertSpanBuf_, vertTriBuf_;
+    Buffer hingeBuf_, bindBuf_, bindRangeBuf_;
+    Buffer renderIdxBuf_, renderVertSpanBuf_, renderVertTriBuf_;
+    Buffer proxyBuf_, proxyStateBuf_, proxySpanBuf_, layerListBuf_;
+    Buffer posCurrBuf_, posPredBuf_, posPrevTickBuf_, velBuf_;
+    Buffer skinStartBuf_, skinEndBuf_, skinNormBuf_, faultBuf_;
+    Buffer pdMetaBuf_, pdCoeffBuf_, fusedDataBuf_;
+    Buffer pdTriForceBuf_, pdWorkABuf_, pdWorkBBuf_, pdOutBuf_;
+
+    Buffer simParamsBuf_, xferParamsBuf_;
+    Buffer startJointsBuf_, endJointsBuf_, capsuleBuf_, rangeTargetBuf_;
+    Buffer poisonScratchBuf_;
+    Buffer dummyTargetBuf_;
+};
+
 ClothGpuSolver::ClothGpuSolver(Gpu& gpu, const ClothAsset& asset,
                                std::span<const uint32_t> renderTriangles, ClothSimConfig config)
-    : gpu_(gpu), asset_(asset), config_(config) {
+    : gpu_(gpu), asset_(asset), config_(config), buf_(std::make_unique<Buffers>()) {
     if (asset_.particles.empty()) throw std::invalid_argument("ClothGpuSolver requires non-empty ClothAsset");
     buildTopologyAndUpload(renderTriangles);
     createPipelines();
@@ -2209,35 +2227,36 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
         totalGpuBytes_ += static_cast<size_t>(buf.bytes);
     };
 
+    auto& b = *buf_;
     constexpr VkBufferUsageFlags kSB = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    uploadOrDummy(partBuf_, asset_.particles, kSB);
-    uploadOrDummy(triBuf_, asset_.triangles, kSB);
-    uploadOrDummy(triNbrBuf_, topo.triNeighbors, kSB);
-    uploadOrDummy(vertSpanBuf_, topo.vertTriSpan, kSB);
-    uploadOrDummy(vertTriBuf_, topo.vertIncidentTris, kSB);
-    uploadOrDummy(hingeBuf_, asset_.hinges, kSB);
-    uploadOrDummy(bindBuf_, asset_.renderBindings, kSB);
+    uploadOrDummy(b.partBuf_, asset_.particles, kSB);
+    uploadOrDummy(b.triBuf_, asset_.triangles, kSB);
+    uploadOrDummy(b.triNbrBuf_, topo.triNeighbors, kSB);
+    uploadOrDummy(b.vertSpanBuf_, topo.vertTriSpan, kSB);
+    uploadOrDummy(b.vertTriBuf_, topo.vertIncidentTris, kSB);
+    uploadOrDummy(b.hingeBuf_, asset_.hinges, kSB);
+    uploadOrDummy(b.bindBuf_, asset_.renderBindings, kSB);
     // Transfer shaders look up owning ClothSubmeshRange directly in rangeTargets (<= 4 ranges) -> zero bindRangeBuf VRAM.
-    bindRangeBuf_.create(gpu_, sizeof(uint32_t), kSB);
-    totalGpuBytes_ += static_cast<size_t>(bindRangeBuf_.bytes);
+    b.bindRangeBuf_.create(gpu_, sizeof(uint32_t), kSB);
+    totalGpuBytes_ += static_cast<size_t>(b.bindRangeBuf_.bytes);
 
     std::vector<uint32_t> rIdx(renderTriangles.begin(), renderTriangles.end());
-    uploadOrDummy(renderIdxBuf_, rIdx, kSB);
-    uploadOrDummy(renderVertSpanBuf_, topo.renderVertTriSpan, kSB);
-    uploadOrDummy(renderVertTriBuf_, topo.renderVertTris, kSB);
+    uploadOrDummy(b.renderIdxBuf_, rIdx, kSB);
+    uploadOrDummy(b.renderVertSpanBuf_, topo.renderVertTriSpan, kSB);
+    uploadOrDummy(b.renderVertTriBuf_, topo.renderVertTris, kSB);
 
-    uploadOrDummy(proxyBuf_, topo.sortedProxies, kSB);
+    uploadOrDummy(b.proxyBuf_, topo.sortedProxies, kSB);
     std::vector<uint32_t> initProxyTri(std::max<size_t>(1u, topo.sortedProxies.size()), 0u);
     for (size_t i = 0; i < topo.sortedProxies.size(); ++i) initProxyTri[i] = topo.sortedProxies[i].targetTriangle;
-    proxyStateBuf_.upload(gpu_, std::as_bytes(std::span(initProxyTri)), kSB);
-    totalGpuBytes_ += static_cast<size_t>(proxyStateBuf_.bytes);
-    uploadOrDummy(proxySpanBuf_, topo.particleProxySpan, kSB);
+    b.proxyStateBuf_.upload(gpu_, std::as_bytes(std::span(initProxyTri)), kSB);
+    totalGpuBytes_ += static_cast<size_t>(b.proxyStateBuf_.bytes);
+    uploadOrDummy(b.proxySpanBuf_, topo.particleProxySpan, kSB);
 
     std::vector<uint32_t> layerList;
     layerList.reserve(layer1Count_ + layer2Count_);
     layerList.insert(layerList.end(), topo.layerProxyParticles[1].begin(), topo.layerProxyParticles[1].end());
     layerList.insert(layerList.end(), topo.layerProxyParticles[2].begin(), topo.layerProxyParticles[2].end());
-    uploadOrDummy(layerListBuf_, layerList, kSB);
+    uploadOrDummy(b.layerListBuf_, layerList, kSB);
 
     // Dynamic simulation state buffers (initialized to rest pose).
     std::vector<glm::vec4> initPos(particleCount_), initVel(particleCount_, glm::vec4(0.f)), initNrm(particleCount_);
@@ -2245,19 +2264,19 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
         initPos[i] = glm::vec4(asset_.particles[i].restPosition, asset_.particles[i].invMass);
         initNrm[i] = glm::vec4(asset_.particles[i].restNormal, 0.f);
     }
-    posCurrBuf_.upload(gpu_, std::as_bytes(std::span(initPos)),
-                       kSB | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    posPredBuf_.upload(gpu_, std::as_bytes(std::span(initPos)), kSB);
-    posPrevTickBuf_.upload(gpu_, std::as_bytes(std::span(initPos)), kSB);
-    velBuf_.upload(gpu_, std::as_bytes(std::span(initVel)), kSB);
-    skinStartBuf_.upload(gpu_, std::as_bytes(std::span(initPos)), kSB);
-    skinEndBuf_.upload(gpu_, std::as_bytes(std::span(initPos)), kSB);
-    skinNormBuf_.upload(gpu_, std::as_bytes(std::span(initNrm)), kSB);
+    b.posCurrBuf_.upload(gpu_, std::as_bytes(std::span(initPos)),
+                         kSB | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    b.posPredBuf_.upload(gpu_, std::as_bytes(std::span(initPos)), kSB);
+    b.posPrevTickBuf_.upload(gpu_, std::as_bytes(std::span(initPos)), kSB);
+    b.velBuf_.upload(gpu_, std::as_bytes(std::span(initVel)), kSB);
+    b.skinStartBuf_.upload(gpu_, std::as_bytes(std::span(initPos)), kSB);
+    b.skinEndBuf_.upload(gpu_, std::as_bytes(std::span(initPos)), kSB);
+    b.skinNormBuf_.upload(gpu_, std::as_bytes(std::span(initNrm)), kSB);
     std::array<uint32_t, 4> initFault{0u, 0u, 0u, 1u};
-    faultBuf_.upload(gpu_, std::as_bytes(std::span(initFault)),
-                     kSB | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    totalGpuBytes_ += static_cast<size_t>(posCurrBuf_.bytes + posPredBuf_.bytes + posPrevTickBuf_.bytes + velBuf_.bytes
-                                        + skinStartBuf_.bytes + skinEndBuf_.bytes + skinNormBuf_.bytes + faultBuf_.bytes);
+    b.faultBuf_.upload(gpu_, std::as_bytes(std::span(initFault)),
+                       kSB | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    totalGpuBytes_ += static_cast<size_t>(b.posCurrBuf_.bytes + b.posPredBuf_.bytes + b.posPrevTickBuf_.bytes + b.velBuf_.bytes
+                                        + b.skinStartBuf_.bytes + b.skinEndBuf_.bytes + b.skinNormBuf_.bytes + b.faultBuf_.bytes);
 
     // Prefactored 3-level BFS-separator block-elimination global PD factor (FP64->FP32) + lossless fused suffix groups.
     const float nomH = (1.f / 60.f) / static_cast<float>(std::max(1u, config_.substeps));
@@ -2267,8 +2286,8 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
     pdLevelFwdGroups_ = std::move(pdFactor.levelFwdGroups);
     pdLevelBackGroups_ = std::move(pdFactor.levelBackGroups);
     pdLevelStats_ = std::move(pdFactor.levelStats);
-    uploadOrDummy(pdMetaBuf_, pdFactor.meta, kSB);
-    uploadOrDummy(pdCoeffBuf_, pdFactor.coeff, kSB);
+    uploadOrDummy(b.pdMetaBuf_, pdFactor.meta, kSB);
+    uploadOrDummy(b.pdCoeffBuf_, pdFactor.coeff, kSB);
 
     std::vector<uint32_t> fusedData;
     auto triFused = appendFusedSuffix(
@@ -2292,28 +2311,28 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
     hingeFusedGroupCount_ = hingeFused.groupCount;
     hingeFusedHeaderOff_ = hingeFused.headerOffset;
     hingeFusedVertSum_ = hingeFused.totalGroupVerts;
-    uploadOrDummy(fusedDataBuf_, fusedData, kSB);
+    uploadOrDummy(b.fusedDataBuf_, fusedData, kSB);
 
     const size_t pdFreeElems = std::max<size_t>(1u, freeCount_);
-    pdTriForceBuf_.create(gpu_, sizeof(glm::vec4), kSB); // Inline pd_tri in clothPdRhsCS eliminates full triangle force buffer
-    pdWorkABuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
-    pdWorkBBuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
-    pdOutBuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
-    totalGpuBytes_ += static_cast<size_t>(pdTriForceBuf_.bytes + pdWorkABuf_.bytes + pdWorkBBuf_.bytes + pdOutBuf_.bytes);
+    b.pdTriForceBuf_.create(gpu_, sizeof(glm::vec4), kSB); // Inline pd_tri in clothPdRhsCS eliminates full triangle force buffer
+    b.pdWorkABuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
+    b.pdWorkBBuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
+    b.pdOutBuf_.create(gpu_, pdFreeElems * sizeof(glm::vec4), kSB);
+    totalGpuBytes_ += static_cast<size_t>(b.pdTriForceBuf_.bytes + b.pdWorkABuf_.bytes + b.pdWorkBBuf_.bytes + b.pdOutBuf_.bytes);
 
     // Host-visible upload ring buffers for per-tick and per-frame parameters.
-    simParamsBuf_.create(gpu_, sizeof(ClothSimParamsGpu) * kRingSlots, kSB, Memory::upload);
-    xferParamsBuf_.create(gpu_, sizeof(ClothXferParamsGpu), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
-    startJointsBuf_.create(gpu_, sizeof(glm::mat4) * kMaxJointsPerSlot * kRingSlots, kSB, Memory::upload);
-    endJointsBuf_.create(gpu_, sizeof(glm::mat4) * kMaxJointsPerSlot * kRingSlots, kSB, Memory::upload);
-    capsuleBuf_.create(gpu_, sizeof(WorldCapsule) * kMaxCapsulesPerSlot * kRingSlots, kSB, Memory::upload);
+    b.simParamsBuf_.create(gpu_, sizeof(ClothSimParamsGpu) * kRingSlots, kSB, Memory::upload);
+    b.xferParamsBuf_.create(gpu_, sizeof(ClothXferParamsGpu), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
+    b.startJointsBuf_.create(gpu_, sizeof(glm::mat4) * kMaxJointsPerSlot * kRingSlots, kSB, Memory::upload);
+    b.endJointsBuf_.create(gpu_, sizeof(glm::mat4) * kMaxJointsPerSlot * kRingSlots, kSB, Memory::upload);
+    b.capsuleBuf_.create(gpu_, sizeof(WorldCapsule) * kMaxCapsulesPerSlot * kRingSlots, kSB, Memory::upload);
     const size_t rangeSlots = std::max<size_t>(1u, asset_.renderRanges.size());
-    rangeTargetBuf_.create(gpu_, sizeof(ClothRangeTargetGpu) * rangeSlots, kSB, Memory::upload);
-    poisonScratchBuf_.create(gpu_, sizeof(glm::vec4), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
-    dummyTargetBuf_.create(gpu_, sizeof(Vertex), kSB);
-    totalGpuBytes_ += static_cast<size_t>(simParamsBuf_.bytes + xferParamsBuf_.bytes + startJointsBuf_.bytes
-                                        + endJointsBuf_.bytes + capsuleBuf_.bytes + rangeTargetBuf_.bytes
-                                        + poisonScratchBuf_.bytes + dummyTargetBuf_.bytes);
+    b.rangeTargetBuf_.create(gpu_, sizeof(ClothRangeTargetGpu) * rangeSlots, kSB, Memory::upload);
+    b.poisonScratchBuf_.create(gpu_, sizeof(glm::vec4), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    b.dummyTargetBuf_.create(gpu_, sizeof(Vertex), kSB);
+    totalGpuBytes_ += static_cast<size_t>(b.simParamsBuf_.bytes + b.xferParamsBuf_.bytes + b.startJointsBuf_.bytes
+                                        + b.endJointsBuf_.bytes + b.capsuleBuf_.bytes + b.rangeTargetBuf_.bytes
+                                        + b.poisonScratchBuf_.bytes + b.dummyTargetBuf_.bytes);
 }
 
 void ClothGpuSolver::createPipelines() {
@@ -2351,13 +2370,14 @@ void ClothGpuSolver::createPipelines() {
     dsetSim_ = sets[0];
     dsetXfer_ = sets[1];
 
+    const auto& b = *buf_;
     const std::array<const Buffer*, kNumBindings> bufs{
-        &simParamsBuf_, &xferParamsBuf_, &partBuf_, &triBuf_, &triNbrBuf_, &vertSpanBuf_, &vertTriBuf_,
-        &hingeBuf_, &bindBuf_, &bindRangeBuf_, &renderIdxBuf_, &renderVertSpanBuf_, &renderVertTriBuf_,
-        &proxyBuf_, &proxyStateBuf_, &proxySpanBuf_, &layerListBuf_, &startJointsBuf_, &endJointsBuf_,
-        &capsuleBuf_, &rangeTargetBuf_, &posCurrBuf_, &posPredBuf_, &posPrevTickBuf_, &velBuf_,
-        &skinStartBuf_, &skinEndBuf_, &skinNormBuf_, &faultBuf_, &dummyTargetBuf_, &dummyTargetBuf_,
-        &pdMetaBuf_, &pdCoeffBuf_, &fusedDataBuf_, &pdTriForceBuf_, &pdWorkABuf_, &pdWorkBBuf_, &pdOutBuf_,
+        &b.simParamsBuf_, &b.xferParamsBuf_, &b.partBuf_, &b.triBuf_, &b.triNbrBuf_, &b.vertSpanBuf_, &b.vertTriBuf_,
+        &b.hingeBuf_, &b.bindBuf_, &b.bindRangeBuf_, &b.renderIdxBuf_, &b.renderVertSpanBuf_, &b.renderVertTriBuf_,
+        &b.proxyBuf_, &b.proxyStateBuf_, &b.proxySpanBuf_, &b.layerListBuf_, &b.startJointsBuf_, &b.endJointsBuf_,
+        &b.capsuleBuf_, &b.rangeTargetBuf_, &b.posCurrBuf_, &b.posPredBuf_, &b.posPrevTickBuf_, &b.velBuf_,
+        &b.skinStartBuf_, &b.skinEndBuf_, &b.skinNormBuf_, &b.faultBuf_, &b.dummyTargetBuf_, &b.dummyTargetBuf_,
+        &b.pdMetaBuf_, &b.pdCoeffBuf_, &b.fusedDataBuf_, &b.pdTriForceBuf_, &b.pdWorkABuf_, &b.pdWorkBBuf_, &b.pdOutBuf_,
     };
     auto writeAll = [&](VkDescriptorSet targetSet) {
         std::array<VkDescriptorBufferInfo, kNumBindings> infos{};
@@ -2426,15 +2446,16 @@ void ClothGpuSolver::recordReset(VkCommandBuffer cmd, const SimPose& pose) {
     for (uint32_t j = 0; j < avail && j < kMaxJointsPerSlot; ++j) {
         worldJoints[j] = pose.root * pose.skinJoints[pose.firstJoint + j];
     }
+    auto& b = *buf_;
     const size_t jOff = static_cast<size_t>(slot) * kMaxJointsPerSlot * sizeof(glm::mat4);
-    startJointsBuf_.write(worldJoints.data(), worldJoints.size() * sizeof(glm::mat4), jOff);
-    endJointsBuf_.write(worldJoints.data(), worldJoints.size() * sizeof(glm::mat4), jOff);
+    b.startJointsBuf_.write(worldJoints.data(), worldJoints.size() * sizeof(glm::mat4), jOff);
+    b.endJointsBuf_.write(worldJoints.data(), worldJoints.size() * sizeof(glm::mat4), jOff);
 
     if (!asset_.colliders.empty()) {
         evaluateColliders(asset_.colliders, pose.skinJoints, pose.root, worldCapsules_, true, pose.firstJoint);
         const uint32_t cCount = std::min<uint32_t>(capsuleCount_, kMaxCapsulesPerSlot);
-        capsuleBuf_.write(worldCapsules_.data(), cCount * sizeof(WorldCapsule),
-                          static_cast<size_t>(slot) * kMaxCapsulesPerSlot * sizeof(WorldCapsule));
+        b.capsuleBuf_.write(worldCapsules_.data(), cCount * sizeof(WorldCapsule),
+                            static_cast<size_t>(slot) * kMaxCapsulesPerSlot * sizeof(WorldCapsule));
     }
 
     ClothSimParamsGpu sp{};
@@ -2450,7 +2471,7 @@ void ClothGpuSolver::recordReset(VkCommandBuffer cmd, const SimPose& pose) {
     sp.jointCount = jCount;
     sp.substeps = std::max(1u, config_.substeps);
     sp.flags = kSimFlagForceReset | (config_.enableLayering ? kSimFlagLayering : 0u);
-    simParamsBuf_.write(&sp, sizeof(sp), static_cast<size_t>(slot) * sizeof(ClothSimParamsGpu));
+    b.simParamsBuf_.write(&sp, sizeof(sp), static_cast<size_t>(slot) * sizeof(ClothSimParamsGpu));
 
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout_, 0u, 1u, &dsetSim_, 0u, nullptr);
     ClothPushGpu push{0u, particleCount_, 0u, slot};
@@ -2486,15 +2507,16 @@ void ClothGpuSolver::prepareTick(float dt, const SimPose& start, const SimPose& 
                   static_cast<size_t>(slot) * kMaxJointsPerSlot * sizeof(glm::mat4));
         return jCount;
     };
-    const uint32_t jCountStart = uploadJoints(start, startJointsBuf_);
-    const uint32_t jCountEnd = uploadJoints(end, endJointsBuf_);
+    auto& b = *buf_;
+    const uint32_t jCountStart = uploadJoints(start, b.startJointsBuf_);
+    const uint32_t jCountEnd = uploadJoints(end, b.endJointsBuf_);
 
     if (!asset_.colliders.empty()) {
         evaluateColliders(asset_.colliders, start.skinJoints, start.root, worldCapsules_, true, start.firstJoint);
         evaluateColliders(asset_.colliders, end.skinJoints, end.root, worldCapsules_, false, end.firstJoint);
         const uint32_t cCount = std::min<uint32_t>(capsuleCount_, kMaxCapsulesPerSlot);
-        capsuleBuf_.write(worldCapsules_.data(), cCount * sizeof(WorldCapsule),
-                          static_cast<size_t>(slot) * kMaxCapsulesPerSlot * sizeof(WorldCapsule));
+        b.capsuleBuf_.write(worldCapsules_.data(), cCount * sizeof(WorldCapsule),
+                            static_cast<size_t>(slot) * kMaxCapsulesPerSlot * sizeof(WorldCapsule));
     }
 
     const uint32_t substeps = std::max(1u, config_.substeps);
@@ -2534,7 +2556,7 @@ void ClothGpuSolver::prepareTick(float dt, const SimPose& start, const SimPose& 
     sp.flags = (config_.sweptCollision ? kSimFlagSwept : 0u)
              | (config_.enableLayering ? kSimFlagLayering : 0u)
              | (resetPending_ ? kSimFlagForceReset : 0u);
-    simParamsBuf_.write(&sp, sizeof(sp), static_cast<size_t>(slot) * sizeof(ClothSimParamsGpu));
+    b.simParamsBuf_.write(&sp, sizeof(sp), static_cast<size_t>(slot) * sizeof(ClothSimParamsGpu));
     resetPending_ = false;
 }
 
@@ -2760,7 +2782,8 @@ void ClothGpuSolver::recordTransfer(VkCommandBuffer cmd, const ClothGpuTransferT
             gpuRanges[r].prevPosOffset = target.ranges[r].prevPosOffset;
         }
     }
-    rangeTargetBuf_.write(gpuRanges.data(), gpuRanges.size() * sizeof(ClothRangeTargetGpu));
+    auto& b = *buf_;
+    b.rangeTargetBuf_.write(gpuRanges.data(), gpuRanges.size() * sizeof(ClothRangeTargetGpu));
 
     ClothXferParamsGpu xp{};
     xp.invDisplayRoot = glm::inverse(target.displayRoot);
@@ -2770,7 +2793,7 @@ void ClothGpuSolver::recordTransfer(VkCommandBuffer cmd, const ClothGpuTransferT
     xp.rangeCount = rangeCount;
     xp.historyValid = target.historyValid ? 1u : 0u;
     xp.flags = renderTriCount_ > 0u ? kXferFlagHasRenderTris : 0u;
-    xferParamsBuf_.write(&xp, sizeof(xp));
+    b.xferParamsBuf_.write(&xp, sizeof(xp));
 
     const uint32_t bGroups = (bindingCount_ + 63u) / 64u;
     const uint32_t baseQ = 2u + std::max(1u, config_.substeps) * 9u;
@@ -2806,7 +2829,7 @@ void ClothGpuSolver::recordTransfer(VkCommandBuffer cmd, const ClothGpuTransferT
                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
         writeTimer(cmd, timers, baseQ + 1u);
         writeDispatchTimer(cmd, timers, "transfer_pos");
-        vkCmdFillBuffer(cmd, faultBuf_.handle, 12u, 4u, 0u);
+        vkCmdFillBuffer(cmd, b.faultBuf_.handle, 12u, 4u, 0u);
         writeDispatchTimer(cmd, timers, "fill_fault", VK_PIPELINE_STAGE_2_TRANSFER_BIT);
         computeBarrier(cmd,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -2845,9 +2868,10 @@ ClothGpuProfileStats ClothGpuSolver::profileStats() const {
     st.hingeColors = numHingeColors;
     st.hingeSplitColor = hngSplit;
     st.hingeFusedGroups = hingeFusedGroupCount_;
-    st.pdMetaBytes = static_cast<size_t>(pdMetaBuf_.bytes);
-    st.pdCoeffBytes = static_cast<size_t>(pdCoeffBuf_.bytes);
-    st.fusedDataBytes = static_cast<size_t>(fusedDataBuf_.bytes);
+    const auto& b = *buf_;
+    st.pdMetaBytes = static_cast<size_t>(b.pdMetaBuf_.bytes);
+    st.pdCoeffBytes = static_cast<size_t>(b.pdCoeffBuf_.bytes);
+    st.fusedDataBytes = static_cast<size_t>(b.fusedDataBuf_.bytes);
     st.totalGpuBytes = totalGpuBytes_;
     st.pdLevels = pdLevelStats_;
 
@@ -2967,33 +2991,35 @@ ClothGpuProfileStats ClothGpuSolver::profileStats() const {
                        + asset_.renderRanges.size() * sizeof(ClothRangeTargetGpu)
                        + sizeof(ClothXferParamsGpu);
     st.uniqueSubstepFootprintBytes = static_cast<uint64_t>(
-        partBuf_.bytes + triBuf_.bytes + triNbrBuf_.bytes + vertSpanBuf_.bytes + vertTriBuf_.bytes
-        + hingeBuf_.bytes + proxyBuf_.bytes + proxyStateBuf_.bytes + proxySpanBuf_.bytes + layerListBuf_.bytes
-        + posCurrBuf_.bytes + posPredBuf_.bytes + velBuf_.bytes + skinStartBuf_.bytes + skinEndBuf_.bytes
-        + skinNormBuf_.bytes + pdMetaBuf_.bytes + pdCoeffBuf_.bytes + fusedDataBuf_.bytes
-        + pdTriForceBuf_.bytes + pdWorkABuf_.bytes + pdWorkBBuf_.bytes + pdOutBuf_.bytes);
+        b.partBuf_.bytes + b.triBuf_.bytes + b.triNbrBuf_.bytes + b.vertSpanBuf_.bytes + b.vertTriBuf_.bytes
+        + b.hingeBuf_.bytes + b.proxyBuf_.bytes + b.proxyStateBuf_.bytes + b.proxySpanBuf_.bytes + b.layerListBuf_.bytes
+        + b.posCurrBuf_.bytes + b.posPredBuf_.bytes + b.velBuf_.bytes + b.skinStartBuf_.bytes + b.skinEndBuf_.bytes
+        + b.skinNormBuf_.bytes + b.pdMetaBuf_.bytes + b.pdCoeffBuf_.bytes + b.fusedDataBuf_.bytes
+        + b.pdTriForceBuf_.bytes + b.pdWorkABuf_.bytes + b.pdWorkBBuf_.bytes + b.pdOutBuf_.bytes);
     return st;
 }
 
 void ClothGpuSolver::recordReadbackPositions(VkCommandBuffer cmd, const Buffer& dstBuffer) const {
-    const VkDeviceSize copyBytes = std::min(posCurrBuf_.bytes, dstBuffer.bytes);
+    const auto& b = *buf_;
+    const VkDeviceSize copyBytes = std::min(b.posCurrBuf_.bytes, dstBuffer.bytes);
     computeBarrier(cmd,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     VkBufferCopy region{0u, 0u, copyBytes};
-    vkCmdCopyBuffer(cmd, posCurrBuf_.handle, dstBuffer.handle, 1u, &region);
+    vkCmdCopyBuffer(cmd, b.posCurrBuf_.handle, dstBuffer.handle, 1u, &region);
 }
 
 void ClothGpuSolver::recordPoisonParticle(VkCommandBuffer cmd, uint32_t index, glm::vec3 badPosition) {
     if (index >= particleCount_) return;
+    auto& b = *buf_;
     const glm::vec4 val(badPosition, asset_.particles[index].invMass);
-    poisonScratchBuf_.write(&val, sizeof(val));
+    b.poisonScratchBuf_.write(&val, sizeof(val));
     computeBarrier(cmd,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     VkBufferCopy region{0u, static_cast<VkDeviceSize>(index) * sizeof(glm::vec4), sizeof(glm::vec4)};
-    vkCmdCopyBuffer(cmd, poisonScratchBuf_.handle, posCurrBuf_.handle, 1u, &region);
+    vkCmdCopyBuffer(cmd, b.poisonScratchBuf_.handle, b.posCurrBuf_.handle, 1u, &region);
     computeBarrier(cmd,
                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -3001,13 +3027,14 @@ void ClothGpuSolver::recordPoisonParticle(VkCommandBuffer cmd, uint32_t index, g
 }
 
 void ClothGpuSolver::recordReadbackFaultState(VkCommandBuffer cmd, const Buffer& dstUint4Buffer) const {
+    const auto& b = *buf_;
     const VkDeviceSize copyBytes = std::min<VkDeviceSize>(16u, dstUint4Buffer.bytes);
     computeBarrier(cmd,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     VkBufferCopy region{0u, 0u, copyBytes};
-    vkCmdCopyBuffer(cmd, faultBuf_.handle, dstUint4Buffer.handle, 1u, &region);
+    vkCmdCopyBuffer(cmd, b.faultBuf_.handle, dstUint4Buffer.handle, 1u, &region);
 }
 
 } // namespace tatara

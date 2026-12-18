@@ -1,14 +1,33 @@
 #pragma once
-#include "buffer.hpp"
-#include "gpu.hpp"
 #include <tatara/scene.hpp>
 #include <tatara/sim.hpp>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
+struct VkCommandBuffer_T;
+using VkCommandBuffer = VkCommandBuffer_T*;
+struct VkBuffer_T;
+using VkBuffer = VkBuffer_T*;
+struct VkQueryPool_T;
+using VkQueryPool = VkQueryPool_T*;
+struct VkDescriptorSetLayout_T;
+using VkDescriptorSetLayout = VkDescriptorSetLayout_T*;
+struct VkDescriptorPool_T;
+using VkDescriptorPool = VkDescriptorPool_T*;
+struct VkDescriptorSet_T;
+using VkDescriptorSet = VkDescriptorSet_T*;
+struct VkPipelineLayout_T;
+using VkPipelineLayout = VkPipelineLayout_T*;
+struct VkPipeline_T;
+using VkPipeline = VkPipeline_T*;
+using VkDeviceSize = uint64_t;
+
 namespace tatara {
+class Buffer;
+class Gpu;
 
 // Tuning and LOD controls for the prefactored global PD + one-sided extension-limited cloth solver (ADR 0015).
 struct ClothSimConfig {
@@ -333,21 +352,9 @@ private:
     std::vector<WorldCapsule> worldCapsules_;
     float quietSec_ = 0.f;
 
-    // Device buffers (static asset data + topology + prefactored global PD + fused color suffixes + dynamic state).
-    Buffer partBuf_, triBuf_, triNbrBuf_, vertSpanBuf_, vertTriBuf_;
-    Buffer hingeBuf_, bindBuf_, bindRangeBuf_;
-    Buffer renderIdxBuf_, renderVertSpanBuf_, renderVertTriBuf_;
-    Buffer proxyBuf_, proxyStateBuf_, proxySpanBuf_, layerListBuf_;
-    Buffer posCurrBuf_, posPredBuf_, posPrevTickBuf_, velBuf_;
-    Buffer skinStartBuf_, skinEndBuf_, skinNormBuf_, faultBuf_;
-    Buffer pdMetaBuf_, pdCoeffBuf_, fusedDataBuf_;
-    Buffer pdTriForceBuf_, pdWorkABuf_, pdWorkBBuf_, pdOutBuf_;
-
-    // Host-visible upload buffers updated per tick / per displayed frame.
-    Buffer simParamsBuf_, xferParamsBuf_;
-    Buffer startJointsBuf_, endJointsBuf_, capsuleBuf_, rangeTargetBuf_;
-    Buffer poisonScratchBuf_;
-    Buffer dummyTargetBuf_; // Valid placeholder bound until recordTransfer() provides caller buffers
+    // Device + host-visible buffers (opaque pimpl so cloth_sim.hpp stays VMA-free for CPU test targets).
+    struct Buffers;
+    std::unique_ptr<Buffers> buf_;
 
     VkBuffer boundVertices_{};
     VkDeviceSize boundVerticesBytes_{};

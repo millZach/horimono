@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include "daylight.hpp"
 
 namespace tatara {
@@ -25,6 +26,31 @@ struct FrameData {
     WindField wind;
 };
 static_assert(sizeof(WindField) == 64);
+
+struct ShadowStateData {
+    glm::vec4 previousSun;
+    glm::vec4 projInfo;
+    glm::vec4 prevSizeJitter;
+    glm::uvec4 flags;
+};
+
+struct ShadowCasterBoxData {
+    glm::vec4 minPos;
+    glm::vec4 maxPos;
+};
+
+constexpr uint32_t maxShadowDirtyBoxes = 128;
+static_assert(sizeof(ShadowStateData) == 64 && sizeof(ShadowCasterBoxData) == 32);
+
+void expandBox(const glm::mat4& transform, const glm::vec3& lo, const glm::vec3& hi,
+               glm::vec3& outLo, glm::vec3& outHi) {
+    for (int i = 0; i < 8; ++i) {
+        glm::vec3 corner{i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z};
+        glm::vec3 world = glm::vec3(transform * glm::vec4(corner, 1.f));
+        outLo = glm::min(outLo, world);
+        outHi = glm::max(outHi, world);
+    }
+}
 
 VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
     auto a = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -100,6 +126,17 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
         programs.image(Binding::textures, *world.textures[i], i);
     programs.sampler(Binding::sampler, world.sampler);
     shadowPass = programs.compute("shadowCS");
+    if (options_.referenceShadowSamples) {
+        shadowRefPass = programs.compute("shadowRefCS");
+    } else {
+        shadowState.create(gpu, sizeof(ShadowStateData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, Memory::upload);
+        shadowDirty.create(gpu, sizeof(ShadowCasterBoxData) * maxShadowDirtyBoxes,
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
+        programs.buffer(Binding::shadowState, shadowState);
+        programs.buffer(Binding::shadowDirty, shadowDirty);
+        shadowResolvePass = programs.compute("shadowResolveCS");
+        shadowFilterPass = programs.compute("shadowFilterCS");
+    }
     indirectPass = programs.compute("indirectCS");
     reconstructPass = programs.compute("reconstructCS");
     reflectionPass = programs.compute("reflectionCS");
@@ -136,6 +173,22 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         image = std::make_unique<Image>(gpu_);
         VkExtent2D half{(size.width + 1) / 2, (size.height + 1) / 2};
         image->create(half, half4, historyUsage);
+    }
+    if (!options_.referenceShadowSamples) {
+        VkImageUsageFlags shadowUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        if (options_.poisonFrame) shadowUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        for (auto& image : shadowHistory) {
+            image = std::make_unique<Image>(gpu_);
+            image->create(size, half4, shadowUsage);
+        }
+        for (auto& image : shadowGuide) {
+            image = std::make_unique<Image>(gpu_);
+            image->create(size, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+        }
+        graph->input("Previous shadow guide", Access::undefined);
+        graph->input("Previous shadow history", Access::undefined);
+        graph->input("Shadow state", Access::buffer);
+        graph->input("Shadow dirty", Access::buffer);
     }
     graph->input("History", Access::undefined);
     graph->input("Previous indirect", Access::undefined);
@@ -183,6 +236,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Optics", surfaceFormats[3]);
     graph->transient("Depth", depthFormat);
     graph->transient("Shadow", VK_FORMAT_R32_SFLOAT);
+    if (!options_.referenceShadowSamples) graph->transient("Shadow raw", VK_FORMAT_R32_UINT);
     graph->transient("Bounce", half4, 2);
     graph->transient("Reflection", half4);
     graph->transient("Mirror", VK_FORMAT_R32G32B32A32_UINT);
@@ -233,8 +287,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     if (world.hasClear) bloomUses.push_back({"Optics glint", Access::sample});
     graph->add("Bloom", std::move(bloomUses), [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
     std::vector<Use> temporalUses{{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
-        {"Indirect", Access::sample}, {"Reflection", Access::sample}, {"Mirror", Access::sample},
-        {"History", Access::sample}, {"Resolved", Access::storage}};
+        {"Shadow", Access::sample}, {"Indirect", Access::sample}, {"Reflection", Access::sample},
+        {"Mirror", Access::sample}, {"History", Access::sample}, {"Resolved", Access::storage}};
     if (world.hasClear) temporalUses.push_back({"Optics trans", Access::sample});
     graph->add("Temporal AA", std::move(temporalUses), [this](auto cmd) { dispatch(cmd, temporalPass); });
     // Candidate triangles in every ray pass can now read geometry, UVs and alpha.
@@ -286,12 +340,42 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
             {"Optics trans", Access::color}, {"Optics glint", Access::color}});
         graph->add("Clear eyes", std::move(clearUses), [this](auto cmd) { clearEyes(cmd); });
     }
-    auto shadowUses = rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}});
-    if (world.compressedBytes) {
-        shadowUses.push_back({"Motion", Access::sample});
-        shadowUses.push_back({"Base", Access::sample});
+    if (options_.referenceShadowSamples) {
+        graph->add("Sun shadows", rayInputs({{"Optics", Access::sample}, {"Shadow", Access::storage}}),
+            [this](auto cmd) {
+                const uint32_t total = options_.referenceShadowSamples;
+                constexpr uint32_t chunk = 256;
+                for (uint32_t first = 0; first < total; first += chunk) {
+                    if (first > 0) {
+                        auto barrier = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+                        barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                        barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                        barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                        auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+                        dep.memoryBarrierCount = 1;
+                        dep.pMemoryBarriers = &barrier;
+                        vkCmdPipelineBarrier2(cmd, &dep);
+                    }
+                    const uint32_t push[4]{total, options_.referenceShadowSeed, first, std::min(chunk, total - first)};
+                    vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(push), push);
+                    dispatch(cmd, shadowRefPass);
+                }
+            });
+    } else {
+        auto shadowUses = rayInputs({{"Optics", Access::sample}, {"Motion", Access::sample},
+            {"Shadow state", Access::buffer}, {"Shadow raw", Access::storage}, {"Shadow guide", Access::storage}});
+        if (world.compressedBytes) shadowUses.push_back({"Base", Access::sample});
+        graph->add("Sun shadows", std::move(shadowUses), [this](auto cmd) { dispatch(cmd, shadowPass); });
+        graph->add("Shadow resolve", {{"Camera", Access::buffer}, {"Shadow state", Access::buffer},
+            {"Shadow dirty", Access::buffer}, {"Motion", Access::sample}, {"Shadow raw", Access::sample},
+            {"Shadow guide", Access::sample}, {"Previous shadow guide", Access::sample},
+            {"Previous shadow history", Access::sample}, {"Shadow history", Access::storage}},
+            [this](auto cmd) { dispatch(cmd, shadowResolvePass); });
+        graph->add("Shadow filter", {{"Camera", Access::buffer}, {"Shadow state", Access::buffer},
+            {"Shadow guide", Access::sample}, {"Shadow history", Access::sample}, {"Shadow", Access::storage}},
+            [this](auto cmd) { dispatch(cmd, shadowFilterPass); });
     }
-    graph->add("Sun shadows", std::move(shadowUses), [this](auto cmd) { dispatch(cmd, shadowPass); });
     graph->add("Indirect", rayInputs({{"Sky", Access::buffer}, {"Motion", Access::sample},
         {"Previous indirect", Access::sample}, {"Bounce", Access::storage}}),
         [this](auto cmd) { dispatch(cmd, indirectPass, 2); });
@@ -316,6 +400,10 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     programs.image(Binding::depth, graph->image("Depth"));
     programs.image(Binding::shadowWrite, graph->image("Shadow"));
     programs.image(Binding::shadow, graph->image("Shadow"));
+    if (!options_.referenceShadowSamples) {
+        programs.image(Binding::shadowRawWrite, graph->image("Shadow raw"));
+        programs.image(Binding::shadowRaw, graph->image("Shadow raw"));
+    }
     programs.image(Binding::bounceWrite, graph->image("Bounce"));
     programs.image(Binding::bounce, graph->image("Bounce"));
     programs.image(Binding::reflectionWrite, graph->image("Reflection"));
@@ -440,6 +528,81 @@ void Renderer::parameters(const Camera& camera, float dt) {
         ++i;
     }
     frame.write(&data, sizeof(data));
+    if (!options_.referenceShadowSamples) {
+        ShadowStateData sdata{};
+        const float aspect = outW / outH;
+        const float projScale = 1.f / std::tan(.5f * glm::radians(camera.verticalFov));
+        const float sunDelta = frameNumber
+            ? 2.f * std::asin(std::min(1.f, .5f * glm::length(daylight.direction - previousSunDir))) : 0.f;
+        const bool sunMoved = frameNumber && (delta > 1e-6f || sunDelta > 1e-4f);
+        const bool scaleChanged = frameNumber &&
+            (previousRenderSize.width != size.width || previousRenderSize.height != size.height);
+        std::array<ShadowCasterBoxData, maxShadowDirtyBoxes> boxes{};
+        uint32_t boxCount = 0;
+        if (daylight.irradiance > 0.f) {
+            // Coalesce multi-range draws (e.g. solid + masked ranges of one tree or character)
+            // sharing a placement origin so every active moving/windy caster stays within budget.
+            std::array<glm::vec3, maxShadowDirtyBoxes> boxOrigins{};
+            std::array<uint8_t, maxShadowDirtyBoxes> boxKinds{};
+            for (const auto& draw : world.draws) {
+                const auto& range = world.ranges[draw.meshIndex()];
+                if (range.clear || !draw.indexCount) continue;
+                const bool skinned = range.skinned;
+                const bool windy = range.wind && scene_.wind.strength > 0.f;
+                const bool moved = draw.transform != draw.previous;
+                if (!skinned && !windy && !moved) continue;
+                glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
+                expandBox(draw.transform, range.minBounds, range.maxBounds, lo, hi);
+                expandBox(draw.previous, range.minBounds, range.maxBounds, lo, hi);
+                if (!std::isfinite(lo.x)) continue;
+                if (skinned) {
+                    // Conservative envelope for posed limb swing without per-joint rebuild.
+                    const float pad = 0.65f;
+                    lo -= glm::vec3(pad);
+                    hi += glm::vec3(pad);
+                } else if (windy) {
+                    // Conservative envelope for vertex wind displacement on foliage crowns and cloth.
+                    const float pad = 0.25f;
+                    lo -= glm::vec3(pad);
+                    hi += glm::vec3(pad);
+                }
+                const glm::vec3 origin = glm::vec3(draw.transform[3]);
+                const uint8_t kind = skinned ? 1u : (windy ? 2u : 3u);
+                uint32_t mergeIdx = UINT32_MAX;
+                if (skinned || windy) {
+                    for (uint32_t bi = 0; bi < boxCount; ++bi) {
+                        if (boxKinds[bi] == kind &&
+                            glm::dot(boxOrigins[bi] - origin, boxOrigins[bi] - origin) < 1e-6f) {
+                            mergeIdx = bi;
+                            break;
+                        }
+                    }
+                }
+                if (mergeIdx != UINT32_MAX) {
+                    const glm::vec3 mergedLo = glm::min(glm::vec3(boxes[mergeIdx].minPos), lo);
+                    const glm::vec3 mergedHi = glm::max(glm::vec3(boxes[mergeIdx].maxPos), hi);
+                    boxes[mergeIdx] = {{mergedLo, 0.5f * glm::length(mergedHi - mergedLo)}, {mergedHi, 0.f}};
+                } else if (boxCount < maxShadowDirtyBoxes) {
+                    boxOrigins[boxCount] = origin;
+                    boxKinds[boxCount] = kind;
+                    boxes[boxCount++] = {{lo, 0.5f * glm::length(hi - lo)}, {hi, 0.f}};
+                }
+            }
+        }
+        sdata.previousSun = {frameNumber ? previousSunDir : daylight.direction, sunDelta};
+        sdata.projInfo = {0.5f * w * projScale / aspect, 0.5f * h * projScale, std::tan(daylight.radius), 0.f};
+        sdata.prevSizeJitter = {
+            static_cast<float>(frameNumber ? previousRenderSize.width : size.width),
+            static_cast<float>(frameNumber ? previousRenderSize.height : size.height),
+            previousJitterPx.x, previousJitterPx.y
+        };
+        sdata.flags = {boxCount, sunMoved ? 1u : 0u, scaleChanged ? 1u : 0u, 0u};
+        shadowState.write(&sdata, sizeof(sdata));
+        if (boxCount) shadowDirty.write(boxes.data(), sizeof(ShadowCasterBoxData) * boxCount);
+        previousSunDir = daylight.direction;
+        previousRenderSize = size;
+        previousJitterPx = {data.jitter.x * w, data.jitter.y * h};
+    }
 }
 
 void Renderer::surfaces(VkCommandBuffer cmd) {
@@ -529,7 +692,7 @@ void Renderer::readback(VkCommandBuffer cmd) {
 }
 
 void Renderer::poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView indirectImg, VkExtent2D indExt,
-                             bool readbackPoisoned) {
+                             ImageView shadowImg, bool readbackPoisoned) {
     // Test-only path: overwrite the center quarter of both history images with
     // non-finite fp16 values (qNaN, +Inf, -Inf, qNaN) to verify self-healing.
     auto patchOf = [](VkExtent2D e) {
@@ -573,9 +736,12 @@ void Renderer::poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView
         vkCmdPipelineBarrier2(cmd, &dep);
     };
     VkCommandBuffer cmd = gpu_.begin();
-    std::array toDst{
+    std::vector<VkImageMemoryBarrier2> toDst{
         barrier(resolvedImg.image, restLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT),
         barrier(indirectImg.image, restLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT)};
+    if (shadowImg.image)
+        toDst.push_back(barrier(shadowImg.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT));
     submitBarriers(cmd, toDst);
     auto writePatch = [&](VkImage img, VkRect2D patch) {
         VkBufferImageCopy copy{};
@@ -586,11 +752,16 @@ void Renderer::poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView
     };
     writePatch(resolvedImg.image, resPatch);
     writePatch(indirectImg.image, indPatch);
-    std::array toRest{
+    if (shadowImg.image) writePatch(shadowImg.image, resPatch);
+    std::vector<VkImageMemoryBarrier2> toRest{
         barrier(resolvedImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, restLayout,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT),
         barrier(indirectImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, restLayout,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT)};
+    if (shadowImg.image)
+        toRest.push_back(barrier(shadowImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT));
     submitBarriers(cmd, toRest);
     if (readbackPoisoned) {
         auto copyBack = [&](VkImage img, const Buffer& dst, VkExtent2D ext) {
@@ -618,7 +789,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     VkExtent2D output = target ? target->extent : VkExtent2D{options_.width, options_.height};
     auto size = resolution.select(output, scale);
     VkFormat format = target ? target->format : rgba;
-    std::unique_ptr<Image> previousHistory, previousIndirect;
+    std::unique_ptr<Image> previousHistory, previousIndirect, previousShadowHistory, previousShadowGuide;
     const bool displayChanged = outputSize.width != output.width || outputSize.height != output.height ||
                                 format != displayFormat;
     if (!graph || displayChanged || graph->size().width != size.width || graph->size().height != size.height) {
@@ -628,6 +799,10 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
         else if (frameNumber) {
             previousHistory = std::move(history[1 - (frameNumber & 1)]);
             previousIndirect = std::move(indirectHistory[1 - (frameNumber & 1)]);
+            if (!options_.referenceShadowSamples) {
+                previousShadowHistory = std::move(shadowHistory[1 - (frameNumber & 1)]);
+                previousShadowGuide = std::move(shadowGuide[1 - (frameNumber & 1)]);
+            }
         }
         outputSize = output;
         resize(size, format, target != nullptr);
@@ -650,6 +825,23 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     programs.image(Binding::previousIndirect, prior);
     programs.image(Binding::indirect, indirect);
     programs.image(Binding::indirectWrite, indirect);
+    if (!options_.referenceShadowSamples) {
+        auto& currShadow = *shadowHistory[frameNumber & 1];
+        auto& prevShadow = previousShadowHistory ? *previousShadowHistory : *shadowHistory[1 - (frameNumber & 1)];
+        graph->bind("Previous shadow history", prevShadow, frameNumber ? Access::sample : Access::undefined);
+        graph->bind("Shadow history", currShadow);
+        programs.image(Binding::previousShadowHistory, prevShadow);
+        programs.image(Binding::shadowHistory, currShadow);
+        programs.image(Binding::shadowHistoryWrite, currShadow);
+
+        auto& currGuide = *shadowGuide[frameNumber & 1];
+        auto& prevGuide = previousShadowGuide ? *previousShadowGuide : *shadowGuide[1 - (frameNumber & 1)];
+        graph->bind("Previous shadow guide", prevGuide, frameNumber ? Access::sample : Access::undefined);
+        graph->bind("Shadow guide", currGuide);
+        programs.image(Binding::previousShadowGuide, prevGuide);
+        programs.image(Binding::shadowGuide, currGuide);
+        programs.image(Binding::shadowGuideWrite, currGuide);
+    }
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
     if (auto capacity = world.update(scene_)) {
@@ -685,7 +877,9 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     ++frameNumber;
     if (options_.poisonFrame && frameNumber == options_.poisonFrame) {
         VkExtent2D half{(size.width + 1) / 2, (size.height + 1) / 2};
-        poisonHistory(current, size, indirect, half, copying);
+        ImageView shadowImg{};
+        if (!options_.referenceShadowSamples) shadowImg = *shadowHistory[(frameNumber - 1) & 1];
+        poisonHistory(current, size, indirect, half, shadowImg, copying);
     }
 }
 } // namespace tatara

@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
 
 namespace tatara {
@@ -343,6 +344,17 @@ void World::load(Scene& scene) {
         part.firstVertex = pointCount;
         part.indexCount = static_cast<uint32_t>(mesh.indices.size());
         part.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
+        glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
+        for (const auto& v : mesh.vertices) {
+            if (std::isfinite(v.position.x) && std::isfinite(v.position.y) && std::isfinite(v.position.z)) {
+                lo = glm::min(lo, v.position);
+                hi = glm::max(hi, v.position);
+            }
+        }
+        if (std::isfinite(lo.x)) {
+            part.minBounds = lo;
+            part.maxBounds = hi;
+        }
         if (!mesh.influences.empty()) {
             if (mesh.influences.size() != mesh.vertices.size() || scene.joints.empty())
                 throw std::logic_error("Incomplete vertex skin");

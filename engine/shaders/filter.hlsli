@@ -59,47 +59,9 @@ float3 filteredReflection(int2 p, float4 n) {
     return lerp(center, filtered, .56 + .44*spread);
 }
 
-// Two rays that disagree mark partial sun coverage. Reconstruct it before
-// shading, especially on moving edges where temporal history is rejected.
-// A fully lit or blocked neighbourhood keeps even a hard contact edge.
+// Sun visibility is temporally accumulated and filtered in its own passes
+// before lighting (ADR 0021). Negative values encode a shadow transition as -(1 + s).
 float filteredSun(int2 p) {
-    float center = shadowMap[p];
-    if (!isfinite(center)) center = 1;
-    if ((frame.controls.y & Effect::filter) == 0) return center;
-    // On a static receiver the temporal pass already integrates the sun
-    // disc. Keep that sharper result. The moving and skinned paths have
-    // much shorter histories, or none at a newly exposed silhouette.
-    float4 motion = motionMap[p];
-    if (!all(isfinite(motion.xyz))) return center;
-    float z = motion.z;
-    float travel = length(motion.xy * frame.size.xy);
-    float blend = z < 0 || !frame.controls.w ? 1 : smoothstep(.035, .5, travel);
-    if (blend == 0) return center;
-#ifdef TATARA_COOKED
-    int centerProfile = surfaceProfile(motion.w);
-    bool skinOrEye = isScatterProfile(centerProfile);
-#endif
-    float tolerance = max(.01, .02 * abs(z));
-    float sum = 0, total = 0, splits = 0;
-    [unroll] for (int y = -2; y <= 2; ++y) {
-        [unroll] for (int x = -2; x <= 2; ++x) {
-            int2 q = clamp(p + int2(x,y),0,int2(frame.size.xy)-1);
-            float s = shadowMap[q];
-            float4 mq = motionMap[q];
-            bool ok = all(bool2(isfinite(s), isfinite(mq.z)));
-#ifdef TATARA_COOKED
-            int qProfile = surfaceProfile(mq.w);
-            ok = all(bool2(ok, !((skinOrEye || isEyeGlobeProfile(qProfile)) && qProfile != centerProfile)));
-#endif
-            // Signed depth separates a skinned mesh from its background.
-            float w = saturate(1 - abs(select(ok, mq.z, z) - z) / tolerance);
-            w = select(ok, w * (1 - .07 * (x*x+y*y)), 0.0);
-            float safeS = select(ok, s, 0.0);
-            sum += w * safeS;
-            total += w;
-            splits += select(all(bool2(ok, s == .5)), w, 0.0);
-        }
-    }
-    if (total <= 0 || !isfinite(sum)) return center;
-    return lerp(center, sum / total, blend * saturate(8 * splits / total));
+    float s = shadowMap[p];
+    return select(isfinite(s), saturate(s < 0 ? -(s + 1) : s), 1.0);
 }

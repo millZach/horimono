@@ -20,6 +20,7 @@ struct MeshRange {
     bool skinned{};
     bool wind{};
     std::vector<JointBound> clearBounds;
+    glm::vec3 minBounds{0}, maxBounds{0};
 };
 
 struct ObjectData {

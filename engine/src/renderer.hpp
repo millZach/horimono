@@ -22,7 +22,8 @@ private:
     void clearEyes(VkCommandBuffer cmd);
     void composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final);
     void readback(VkCommandBuffer cmd);
-    void poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView indirectImg, VkExtent2D indExt, bool readback);
+    void poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView indirectImg, VkExtent2D indExt,
+                       ImageView shadowImg, bool readback);
     void dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor = 1);
     Gpu& gpu_;
     Scene& scene_;
@@ -35,18 +36,22 @@ private:
     Acceleration acceleration;
     Programs programs;
     std::unique_ptr<Overlay> inspector;
-    VkPipeline skinPass{}, windPass{}, surfacePass{}, maskedPass{}, shadowPass{};
+    VkPipeline skinPass{}, windPass{}, surfacePass{}, maskedPass{}, shadowPass{}, shadowRefPass{};
+    VkPipeline shadowResolvePass{}, shadowFilterPass{};
     VkPipeline indirectPass{}, reconstructPass{}, reflectionPass{};
     VkPipeline skinLightPass{}, skinBlurXPass{}, eyePass{};
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
-    Buffer frame, pixels, hdrPixels, indirectPixels, air, skinLut;
+    Buffer frame, pixels, hdrPixels, indirectPixels, air, skinLut, shadowState, shadowDirty;
     glm::uvec4 clearRect{};
     std::unique_ptr<FrameGraph> graph;
-    std::array<std::unique_ptr<Image>, 2> history, indirectHistory;
+    std::array<std::unique_ptr<Image>, 2> history, indirectHistory, shadowHistory, shadowGuide;
     Settings previousSettings{};
     glm::mat4 previousVP{1};
+    glm::vec3 previousSunDir{0, 1, 0};
+    VkExtent2D previousRenderSize{};
+    glm::vec2 previousJitterPx{0};
     uint32_t frameNumber{};
     bool copying = false, windowed_ = false;
 };

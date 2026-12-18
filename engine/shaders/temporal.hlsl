@@ -304,7 +304,7 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     // Reflected objects can move independently of the reflecting surface.
     // Trust shiny surfaces less during travel to avoid dragging their image.
     if (polished) weight = max(weight, moving * .29);
-    weight = max(weight, .85 * shadowCut);
+    weight = max(weight, shadowCut);
     float3 outColor = weight >= 1 ? current.rgb : lerp(prior, current.rgb, weight);
     resolvedOut[pixel] = finiteResolved(float4(outColor, current.a));
 }

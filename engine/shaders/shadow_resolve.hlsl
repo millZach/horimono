@@ -365,8 +365,10 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
         loH = max(loH, minV);
         hiH = min(hiH, maxV);
     }
-    HPrev = clamp(HPrev, loH, hiH);
     float cutOut = decayedCut;
+    if (fastDirty && abs(HPrev - v) > 0.5 && abs(HPrev - meanM) > 0.15)
+        cutOut = max(cutOut, surfaceCut);
+    HPrev = clamp(HPrev, loH, hiH);
 
     float baseMaxConf = scaleChanged ? 8.0 : 6.0;
     float maxConf = baseMaxConf;

@@ -140,6 +140,7 @@ void Acceleration::reserve(uint32_t capacity) {
     top.storage.reset();
     instanceData.reset();
     scratch.reset();
+    instanceCapacity = capacity;
     built = false;
     instanceData.create(gpu_, capacity * sizeof(VkAccelerationStructureInstanceKHR),
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
@@ -154,7 +155,8 @@ void Acceleration::reserve(uint32_t capacity) {
     scratch.create(gpu_, std::max(bytes, refitBytes) + alignment, work);
 }
 
-void Acceleration::update(VkCommandBuffer cmd, const World& world) {
+void Acceleration::update(VkCommandBuffer cmd, const World& world,
+                          std::span<const VkAccelerationStructureInstanceKHR> extraInstances) {
     if (!dynamicBottoms.empty()) {
         const VkDeviceAddress base = aligned(scratch);
         batchBuilds.clear();
@@ -185,19 +187,23 @@ void Acceleration::update(VkCommandBuffer cmd, const World& world) {
     // The refit path requires an unchanged primitive count. A different
     // number of placements needs a fresh build, but reuses reserved storage.
     instances.clear();
-    instances.reserve(world.draws.size());
+    instances.reserve(world.draws.size() + extraInstances.size());
     for (uint32_t i = 0; i < static_cast<uint32_t>(world.draws.size()); ++i) {
         const auto& draw = world.draws[i];
         const uint32_t mesh = draw.meshIndex();
         if (!bottoms[mesh]) continue;
         auto& instance = instances.emplace_back();
         instance.instanceCustomIndex = i & 0xffffffu;
-        instance.mask = 0xff;
+        instance.mask = 0x01;
         instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         instance.accelerationStructureReference = bottoms[mesh]->address;
         for (int row = 0; row < 3; ++row)
             for (int col = 0; col < 4; ++col)
                 instance.transform.matrix[row][col] = draw.transform[col][row];
+    }
+    for (const auto& extra : extraInstances) {
+        if (instances.size() >= instanceCapacity) break;
+        instances.push_back(extra);
     }
     const auto count = static_cast<uint32_t>(instances.size());
     const bool refit = built && count == top.range.primitiveCount;

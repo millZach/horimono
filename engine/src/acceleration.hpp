@@ -11,7 +11,9 @@ public:
     Acceleration& operator=(const Acceleration&) = delete;
     void create(const World& world);
     void reserve(uint32_t capacity);
-    void update(VkCommandBuffer cmd, const World& world);
+    void update(VkCommandBuffer cmd, const World& world,
+                std::span<const VkAccelerationStructureInstanceKHR> extraInstances = {});
+    uint32_t capacity() const { return instanceCapacity; }
     VkAccelerationStructureKHR handle() const { return top.handle; }
 
 private:
@@ -36,6 +38,7 @@ private:
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     Buffer instanceData, scratch;
     VkDeviceSize alignment{}, refitBytes{};
+    uint32_t instanceCapacity{};
     bool built = false;
 };
 } // namespace tatara

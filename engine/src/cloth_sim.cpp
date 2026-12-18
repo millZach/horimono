@@ -863,12 +863,12 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
             blockVerts.insert(blockVerts.end(), b.begin(), b.end());
             tb.nbrOff = static_cast<uint32_t>(blockVerts.size());
             blockVerts.insert(blockVerts.end(), nbrs.begin(), nbrs.end());
-            // Pack Q lower-triangular column-major: col c stores Q[r, c] for r = c..nb-1 contiguously (0 extra bytes).
+            // Pack Q full column-major: col c stores Q[r, c] for r = 0..nb-1 contiguously (100% coalesced, zero branch/quad math).
             tb.qOff = static_cast<uint32_t>(coeffs.size());
             for (size_t c = 0; c < nb; ++c) {
-                for (size_t r = c; r < nb; ++r) coeffs.push_back(static_cast<float>(Q[r * nb + c]));
+                for (size_t r = 0; r < nb; ++r) coeffs.push_back(static_cast<float>(Q[r * nb + c]));
             }
-            // Pack T column-major: col c stores T[r, c] for r = 0..nb-1 contiguously (0 extra bytes).
+            // Pack T column-major: col c stores T[r, c] for r = 0..nb-1 contiguously.
             tb.tOff = static_cast<uint32_t>(coeffs.size());
             for (size_t c = 0; c < nn; ++c) {
                 for (size_t r = 0; r < nb; ++r) coeffs.push_back(static_cast<float>(T[r * nn + c]));
@@ -876,7 +876,7 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
             blocks.push_back(tb);
 
             tl.fwdRowCount += tb.nb;
-            for (uint32_t r0 = 0; r0 < tb.nb; r0 += 64u) {
+            for (uint32_t r0 = 0; r0 < tb.nb; r0 += 32u) {
                 backTiles.push_back(globalBi);
                 backTiles.push_back(r0);
             }
@@ -913,7 +913,7 @@ PackedPdFactor buildPackedPdFactor(const ClothAsset& asset, float h) {
             ls.maxNn = std::max(ls.maxNn, tb.nn);
             ls.sumNb2 += static_cast<uint64_t>(tb.nb) * tb.nb;
             ls.sumNbNn += static_cast<uint64_t>(tb.nb) * tb.nn;
-            ls.qFloats += (static_cast<uint64_t>(tb.nb) * (tb.nb + 1u)) / 2u;
+            ls.qFloats += static_cast<uint64_t>(tb.nb) * tb.nb;
             ls.tFloats += static_cast<uint64_t>(tb.nb) * tb.nn;
         }
         out.levelStats.push_back(ls);
@@ -1495,10 +1495,7 @@ void ClothCpuSolver::solveGlobalMembrane() {
                 const uint32_t u = pdMeta_[offBlockVerts + vertOff + r];
                 glm::vec3 acc{0.f};
                 for (uint32_t c = 0; c < nb; ++c) {
-                    const uint32_t cc = std::min(r, c);
-                    const uint32_t rr = std::max(r, c);
-                    const uint32_t colBase = qOff + ((cc * (2u * nb - cc - 1u)) >> 1u);
-                    acc += pdCoeff_[colBase + rr] * workIn[pdMeta_[offBlockVerts + vertOff + c]];
+                    acc += pdCoeff_[qOff + c * nb + r] * workIn[pdMeta_[offBlockVerts + vertOff + c]];
                 }
                 pdOut_[u] = acc;
                 if (isTopCore != 0u) posPred_[pdMeta_[offFreeToP + u]] += acc;
@@ -2220,7 +2217,9 @@ void ClothGpuSolver::buildTopologyAndUpload(std::span<const uint32_t> renderTria
     uploadOrDummy(vertTriBuf_, topo.vertIncidentTris, kSB);
     uploadOrDummy(hingeBuf_, asset_.hinges, kSB);
     uploadOrDummy(bindBuf_, asset_.renderBindings, kSB);
-    uploadOrDummy(bindRangeBuf_, topo.bindingRangeIdx, kSB);
+    // Transfer shaders look up owning ClothSubmeshRange directly in rangeTargets (<= 4 ranges) -> zero bindRangeBuf VRAM.
+    bindRangeBuf_.create(gpu_, sizeof(uint32_t), kSB);
+    totalGpuBytes_ += static_cast<size_t>(bindRangeBuf_.bytes);
 
     std::vector<uint32_t> rIdx(renderTriangles.begin(), renderTriangles.end());
     uploadOrDummy(renderIdxBuf_, rIdx, kSB);
@@ -2948,14 +2947,14 @@ ClothGpuProfileStats ClothGpuSolver::profileStats() const {
     addPass("postcol_integ", sub, sub, 0u,
             sub * (P * (80u + 16u + 16u + 48u) + capBytesWG),
             sub * (F * 16u + P * 32u));
-    // 10. transfer_pos + normals_tangents (faultBuf[3]=0 fused into normals_tangents when renderTriCount_ > 0)
+    // 10. transfer_pos + normals_tangents (faultBuf[3]=0 fused into normals_tangents; range lookup via rangeTargets)
     if (B > 0u && !asset_.renderRanges.empty()) {
         addPass("transfer_pos", 1u, 1u, 0u,
-                B * (4u + 48u + 48u + 240u + 144u + 64u),
+                B * (48u + 48u + 240u + 144u + 64u),
                 B * (16u + 64u));
         if (renderTriCount_ > 0u) {
             addPass("normals_tangents", 1u, 1u, 0u,
-                    B * (4u + 48u + 8u + 64u) + totalRenderVertTris_ * (4u + 12u + 192u),
+                    B * (48u + 8u + 64u) + totalRenderVertTris_ * (4u + 12u + 192u),
                     B * 64u + 4u);
         } else {
             addPass("fault_fill", 0u, 0u, 1u, 0u, 4u);

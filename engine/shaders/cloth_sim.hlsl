@@ -811,28 +811,36 @@ void clothPdFwdCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         }
         GroupMemoryBarrierWithGroupSync();
 
-        uint r = rowStart + gtid.x;
-        if (r >= nb) return;
+        // Split-K across 2 warps per 32-row tile: warp 0 sums c in [0, mid), warp 1 sums [mid, nb).
+        uint halfIdx = gtid.x >> 5u;
+        uint lane = gtid.x & 31u;
+        uint r = rowStart + lane;
+        uint mid = nb >> 1u;
+        uint cBeg = (halfIdx == 0u) ? 0u : mid;
+        uint cEnd = (halfIdx == 0u) ? mid : nb;
 
         float3 acc = float3(0.0, 0.0, 0.0);
-        // Lower triangle + diagonal (c <= r): colBase + r is 100% unit-stride coalesced across adjacent threads r!
-        for (uint c = 0u; c <= r; ++c) {
-            uint colBase = qOff + ((c * (2u * nb - c - 1u)) >> 1u);
-            acc += pdCoeffBuf[colBase + r] * gsPdWork[c];
+        if (r < nb) {
+            uint qIdx = qOff + cBeg * nb + r;
+            for (uint c = cBeg; c < cEnd; ++c) {
+                acc += pdCoeffBuf[qIdx] * gsPdWork[c];
+                qIdx += nb;
+            }
         }
-        // Strict upper triangle (c > r): Q[r, c] == Q[c, r] = colBase(r) + c (sequential along c!)
-        uint rColBase = qOff + ((r * (2u * nb - r - 1u)) >> 1u);
-        for (uint c = r + 1u; c < nb; ++c) {
-            acc += pdCoeffBuf[rColBase + c] * gsPdWork[c];
-        }
+        GroupMemoryBarrierWithGroupSync();
+        if (halfIdx == 1u) gsPdWork[lane] = acc;
+        GroupMemoryBarrierWithGroupSync();
 
-        uint u = pdMetaBuf[offBlockVerts + vertOff + r];
-        pdOut[u] = float4(acc, 0.0);
-        if (isTopCore != 0u) {
-            uint pi = pdMetaBuf[offFreeToP + u];
-            float4 pp = posPred[pi];
-            pp.xyz += acc;
-            posPred[pi] = pp;
+        if (halfIdx == 0u && r < nb) {
+            acc += gsPdWork[lane];
+            uint u = pdMetaBuf[offBlockVerts + vertOff + r];
+            pdOut[u] = float4(acc, 0.0);
+            if (isTopCore != 0u) {
+                uint pi = pdMetaBuf[offFreeToP + u];
+                float4 pp = posPred[pi];
+                pp.xyz += acc;
+                posPred[pi] = pp;
+            }
         }
     } else {
         // 2 retained vertices per 64-thread workgroup (32 threads per retained vertex, coalesced T_col reads).
@@ -914,10 +922,12 @@ void clothPdBackCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint nbrOff = pdMetaBuf[bBase + 3u];
     uint tOff = pdMetaBuf[bBase + 5u];
 
-    uint r = rowStart + gtid.x;
+    // Split-K across 2 warps per 32-row tile: warp 0 sums c in [0, mid), warp 1 sums [mid, chunk).
+    uint halfIdx = gtid.x >> 5u;
+    uint lane = gtid.x & 31u;
+    uint r = rowStart + lane;
     bool activeRow = (r < nb);
-    uint u = activeRow ? pdMetaBuf[offBlockVerts + vertOff + r] : 0u;
-    float3 val = activeRow ? pdOut[u].xyz : float3(0.0, 0.0, 0.0);
+    float3 sub = float3(0.0, 0.0, 0.0);
 
     for (uint cBase = 0u; cBase < nn; cBase += 256u) {
         uint chunk = min(256u, nn - cBase);
@@ -927,15 +937,25 @@ void clothPdBackCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         }
         GroupMemoryBarrierWithGroupSync();
         if (activeRow) {
-            uint baseT = tOff + cBase * nb + r;
-            for (uint k = 0u; k < chunk; ++k) {
-                val -= pdCoeffBuf[baseT + k * nb] * gsPdNbr[k];
+            uint mid = chunk >> 1u;
+            uint kBeg = (halfIdx == 0u) ? 0u : mid;
+            uint kEnd = (halfIdx == 0u) ? mid : chunk;
+            uint tIdx = tOff + (cBase + kBeg) * nb + r;
+            for (uint k = kBeg; k < kEnd; ++k) {
+                sub += pdCoeffBuf[tIdx] * gsPdNbr[k];
+                tIdx += nb;
             }
         }
         if (cBase + 256u < nn) GroupMemoryBarrierWithGroupSync();
     }
 
-    if (activeRow) {
+    GroupMemoryBarrierWithGroupSync();
+    if (halfIdx == 1u) gsPdNbr[lane] = sub;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (halfIdx == 0u && activeRow) {
+        uint u = pdMetaBuf[offBlockVerts + vertOff + r];
+        float3 val = pdOut[u].xyz - (sub + gsPdNbr[lane]);
         pdOut[u] = float4(val, 0.0);
         uint pi = pdMetaBuf[offFreeToP + u];
         float4 pp = posPred[pi];
@@ -1565,15 +1585,25 @@ uint mapLocalToOutVertex(uint localV) {
     return 0xffffffffu;
 }
 
+uint findRangeForLocalVertex(uint localV) {
+    for (uint r = 0u; r < xp.rangeCount; ++r) {
+        ClothRangeTargetGpu rt = rangeTargets[r];
+        if (localV >= rt.firstRenderVertex && localV < rt.firstRenderVertex + rt.renderVertexCount) {
+            return r;
+        }
+    }
+    return 0xffffffffu;
+}
+
 [numthreads(64, 1, 1)]
 void clothTransferPosCS(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
     if (i >= xp.bindingCount) return;
 
-    uint rIdx = bindingRangeIdx[i];
+    ClothRenderBinding rb = bindings[i];
+    uint rIdx = findRangeForLocalVertex(rb.renderVertex);
     if (rIdx >= xp.rangeCount) return; // Strictly write only vertices inside ClothSubmeshRange!
 
-    ClothRenderBinding rb = bindings[i];
     ClothRangeTargetGpu rt = rangeTargets[rIdx];
     uint localOffset = rb.renderVertex - rt.firstRenderVertex;
     uint outV = rt.vertexOffset + localOffset;
@@ -1662,10 +1692,10 @@ void clothNormalTangentCS(uint3 id : SV_DispatchThreadID) {
     if (i == 0u) faultBuf[3] = 0u;
     if (i >= xp.bindingCount) return;
 
-    uint rIdx = bindingRangeIdx[i];
+    ClothRenderBinding rb = bindings[i];
+    uint rIdx = findRangeForLocalVertex(rb.renderVertex);
     if (rIdx >= xp.rangeCount) return;
 
-    ClothRenderBinding rb = bindings[i];
     ClothRangeTargetGpu rt = rangeTargets[rIdx];
     uint localV = rb.renderVertex;
     uint outV = rt.vertexOffset + (localV - rt.firstRenderVertex);

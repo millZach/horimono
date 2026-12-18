@@ -2,6 +2,7 @@
 #include "hair_sim.hpp"
 #include "buffer.hpp"
 #include "gpu.hpp"
+#include "image.hpp"
 #include "programs.hpp"
 #include <tatara/application.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -725,9 +726,9 @@ struct HairRenderer::Impl {
         retiredHist.reset();
         retiredTag.reset();
 
-        const bool sizeChanged = renderSize.width != fv.renderSize.width || renderSize.height != fv.renderSize.height;
+        const bool sizeChanged = renderSize.width != fv.renderWidth || renderSize.height != fv.renderHeight;
         if (sizeChanged) {
-            renderSize = fv.renderSize;
+            renderSize = {fv.renderWidth, fv.renderHeight};
             optDepth.create(gpu, renderSize, VK_FORMAT_R16_SFLOAT,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             forceResetHistory = true;
@@ -793,7 +794,7 @@ struct HairRenderer::Impl {
         }
     }
 
-    void updateSet1Descriptors(ImageView opaqueResolved, ImageView compositedTarget) {
+    void updateSet1Descriptors(VkImageView opaqueResolved, VkImageView compositedTarget) {
         const uint32_t currH = histSlot;
         const uint32_t prevH = 1u - histSlot;
 
@@ -822,8 +823,8 @@ struct HairRenderer::Impl {
                 {{}, hairHistory[currH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},    // 17
                 {{}, hairTag[prevH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},        // 18
                 {{}, hairTag[currH].view, VK_IMAGE_LAYOUT_GENERAL},                         // 19
-                {{}, opaqueResolved.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},        // 20
-                {{}, compositedTarget.view, VK_IMAGE_LAYOUT_GENERAL},                       // 21
+                {{}, opaqueResolved, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},             // 20
+                {{}, compositedTarget, VK_IMAGE_LAYOUT_GENERAL},                            // 21
                 {{}, indirectTile[prevH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},   // 22
             }};
             std::array<VkWriteDescriptorSet, kSet1BindingCount> writes{};
@@ -1108,7 +1109,7 @@ void HairRenderer::recordDom(VkCommandBuffer cmd) {
                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 }
 
-void HairRenderer::recordOpticalDepth(VkCommandBuffer cmd, ImageView opaqueDepth) {
+void HairRenderer::recordOpticalDepth(VkCommandBuffer cmd, VkImageView opaqueDepthView) {
     auto& d = *impl_;
     if (!d.frameActive) {
         if (d.optDepth.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -1135,7 +1136,7 @@ void HairRenderer::recordOpticalDepth(VkCommandBuffer cmd, ImageView opaqueDepth
     colAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
     auto depAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-    depAtt.imageView = opaqueDepth.view;
+    depAtt.imageView = opaqueDepthView;
     depAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     depAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     depAtt.storeOp = VK_ATTACHMENT_STORE_OP_NONE;

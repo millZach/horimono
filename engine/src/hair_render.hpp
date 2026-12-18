@@ -1,5 +1,4 @@
 #pragma once
-#include "image.hpp"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -8,6 +7,10 @@
 #include <span>
 
 struct VkAccelerationStructureInstanceKHR;
+struct VkCommandBuffer_T;
+using VkCommandBuffer = VkCommandBuffer_T*;
+struct VkImageView_T;
+using VkImageView = VkImageView_T*;
 
 namespace tatara {
 class Gpu;
@@ -140,10 +143,11 @@ public:
         glm::mat4 previousVP{1.0f};
         glm::vec3 sunDir{0.0f, 1.0f, 0.0f};
         float sunIrradiance = 0.0f;
-        VkExtent2D renderSize{};
+        uint32_t renderWidth = 0u;
+        uint32_t renderHeight = 0u;
         bool historyValid = false;
-        ImageView opaqueResolved{};
-        ImageView compositedTarget{};
+        VkImageView opaqueResolved{};
+        VkImageView compositedTarget{};
     };
     void prepare(const FrameView& view);
 
@@ -158,7 +162,7 @@ public:
     void recordProxyBlas(VkCommandBuffer cmd);
     std::span<const VkAccelerationStructureInstanceKHR> proxyInstances() const;
     void recordDom(VkCommandBuffer cmd);
-    void recordOpticalDepth(VkCommandBuffer cmd, ImageView opaqueDepth);
+    void recordOpticalDepth(VkCommandBuffer cmd, VkImageView opaqueDepthView);
     void recordVisibility(VkCommandBuffer cmd);
     void recordIndirectTiles(VkCommandBuffer cmd);
     void recordResolve(VkCommandBuffer cmd);

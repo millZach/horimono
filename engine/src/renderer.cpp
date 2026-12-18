@@ -357,7 +357,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
             [this](auto cmd) { hair_->recordDom(cmd); });
         graph->add("Hair OptDepth", {{"Camera", Access::buffer}, {"Hair sim", Access::buffer},
             {"Depth", Access::depthRead}, {"Hair opt depth", Access::bufferWrite}},
-            [this](auto cmd) { hair_->recordOpticalDepth(cmd, graph->image("Depth")); });
+            [this](auto cmd) { hair_->recordOpticalDepth(cmd, graph->image("Depth").view); });
         graph->add("Hair Visibility", {{"Camera", Access::buffer}, {"Hair sim", Access::buffer},
             {"Depth", Access::depthRead}, {"Hair opt depth", Access::buffer}, {"Hair vis", Access::bufferWrite}},
             [this](auto cmd) { hair_->recordVisibility(cmd); });
@@ -1053,8 +1053,8 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     parameters(camera, dt);
     if (hair_) {
         hair_->prepare({currentVP_, currentUnjitteredVP_, currentPreviousVP_,
-                        currentSunDir_, currentSunIrradiance_, size, currentHistoryValid_,
-                        current, graph->image("Composited")});
+                        currentSunDir_, currentSunIrradiance_, size.width, size.height,
+                        currentHistoryValid_, current.view, graph->image("Composited").view});
     }
     graph->record(gpu_.begin());
     if (target) gpu_.submit(target->acquired, target->rendered());

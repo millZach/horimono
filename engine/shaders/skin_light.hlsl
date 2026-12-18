@@ -3,6 +3,8 @@
 #include "skin.hlsli"
 [[vk::binding(40)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> skinDOut;
 [[vk::binding(44)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> skinSharpOut;
+struct SkinRect { uint4 bounds; };
+[[vk::push_constant]] ConstantBuffer<SkinRect> skinRect;
 
 // Ray-queried straight geometric chord through an opposing thin slab + exterior
 // sun visibility. Smooth-normal opposition plus a short inward thickness probe
@@ -108,8 +110,8 @@ float3 skinBacklight(float3 P, float3 Gp, float3 Up, float roughness, float f0,
 
 [numthreads(8, 8, 1)]
 void skinLightCS(uint3 id : SV_DispatchThreadID) {
-    int2 pixel = id.xy;
-    if (any(pixel >= frame.size.xy)) return;
+    int2 pixel = int2(skinRect.bounds.xy + id.xy);
+    if (any(pixel >= int2(skinRect.bounds.zw))) return;
     int profile = surfaceProfile(motionMap[pixel].w);
     if (!isScatterProfile(profile)) return;
     float depth = depthMap[pixel];

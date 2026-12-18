@@ -44,7 +44,7 @@ private:
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
     Buffer frame, pixels, hdrPixels, indirectPixels, air, skinLut, shadowState, shadowDirty;
-    glm::uvec4 clearRect{};
+    glm::uvec4 clearRect{}, skinRect{};
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory, shadowHistory, shadowGuide;
     Settings previousSettings{};

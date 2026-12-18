@@ -19,6 +19,7 @@ struct MeshRange {
     bool clear{};
     bool skinned{};
     bool wind{};
+    bool hasSkin{};
     std::vector<JointBound> clearBounds;
     glm::vec3 minBounds{0}, maxBounds{0};
 };

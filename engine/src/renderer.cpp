@@ -319,12 +319,20 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
             {"Reflection", Access::sample}, {"Mirror", Access::sample}, {"Sky", Access::buffer},
             {"Air", Access::buffer}, {"Previous indirect", Access::sample}, {"Emission", Access::sample},
             {"Skin LUT", Access::buffer}, {"Skin D", Access::storage}, {"Skin sharp", Access::storage}});
-        graph->add("Skin light", std::move(skinLightUses), [this](auto cmd) { dispatch(cmd, skinLightPass); });
+        auto dispatchSkin = [this](VkCommandBuffer cmd, VkPipeline pipeline) {
+            if (skinRect.x >= skinRect.z || skinRect.y >= skinRect.w) return;
+            programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            const uint32_t rect[4]{skinRect.x, skinRect.y, skinRect.z, skinRect.w};
+            vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(rect), rect);
+            vkCmdDispatch(cmd, (skinRect.z - skinRect.x + 7u) / 8u, (skinRect.w - skinRect.y + 7u) / 8u, 1u);
+        };
+        graph->add("Skin light", std::move(skinLightUses),
+            [this, dispatchSkin](auto cmd) { dispatchSkin(cmd, skinLightPass); });
         graph->add("Skin X", {{"Camera", Access::buffer}, {"Depth", Access::depthRead}, {"Base", Access::sample},
             {"Normal", Access::sample}, {"Motion", Access::sample}, {"Optics", Access::sample},
             {"Emission", Access::sample}, {"Skin LUT", Access::buffer}, {"Skin D", Access::sample},
             {"Skin X", Access::storage}},
-            [this](auto cmd) { dispatch(cmd, skinBlurXPass); });
+            [this, dispatchSkin](auto cmd) { dispatchSkin(cmd, skinBlurXPass); });
         lightUses.push_back({"Skin LUT", Access::buffer});
         lightUses.push_back({"Skin D", Access::sample});
         lightUses.push_back({"Skin X", Access::sample});
@@ -508,6 +516,48 @@ void Renderer::parameters(const Camera& camera, float dt) {
         if (x0 < x1 && y0 < y1) clearRect = {x0, y0, x1, y1};
     }
     data.clearBounds = clearRect;
+    skinRect = {size.width, size.height, 0u, 0u};
+    if (world.hasSkin && settings.view == View::lit) {
+        float sMinX = w, sMinY = h, sMaxX = 0.f, sMaxY = 0.f;
+        bool fullScreen = false;
+        for (const auto& draw : world.draws) {
+            const auto& range = world.ranges[draw.meshIndex()];
+            if (!range.hasSkin || range.clear || !draw.indexCount) continue;
+            glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
+            expandBox(draw.transform, range.minBounds, range.maxBounds, lo, hi);
+            if (!std::isfinite(lo.x)) continue;
+            const float pad = range.skinned ? 0.65f : 0.05f;
+            lo -= glm::vec3(pad);
+            hi += glm::vec3(pad);
+            int front = 0;
+            for (int ci = 0; ci < 8; ++ci) {
+                const glm::vec3 pt{ci & 1 ? hi.x : lo.x, ci & 2 ? hi.y : lo.y, ci & 4 ? hi.z : lo.z};
+                const glm::vec4 clip = data.vp * glm::vec4(pt, 1.f);
+                if (clip.w > 0.05f) {
+                    ++front;
+                    const float sx = (.5f * clip.x / clip.w + .5f) * w;
+                    const float sy = (.5f * clip.y / clip.w + .5f) * h;
+                    sMinX = std::min(sMinX, sx - 40.f);
+                    sMinY = std::min(sMinY, sy - 40.f);
+                    sMaxX = std::max(sMaxX, sx + 40.f);
+                    sMaxY = std::max(sMaxY, sy + 40.f);
+                }
+            }
+            if (front > 0 && front < 8) {
+                fullScreen = true;
+                break;
+            }
+        }
+        if (fullScreen) {
+            skinRect = {0u, 0u, size.width, size.height};
+        } else {
+            const uint32_t sx0 = static_cast<uint32_t>(std::clamp(std::floor(sMinX), 0.f, w));
+            const uint32_t sy0 = static_cast<uint32_t>(std::clamp(std::floor(sMinY), 0.f, h));
+            const uint32_t sx1 = static_cast<uint32_t>(std::clamp(std::ceil(sMaxX), 0.f, w));
+            const uint32_t sy1 = static_cast<uint32_t>(std::clamp(std::ceil(sMaxY), 0.f, h));
+            if (sx0 < sx1 && sy0 < sy1) skinRect = {sx0, sy0, sx1, sy1};
+        }
+    }
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
     uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.indirect ? Effect::indirect : 0u) |

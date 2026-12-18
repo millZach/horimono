@@ -1,11 +1,13 @@
 #include "scene.hlsli"
 #include "skin.hlsli"
 [[vk::binding(42)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> skinXOut;
+struct SkinRect { uint4 bounds; };
+[[vk::push_constant]] ConstantBuffer<SkinRect> skinRect;
 
 [numthreads(8, 8, 1)]
 void skinBlurXCS(uint3 id : SV_DispatchThreadID) {
-    int2 pixel = id.xy;
-    if (any(pixel >= frame.size.xy)) return;
+    int2 pixel = int2(skinRect.bounds.xy + id.xy);
+    if (any(pixel >= int2(skinRect.bounds.zw))) return;
     int profile = surfaceProfile(motionMap[pixel].w);
     if (!isScatterProfile(profile)) return;
     float depth = depthMap[pixel];

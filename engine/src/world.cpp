@@ -350,6 +350,9 @@ void World::load(Scene& scene) {
                 lo = glm::min(lo, v.position);
                 hi = glm::max(hi, v.position);
             }
+            const uint32_t vkind = scene.materials[v.material].flags & MaterialFlag::kindMask;
+            if (vkind == SurfaceKind::skinFine || vkind == SurfaceKind::skin || vkind == SurfaceKind::eyeGlobe)
+                part.hasSkin = true;
         }
         if (std::isfinite(lo.x)) {
             part.minBounds = lo;

@@ -52,7 +52,10 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     if (view == View::albedo) c = baseMap[p].rgb;
     if (view == View::normals) c = .5 + .5 * normalMap[p].xyz;
     if (view == View::roughness) c = normalMap[p].www;
-    if (view == View::shadow) c = shadowMap[p];
+    if (view == View::shadow) {
+        float s = shadowMap[p];
+        c = isfinite(s) ? saturate(s < 0 ? -(s + 1) : s) : 1;
+    }
     if (view == View::indirect) c = tonemap(resolved[p].rgb);
     if (view == View::reflection) c = tonemap(filteredReflection(p, normalMap[p]));
     if (view == View::motion) {

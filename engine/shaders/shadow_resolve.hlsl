@@ -150,9 +150,9 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
                 shadowHistoryOut[pixel] = float4(saturate(HNext), saturate(H2Next), nNext, clamp(DNext, 0.0, shadowMaxHalf));
                 return;
             }
-            if (nPrev <= -1.0) {
+            if (nPrev < 0.0) {
                 // Uncertain/post-motion/scale-resampled history: smooth ramp, never freeze.
-                float conf = min(48.0, abs(nPrev) + 1.0);
+                float conf = min(48.0, max(1.0, abs(nPrev)) + 1.0);
                 float alpha = 1.0 / conf;
                 float HNext = lerp(H, v, alpha);
                 float H2Next = lerp(H2, v * v, alpha);
@@ -175,6 +175,18 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
 
     // Moving, dirty-caster, sun-moved, or scale-changed path.
     float2 prevUV = (float2(pixel) + 0.5) * frame.size.zw + motion.xy;
+    if (sunMoved) {
+        float nOut = -1.0;
+        if (frame.controls.w != 0u && isFinite3(motion) && all(prevUV > 0.0) && all(prevUV < 1.0)) {
+            uint2 prevDims;
+            previousShadowHistoryMap.GetDimensions(prevDims.x, prevDims.y);
+            int2 q = clamp(int2(prevUV * float2(prevDims)), 0, int2(prevDims) - 1);
+            float prevH = previousShadowHistoryMap[q].x;
+            if (isFiniteF(prevH) && abs(saturate(prevH) - meanM) > 0.12) nOut = -0.5;
+        }
+        shadowHistoryOut[pixel] = float4(v, v * v, nOut, clamp(dProp, 0.0, shadowMaxHalf));
+        return;
+    }
     if (!historyAllowed || any(prevUV <= 0.0) || any(prevUV >= 1.0)) {
         float nInit = (!dirty && !sunMoved && !scaleChanged && travel <= 0.035) ? 1.0 : -1.0;
         shadowHistoryOut[pixel] = float4(v, v * v, nInit, clamp(dProp, 0.0, shadowMaxHalf));
@@ -234,15 +246,19 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
              + max(H2Prev - HPrev * HPrev, 0.0) / max(confPrev, 1.0)
              + 0.0004;
     float e = sqrt(e2);
-    float rejectK = dirty ? 2.2 : 3.0;
-    if (nEff >= 3.5 && abs(HPrev - meanM) > rejectK * e) {
+    if (dirty && abs(HPrev - meanM) > max(0.20, 1.8 * e)) {
+        bool cleanTransition = (nEff >= 4.0) && (varS < 0.08) && (abs(HPrev - meanM) > 0.35);
+        shadowHistoryOut[pixel] = float4(v, v * v, cleanTransition ? -0.5 : -1.0, clamp(dProp, 0.0, shadowMaxHalf));
+        return;
+    }
+    if (nEff >= 3.5 && abs(HPrev - meanM) > 3.0 * e) {
         shadowHistoryOut[pixel] = float4(v, v * v, -1.0, clamp(dProp, 0.0, shadowMaxHalf));
         return;
     }
 
-    float clampK = dirty ? 1.5 : 2.0;
+    float clampK = dirty ? 1.25 : 2.0;
     HPrev = clamp(HPrev, saturate(meanM - clampK * e), saturate(meanM + clampK * e));
-    float maxConf = dirty ? 4.0 : (scaleChanged ? 8.0 : 6.0);
+    float maxConf = dirty ? 2.0 : (scaleChanged ? 8.0 : 6.0);
     float confNext = min(confPrev + 1.0, maxConf);
     float alpha = 1.0 / confNext;
     float HNext = lerp(HPrev, v, alpha);

@@ -231,7 +231,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->add("Bloom", {{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}},
         [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
     graph->add("Temporal AA", {{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
-        {"Indirect", Access::sample},
+        {"Shadow", Access::sample}, {"Indirect", Access::sample},
         {"Reflection", Access::sample}, {"Mirror", Access::sample},
         {"History", Access::sample}, {"Resolved", Access::storage}},
         [this](auto cmd) { dispatch(cmd, temporalPass); });

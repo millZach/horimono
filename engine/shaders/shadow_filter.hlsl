@@ -35,9 +35,10 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     FilterTile center = filterTile[tc.y][tc.x];
     ShadowGuide guide = unpackShadowGuide(center.guide);
     float centerH = isFiniteF(center.hist.x) ? saturate(center.hist.x) : 1.0;
+    bool shadowCut = isFiniteF(center.hist.z) && center.hist.z < -0.25 && center.hist.z > -0.75;
 
     if (!guide.valid || (frame.controls.y & Effect::filter) == 0 || !isFinite4(center.hist)) {
-        shadowOut[pixel] = centerH;
+        shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
         return;
     }
 
@@ -48,7 +49,7 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
 
     // Fast exit for confident unoccluded/umbra pixels with no nearby blocker.
     if (D <= 0.0 && se < 0.015 && conf >= 8.0 && (centerH > 0.992 || centerH < 0.008)) {
-        shadowOut[pixel] = centerH;
+        shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
         return;
     }
 
@@ -59,7 +60,7 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
 
     // Contact shadows stay crisp; disable wide filtering when blocker is within 0.1 m.
     if (D < shadowContactMeters || rPx < 0.25) {
-        shadowOut[pixel] = centerH;
+        shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
         return;
     }
 
@@ -68,11 +69,11 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
     // alpha-tested foliage converges cleanly without blurring contact edges.
     float fresh = saturate((16.0 - conf) / 15.0);
     float residGate = max(0.50, smoothstep(0.005, 0.030, se));
-    float sigmaFrac = lerp(0.28 * residGate, 0.50, fresh);
-    float sigmaPxCap = lerp(2.20, 2.50, fresh);
+    float sigmaFrac = lerp(0.28 * residGate, 0.40, fresh);
+    float sigmaPxCap = lerp(2.20, 1.75, fresh);
     float sigmaPx = min(rPx * sigmaFrac, sigmaPxCap);
     if (sigmaPx < 0.18) {
-        shadowOut[pixel] = centerH;
+        shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
         return;
     }
 
@@ -136,5 +137,6 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
         }
     }
 
-    shadowOut[pixel] = saturate(sum / total);
+    float outS = saturate(sum / total);
+    shadowOut[pixel] = shadowCut ? -(1.0 + outS) : outS;
 }

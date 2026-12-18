@@ -1,4 +1,4 @@
-# Usage: python tools/build.py [--jobs 4] [--debug] [--frame-check] [--package]
+# Usage: python tools/build.py [--jobs 4] [--debug] [--frame-check] [--package] [--art DIR] [--write-yard-goldens] [--no-build]
 """The same configure, shader, compile and test path on both desktops."""
 import argparse
 import json
@@ -14,9 +14,9 @@ WINDOWS = os.name == "nt"
 SUFFIX = ".exe" if WINDOWS else ""
 
 
-def run(*args, cwd=ROOT, env=None):
+def run(*args, cwd=ROOT, env=None, timeout=None):
     print("+", *args, flush=True)
-    subprocess.run(args, check=True, cwd=cwd, env=env)
+    subprocess.run(args, check=True, cwd=cwd, env=env, timeout=timeout)
 
 
 def compiler_environment():
@@ -72,7 +72,69 @@ def check_scale_change(exe, compare, out, env):
     run(compare, settled, first, "--scale-change", env=env)
 
 
-def check_frames(build, env):
+def yard_golden_views():
+    views = json.loads((ROOT / "tools" / "reference_views.json").read_text(encoding="utf-8"))
+    entries = [(f"yard-{v['name']}", v["camera"], v["hour"], []) for v in views]
+    entries.append(("yard-night", "ref-yard", 22, ["--night"]))
+    return entries
+
+
+def ensure_outside_public_repo(path: Path):
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(ROOT.resolve())
+    except ValueError:
+        return resolved
+    sys.exit(f"Refusing to write private yard goldens inside the public repo: {resolved}")
+
+
+def write_yard_goldens(build, art: Path, env):
+    dest = ensure_outside_public_repo(art / "golden" / "yard")
+    cooked = art / "cooked" / "yard.scene"
+    if not cooked.is_file():
+        sys.exit(f"Missing cooked yard at {cooked}. Run tatara-cook first.")
+    dest.mkdir(parents=True, exist_ok=True)
+    exe = build / "bin" / ("horimono" + SUFFIX)
+    compare = build / "bin" / ("compare_frames" + SUFFIX)
+    for name, cam, hour, flags in yard_golden_views():
+        target = dest / f"{name}.png"
+        run(exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
+            "--validate", "--size", "960x540", "--frames", "64", "--capture", target,
+            env=env, timeout=180)
+        if flags:
+            # Verify night brightness floor immediately when recording goldens.
+            run(compare, target, target, *flags, env=env, timeout=60)
+    print(f"Wrote {len(yard_golden_views())} yard goldens to {dest}", flush=True)
+
+
+def check_yard_goldens(build, art: Path, env, explicit_art: bool):
+    cooked = art / "cooked" / "yard.scene"
+    if not cooked.is_file():
+        if explicit_art:
+            sys.exit(f"Missing cooked yard at {cooked}. Run tatara-cook first.")
+        return
+    goldens = art / "golden" / "yard"
+    if not goldens.is_dir():
+        if explicit_art:
+            sys.exit(f"Missing yard goldens in {goldens}. Record them with --art {art} --write-yard-goldens.")
+        print(f"Skipping yard golden checks: no goldens in {goldens}", flush=True)
+        return
+    exe = build / "bin" / ("horimono" + SUFFIX)
+    compare = build / "bin" / ("compare_frames" + SUFFIX)
+    out = build / "frames" / "yard"
+    out.mkdir(parents=True, exist_ok=True)
+    for name, cam, hour, flags in yard_golden_views():
+        golden = goldens / f"{name}.png"
+        if not golden.is_file():
+            sys.exit(f"Missing yard golden: {golden}")
+        actual = out / f"{name}.png"
+        run(exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
+            "--validate", "--size", "960x540", "--frames", "64", "--capture", actual,
+            env=env, timeout=180)
+        run(compare, golden, actual, *flags, env=env, timeout=60)
+
+
+def check_frames(build, env, art=None, explicit_art=False):
     exe = build / "bin" / ("horimono" + SUFFIX)
     compare = build / "bin" / ("compare_frames" + SUFFIX)
     out = build / "frames"
@@ -88,28 +150,30 @@ def check_frames(build, env):
             args += ["--size", "1920x1080", "--render-scale", "0.75"]
         else:
             args += ["--size", "960x540"]
-        run(*args, "--capture", image, "--frames", "60", env=env)
+        run(*args, "--capture", image, "--frames", "60", env=env, timeout=180)
         flags = {"night": ["--night"], "wide-scaled": ["--scaled"]}.get(name, [])
-        run(compare, ROOT / "tests/golden" / image.name, image, *flags, env=env)
+        run(compare, ROOT / "tests/golden" / image.name, image, *flags, env=env, timeout=60)
         if name == "wide":
             next_frame = out / "wide61.png"
-            run(*args, "--capture", next_frame, "--frames", "61", env=env)
-            run(compare, image, next_frame, "--stability", env=env)
+            run(*args, "--capture", next_frame, "--frames", "61", env=env, timeout=180)
+            run(compare, image, next_frame, "--stability", env=env, timeout=60)
     check_scale_change(exe, compare, out, env)
     for script, camera, frames in (("walk", "stride", 52), ("jump", "follow", 73),
                                    ("wall", "follow", 142), ("close", "follow", 60)):
         image = out / f"playground-{script}.png"
         run(exe, "--scene", "playground", "--camera", camera, "--validate", "--size", "960x540",
             "--script", ROOT / "tests/scripts" / f"{script}.json", "--frames", str(frames),
-            "--capture", image, env=env)
-        run(compare, ROOT / "tests/golden" / image.name, image, env=env)
+            "--capture", image, env=env, timeout=180)
+        run(compare, ROOT / "tests/golden" / image.name, image, env=env, timeout=60)
     for cam in ("skin", "eye", "hair", "cloth", "branch"):
         image = out / f"materials-{cam}.png"
         run(exe, "--scene", "materials", "--camera", cam, "--validate", "--size", "960x540",
-            "--frames", "60", "--capture", image, env=env)
-        run(compare, ROOT / "tests/golden" / image.name, image, env=env)
+            "--frames", "60", "--capture", image, env=env, timeout=180)
+        run(compare, ROOT / "tests/golden" / image.name, image, env=env, timeout=60)
     run(sys.executable, ROOT / "tools/check_invalid_numbers.py", exe, compare, build / "bin/fixtures",
-        out / "invalid-numbers", env=env)
+        out / "invalid-numbers", env=env, timeout=300)
+    if art is not None:
+        check_yard_goldens(build, art, env, explicit_art)
 
 
 def main():
@@ -117,27 +181,40 @@ def main():
     parser.add_argument("--jobs", "-j", type=int, default=4)
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--frame-check", action="store_true",
-                        help="check goldens (thirteen baseline plus five materials), stability and a scale change")
+                        help="check goldens (thirteen baseline, five materials, plus six yard goldens when art is present), stability and a scale change")
+    parser.add_argument("--art", type=Path, default=None,
+                        help="private art root holding cooked/ and golden/yard/ (default: ../horimono-art)")
+    parser.add_argument("--write-yard-goldens", action="store_true",
+                        help="capture and record the six yard goldens into <art>/golden/yard/")
+    parser.add_argument("--no-build", action="store_true",
+                        help="skip configure/build/ctest and run only frame checks or golden capture")
     parser.add_argument("--package", action="store_true", help="stage and archive the release")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if args.debug and args.package:
         parser.error("packages use the release build")
+    if args.no_build and not (args.frame_check or args.write_yard_goldens):
+        parser.error("--no-build requires --frame-check or --write-yard-goldens")
     env = compiler_environment()
-    env["TATARA_TRIPLET"] = "x64-windows-static" if WINDOWS else "x64-linux-desktop"
-    env.update(VCPKG_ROOT=str(VCPKG), VCPKG_DISABLE_METRICS="1", VCPKG_MAX_CONCURRENCY=str(args.jobs))
-    cache = VCPKG / "archives"
-    cache.mkdir(parents=True, exist_ok=True)
-    env.setdefault("VCPKG_DEFAULT_BINARY_CACHE", str(cache))
-    bootstrap(env)
     preset = "debug" if args.debug else "release"
     build = ROOT / "build" / preset
-    run("cmake", "--preset", preset, env=env)
-    run("cmake", "--build", build, "--parallel", str(args.jobs), env=env)
-    run("ctest", "--test-dir", build, "--output-on-failure", env=env)
+    if not args.no_build:
+        env["TATARA_TRIPLET"] = "x64-windows-static" if WINDOWS else "x64-linux-desktop"
+        env.update(VCPKG_ROOT=str(VCPKG), VCPKG_DISABLE_METRICS="1", VCPKG_MAX_CONCURRENCY=str(args.jobs))
+        cache = VCPKG / "archives"
+        cache.mkdir(parents=True, exist_ok=True)
+        env.setdefault("VCPKG_DEFAULT_BINARY_CACHE", str(cache))
+        bootstrap(env)
+        run("cmake", "--preset", preset, env=env)
+        run("cmake", "--build", build, "--parallel", str(args.jobs), env=env)
+        run("ctest", "--test-dir", build, "--output-on-failure", env=env)
+    explicit_art = args.art is not None
+    art = args.art if explicit_art else (ROOT.parent / "horimono-art")
+    if args.write_yard_goldens:
+        write_yard_goldens(build, art, env)
     if args.frame_check:
-        check_frames(build, env)
+        check_frames(build, env, art=art, explicit_art=explicit_art)
     if args.package:
         stage = build / "package"
         if stage.exists():
@@ -152,5 +229,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (subprocess.CalledProcessError, OSError) as error:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
         sys.exit(str(error))

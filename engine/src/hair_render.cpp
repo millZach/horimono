@@ -1,0 +1,1374 @@
+#include "hair_render.hpp"
+#include "hair_sim.hpp"
+#include "buffer.hpp"
+#include "gpu.hpp"
+#include "programs.hpp"
+#include <tatara/application.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace tatara {
+namespace {
+constexpr uint32_t kMaxDomSize = 512u;
+constexpr uint32_t kSet1BindingCount = 23u;
+
+VkDeviceSize alignUp(VkDeviceSize v, VkDeviceSize align) {
+    return (v + align - 1) & ~(align - 1);
+}
+
+bool isFiniteVec3(glm::vec3 v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+VkShaderModule loadHairRenderShader(Gpu& gpu, const char* entry, bool cooked) {
+    auto path = executableDirectory() / "shaders" / (cooked ? "cooked" : "") / (std::string(entry) + ".spv");
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    auto len = static_cast<std::streamoff>(file.tellg());
+    if (len <= 0 || len % 4 != 0) throw std::runtime_error("Missing or invalid hair shader: " + path.string());
+    std::vector<uint32_t> code(static_cast<size_t>(len) / 4);
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(code.data()), len))
+        throw std::runtime_error("Cannot read hair shader: " + path.string());
+    auto info = vkInfo<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+    info.codeSize = static_cast<size_t>(len);
+    info.pCode = code.data();
+    VkShaderModule mod{};
+    VK_CHECK(vkCreateShaderModule(gpu.device, &info, nullptr, &mod));
+    return mod;
+}
+
+void memoryBarrier(VkCommandBuffer cmd,
+                   VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                   VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+    auto b = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+    b.srcStageMask = srcStage;
+    b.srcAccessMask = srcAccess;
+    b.dstStageMask = dstStage;
+    b.dstAccessMask = dstAccess;
+    auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+struct HairImage {
+    Gpu* gpu{};
+    VkImage image{};
+    VkImageView view{};
+    VmaAllocation allocation{};
+    VkFormat format{};
+    VkExtent2D extent{};
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    HairImage() = default;
+    ~HairImage() { reset(); }
+    HairImage(const HairImage&) = delete;
+    HairImage& operator=(const HairImage&) = delete;
+    HairImage(HairImage&& o) noexcept { *this = std::move(o); }
+    HairImage& operator=(HairImage&& o) noexcept {
+        if (this != &o) {
+            reset();
+            gpu = o.gpu; image = o.image; view = o.view; allocation = o.allocation;
+            format = o.format; extent = o.extent; samples = o.samples; layout = o.layout;
+            o.gpu = nullptr; o.image = {}; o.view = {}; o.allocation = {};
+            o.extent = {}; o.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
+        return *this;
+    }
+
+    void reset() {
+        if (gpu) {
+            if (view) vkDestroyImageView(gpu->device, view, nullptr);
+            if (image) vmaDestroyImage(gpu->allocator, image, allocation);
+        }
+        gpu = nullptr; image = {}; view = {}; allocation = {};
+        extent = {}; layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+
+    void create(Gpu& g, VkExtent2D size, VkFormat fmt, VkImageUsageFlags usage,
+                VkSampleCountFlagBits sampleCount = VK_SAMPLE_COUNT_1_BIT) {
+        reset();
+        gpu = &g;
+        format = fmt;
+        extent = size;
+        samples = sampleCount;
+        layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        auto info = vkInfo<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.extent = {std::max(1u, size.width), std::max(1u, size.height), 1u};
+        info.format = fmt;
+        info.mipLevels = 1;
+        info.arrayLayers = 1;
+        info.samples = sampleCount;
+        info.usage = usage;
+        VmaAllocationCreateInfo mem{};
+        mem.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        VK_CHECK(vmaCreateImage(g.allocator, &info, &mem, &image, &allocation, nullptr));
+
+        auto viewInfo = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        viewInfo.image = image;
+        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.format = fmt;
+        viewInfo.subresourceRange = {aspect(fmt), 0, 1, 0, 1};
+        VK_CHECK(vkCreateImageView(g.device, &viewInfo, nullptr, &view));
+    }
+
+    void transition(VkCommandBuffer cmd, VkImageLayout newLayout,
+                    VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                    VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess,
+                    bool discardOld = false) {
+        const VkImageLayout oldL = discardOld ? VK_IMAGE_LAYOUT_UNDEFINED : layout;
+        auto b = vkInfo<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.srcStageMask = oldL == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : srcStage;
+        b.srcAccessMask = oldL == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : srcAccess;
+        b.dstStageMask = dstStage;
+        b.dstAccessMask = dstAccess;
+        b.oldLayout = oldL;
+        b.newLayout = newLayout;
+        b.image = image;
+        b.subresourceRange = {aspect(format), 0, 1, 0, 1};
+        auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &dep);
+        layout = newLayout;
+    }
+};
+
+struct ProxyBlas {
+    Gpu* gpu{};
+    VkAccelerationStructureKHR handle{};
+    VkDeviceAddress address{};
+    Buffer storage;
+    Buffer scratch;
+    VkDeviceSize alignment = 256;
+    std::vector<VkAccelerationStructureGeometryKHR> geoms;
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
+    std::vector<uint32_t> primCounts;
+    VkAccelerationStructureBuildGeometryInfoKHR build{};
+    bool valid = false;
+
+    ~ProxyBlas() { reset(); }
+    void reset() {
+        if (gpu && handle) vkDestroyAccelerationStructureKHR(gpu->device, handle, nullptr);
+        handle = {};
+        address = 0;
+        storage.reset();
+        scratch.reset();
+        geoms.clear();
+        ranges.clear();
+        primCounts.clear();
+        valid = false;
+        gpu = nullptr;
+    }
+
+    void init(Gpu& g, const HairSimGpu& sim) {
+        reset();
+        const uint32_t opTris = sim.proxyOpaqueIndexCount() / 3u;
+        const uint32_t mkTris = sim.proxyMaskedIndexCount() / 3u;
+        const uint32_t vCount = sim.proxyVertexCount();
+        if (vCount == 0u || (opTris == 0u && mkTris == 0u)) return;
+
+        gpu = &g;
+        auto limits = vkInfo<VkPhysicalDeviceAccelerationStructurePropertiesKHR>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR);
+        auto props = vkInfo<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+        props.pNext = &limits;
+        vkGetPhysicalDeviceProperties2(g.physical, &props);
+        alignment = std::max<VkDeviceSize>(1, limits.minAccelerationStructureScratchOffsetAlignment);
+
+        auto addGeom = [&](uint32_t firstIndex, uint32_t triCount, bool opaque) {
+            if (!triCount) return;
+            auto geo = vkInfo<VkAccelerationStructureGeometryKHR>(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR);
+            geo.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            geo.flags = opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR
+                               : VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+            auto& tr = geo.geometry.triangles;
+            tr.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            tr.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            tr.vertexData.deviceAddress = sim.proxyVertices().address();
+            tr.vertexStride = sizeof(Vertex);
+            tr.maxVertex = vCount - 1u;
+            tr.indexType = VK_INDEX_TYPE_UINT32;
+            tr.indexData.deviceAddress = sim.proxyIndices().address() + VkDeviceSize(firstIndex) * sizeof(uint32_t);
+            geoms.push_back(geo);
+            VkAccelerationStructureBuildRangeInfoKHR rng{};
+            rng.primitiveCount = triCount;
+            ranges.push_back(rng);
+            primCounts.push_back(triCount);
+        };
+        addGeom(0u, opTris, true);
+        addGeom(sim.proxyOpaqueIndexCount(), mkTris, false);
+
+        build = vkInfo<VkAccelerationStructureBuildGeometryInfoKHR>(
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR);
+        build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+                      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+        build.geometryCount = static_cast<uint32_t>(geoms.size());
+        build.pGeometries = geoms.data();
+
+        auto sizes = vkInfo<VkAccelerationStructureBuildSizesInfoKHR>(
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR);
+        vkGetAccelerationStructureBuildSizesKHR(g.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                                                &build, primCounts.data(), &sizes);
+
+        storage.create(g, sizes.accelerationStructureSize,
+                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+        auto ci = vkInfo<VkAccelerationStructureCreateInfoKHR>(VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR);
+        ci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        ci.buffer = storage.handle;
+        ci.size = storage.bytes;
+        VK_CHECK(vkCreateAccelerationStructureKHR(g.device, &ci, nullptr, &handle));
+        build.dstAccelerationStructure = handle;
+
+        const VkDeviceSize scratchNeed = std::max(sizes.buildScratchSize, sizes.updateScratchSize) + alignment;
+        scratch.create(g, scratchNeed,
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+
+        auto ai = vkInfo<VkAccelerationStructureDeviceAddressInfoKHR>(
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR);
+        ai.accelerationStructure = handle;
+        address = vkGetAccelerationStructureDeviceAddressKHR(g.device, &ai);
+        valid = true;
+    }
+
+    void record(VkCommandBuffer cmd, bool rebuild) {
+        if (!valid) return;
+        build.mode = rebuild ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+                             : VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+        build.srcAccelerationStructure = rebuild ? VK_NULL_HANDLE : handle;
+        build.scratchData.deviceAddress = alignUp(scratch.address(), alignment);
+        const auto* rPtr = ranges.data();
+        vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build, &rPtr);
+        memoryBarrier(cmd,
+                      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+    }
+};
+} // namespace
+
+// --- Pure CPU helpers ---
+
+HairCoverageResult resolveHairCoverage(std::span<const HairCoverageSample> frontSamples,
+                                       float totalTau, const glm::vec3& bulkColor) {
+    HairCoverageResult out{};
+    const float tau = (std::isfinite(totalTau) && totalTau > 0.0f) ? std::min(totalTau, 32.0f) : 0.0f;
+    const float A = std::clamp(1.0f - std::exp(-tau), 0.0f, 1.0f);
+    out.alpha = A;
+    if (A <= 1e-6f) return out;
+
+    std::array<HairCoverageSample, 4> sorted{};
+    uint32_t count = 0;
+    for (const auto& s : frontSamples) {
+        if (count >= 4u) break;
+        if (!std::isfinite(s.coverage) || !std::isfinite(s.depth) || !isFiniteVec3(s.color)) continue;
+        if (s.coverage <= 0.0f) continue;
+        sorted[count++] = s;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t j = i + 1; j < count; ++j) {
+            if (sorted[j].depth > sorted[i].depth) std::swap(sorted[i], sorted[j]);
+        }
+    }
+
+    float tFront = 1.0f;
+    glm::vec3 frontPremul{0.0f};
+    for (uint32_t i = 0; i < count; ++i) {
+        const float a = std::clamp(sorted[i].coverage, 0.0f, 1.0f);
+        const float frontUsed = 1.0f - tFront;
+        const float contrib = std::min(tFront * a, std::max(0.0f, A - frontUsed));
+        frontPremul += contrib * glm::max(sorted[i].color, glm::vec3(0.0f));
+        tFront *= (1.0f - a);
+    }
+
+    out.frontWeight = std::min(1.0f - tFront, A);
+    out.residualWeight = std::max(0.0f, A - out.frontWeight);
+    const float tauFront = -std::log(std::max(1.0f - out.frontWeight, 1e-4f));
+    out.tauRest = std::max(0.0f, tau - tauFront);
+    const glm::vec3 safeBulk = isFiniteVec3(bulkColor) ? glm::max(bulkColor, glm::vec3(0.0f)) : glm::vec3(0.0f);
+    out.premulColor = frontPremul + out.residualWeight * safeBulk;
+    return out;
+}
+
+uint32_t hairDomBinIndex(float distBehindFrontMeters) {
+    if (!std::isfinite(distBehindFrontMeters) || distBehindFrontMeters < 0.002f) return 0u;
+    if (distBehindFrontMeters < 0.008f) return 1u;
+    if (distBehindFrontMeters < 0.032f) return 2u;
+    return 3u;
+}
+
+float hairDomStrandOpticalDepth(float alphaOne, uint32_t stride, bool isWisp) {
+    if (!std::isfinite(alphaOne) || alphaOne <= 0.0f) return 0.0f;
+    const float a = std::clamp(alphaOne, 0.0f, 0.99f);
+    const float weight = isWisp ? 1.0f : static_cast<float>(std::max(1u, stride));
+    return weight * (-std::log(std::max(1.0f - a, 1e-4f)));
+}
+
+float hairDomTransmittance(float distBehindFrontMeters, const std::array<float, 4>& binTau) {
+    if (!std::isfinite(distBehindFrontMeters) || distBehindFrontMeters <= 0.0f) return 1.0f;
+    auto sat = [](float v) { return std::clamp(v, 0.0f, 1.0f); };
+    const float u = distBehindFrontMeters;
+    const float t0 = (std::isfinite(binTau[0]) && binTau[0] > 0.0f) ? binTau[0] : 0.0f;
+    const float t1 = (std::isfinite(binTau[1]) && binTau[1] > 0.0f) ? binTau[1] : 0.0f;
+    const float t2 = (std::isfinite(binTau[2]) && binTau[2] > 0.0f) ? binTau[2] : 0.0f;
+    const float t3 = (std::isfinite(binTau[3]) && binTau[3] > 0.0f) ? binTau[3] : 0.0f;
+    const float tau = t0 * sat(u / 0.002f)
+                    + t1 * sat((u - 0.002f) / 0.006f)
+                    + t2 * sat((u - 0.008f) / 0.024f)
+                    + t3 * sat((u - 0.032f) / 0.468f);
+    return std::exp(-tau);
+}
+
+HairLodResolved resolveHairLod(const HairLodInput& in) {
+    HairLodResolved out{};
+    out.activeStrands = std::min(in.activeStrands, in.totalStrands);
+    if (out.activeStrands > 0u && out.activeStrands < in.totalStrands) {
+        out.denseWidthScale = std::min(1.8f, static_cast<float>(in.totalStrands) / static_cast<float>(out.activeStrands));
+    } else {
+        out.denseWidthScale = 1.0f;
+    }
+    if (in.domSize == 0u) out.domSize = 0u;
+    else if (in.domSize <= 256u) out.domSize = 256u;
+    else out.domSize = 512u;
+    out.domStride = std::max(1u, in.domStride);
+    return out;
+}
+
+bool ProxyRebuildTracker::shouldRebuild(float currentSurfaceArea, uint32_t currentTopologyKey) {
+    const bool areaOk = std::isfinite(currentSurfaceArea) && currentSurfaceArea > 1e-6f;
+    if (!built || currentTopologyKey != topologyKey) {
+        built = true;
+        topologyKey = currentTopologyKey;
+        baselineArea = areaOk ? currentSurfaceArea : 0.0f;
+        inflatedFrames = 0u;
+        return true;
+    }
+    if (!areaOk) return false;
+    if (baselineArea <= 1e-6f) {
+        baselineArea = currentSurfaceArea;
+        inflatedFrames = 0u;
+        return false;
+    }
+    if (currentSurfaceArea > 1.5f * baselineArea) {
+        ++inflatedFrames;
+        if (inflatedFrames >= 3u) {
+            baselineArea = currentSurfaceArea;
+            inflatedFrames = 0u;
+            return true;
+        }
+    } else {
+        inflatedFrames = 0u;
+    }
+    return false;
+}
+
+glm::uvec4 computeHairScreenCrop(const glm::mat4& vp, const glm::mat4& headTransform,
+                                 glm::vec3 localMin, glm::vec3 localMax, uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u || !isFiniteVec3(localMin) || !isFiniteVec3(localMax)) return {0u, 0u, 0u, 0u};
+    const float w = static_cast<float>(width);
+    const float h = static_cast<float>(height);
+    float minX = w, minY = h, maxX = 0.0f, maxY = 0.0f;
+    int inFront = 0;
+    for (int ci = 0; ci < 8; ++ci) {
+        const glm::vec3 lp{ci & 1 ? localMax.x : localMin.x,
+                           ci & 2 ? localMax.y : localMin.y,
+                           ci & 4 ? localMax.z : localMin.z};
+        const glm::vec4 wp = headTransform * glm::vec4(lp, 1.0f);
+        const glm::vec4 clip = vp * wp;
+        if (!std::isfinite(clip.x) || !std::isfinite(clip.y) || !std::isfinite(clip.w)) continue;
+        if (clip.w > 0.05f) {
+            ++inFront;
+            const float sx = (0.5f * clip.x / clip.w + 0.5f) * w;
+            const float sy = (0.5f * clip.y / clip.w + 0.5f) * h;
+            minX = std::min(minX, sx);
+            minY = std::min(minY, sy);
+            maxX = std::max(maxX, sx);
+            maxY = std::max(maxY, sy);
+        }
+    }
+    if (inFront == 0) return {0u, 0u, 0u, 0u};
+    if (inFront < 8) return {0u, 0u, width, height};
+    if (maxX < 0.0f || maxY < 0.0f || minX >= w || minY >= h) return {0u, 0u, 0u, 0u};
+
+    const int pad = 24;
+    const int ix0 = std::max(0, (static_cast<int>(std::floor(minX)) - pad) & ~7);
+    const int iy0 = std::max(0, (static_cast<int>(std::floor(minY)) - pad) & ~7);
+    const int ix1 = std::min(static_cast<int>(width), (static_cast<int>(std::ceil(maxX)) + pad + 7) & ~7);
+    const int iy1 = std::min(static_cast<int>(height), (static_cast<int>(std::ceil(maxY)) + pad + 7) & ~7);
+    if (ix0 >= ix1 || iy0 >= iy1) return {0u, 0u, 0u, 0u};
+    return {static_cast<uint32_t>(ix0), static_cast<uint32_t>(iy0),
+            static_cast<uint32_t>(ix1 - ix0), static_cast<uint32_t>(iy1 - iy0)};
+}
+
+// --- HairRenderer::Impl ---
+
+struct HairRenderer::Impl {
+    Gpu& gpu;
+    Programs& programs;
+    HairSimGpu& sim;
+    bool cookedShaders = false;
+    glm::vec3 restLocalMin{};
+    glm::vec3 restLocalMax{};
+    glm::vec3 liveLocalMin{};
+    glm::vec3 liveLocalMax{};
+
+    HairFrameConfig cfg{};
+    FrameView view{};
+    std::function<void(VkCommandBuffer)> preDisplayHook;
+
+    const Buffer* renderPosBuf[2]{};
+    Buffer paramsBuf;
+    Buffer domFrontBuf;
+    Buffer domBinsBuf;
+    Buffer proxyBoundsBuf;
+    Buffer proxyBoundsReadback;
+    bool proxyBoundsValid = false;
+    float lastMeasuredSurfaceArea = 0.0f;
+
+    ProxyBlas proxyBlas;
+    ProxyRebuildTracker rebuildTracker{};
+    uint32_t topologyKey = 0u;
+    uint32_t rebuildCount = 0u;
+    uint32_t refitCount = 0u;
+    VkAccelerationStructureInstanceKHR proxyInst{};
+    bool proxyInstActive = false;
+
+    VkExtent2D renderSize{};
+    VkExtent2D cropAlloc{};
+    HairImage optDepth;
+    HairImage msaaId;
+    HairImage msaaDepth;
+    std::array<HairImage, 2> indirectTile;
+    HairImage hairRaw;
+    HairImage hairMotion;
+    std::array<HairImage, 2> hairHistory;
+    std::array<HairImage, 2> hairTag;
+    HairImage retiredHist;
+    HairImage retiredTag;
+    uint32_t histSlot = 0u;
+    glm::uvec4 prevCropRect{0u, 0u, 0u, 0u};
+    glm::uvec4 currCropRect{0u, 0u, 0u, 0u};
+    bool forceResetHistory = true;
+    uint32_t activeRenderSlot = 0u;
+    HairParamsGpu activeParams{};
+    HairLodResolved activeLod{};
+    bool frameActive = false;
+    bool frameDomActive = false;
+
+    VkDescriptorSetLayout set1Layout{};
+    VkDescriptorPool descPool{};
+    std::array<VkDescriptorSet, 2> sets1{};
+    VkPipelineLayout pipeLayout{};
+
+    VkPipeline domClearPipe{};
+    VkPipeline domFrontPipe{};
+    VkPipeline domAccumPipe{};
+    VkPipeline proxyBoundsPipe{};
+    VkPipeline optDepthPipe{};
+    VkPipeline seedDepthPipe{};
+    VkPipeline visPipe{};
+    VkPipeline indirectTilePipe{};
+    VkPipeline resolvePipe{};
+    VkPipeline taaPipe{};
+    VkPipeline compositePipe{};
+
+    static constexpr std::array<VkDescriptorType, kSet1BindingCount> kSlotTypes{
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 0: hairStrands
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 1: hairPosCurr
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 2: hairPosPrev
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 3: domFrontOut
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 4: domBinsOut
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 5: proxyBoundsOut
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 6: optDepthTex
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 7: msaaIdTex
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 8: msaaDepthTex
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 9: indirectTileOut
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 10: indirectTileTex
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 11: hairRawOut
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 12: hairRawTex
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 13: hairMotionOut
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 14: hairMotionTex
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 15: hairHistPrevTex
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 16: hairHistCurrOut
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 17: hairHistCurrTex
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 18: hairTagPrevTex
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 19: hairTagCurrOut
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 20: opaqueResolvedTex
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 21: compositedOut
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  // 22: indirectTilePrevTex
+    };
+
+    Impl(Gpu& g, Programs& p, HairSimGpu& s, bool cooked, glm::vec3 bMin, glm::vec3 bMax)
+        : gpu(g), programs(p), sim(s), cookedShaders(cooked),
+          restLocalMin(bMin), restLocalMax(bMax), liveLocalMin(bMin), liveLocalMax(bMax) {
+        renderPosBuf[0] = &sim.renderPositions();
+        renderPosBuf[1] = &sim.previousRenderPositions();
+
+        paramsBuf.create(gpu, sizeof(HairParamsGpu),
+                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        domFrontBuf.create(gpu, VkDeviceSize(kMaxDomSize) * kMaxDomSize * sizeof(uint32_t),
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        domBinsBuf.create(gpu, VkDeviceSize(kMaxDomSize) * kMaxDomSize * 4u * sizeof(uint32_t),
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        proxyBoundsBuf.create(gpu, 8u * sizeof(uint32_t),
+                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        proxyBoundsReadback.create(gpu, 8u * sizeof(uint32_t),
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+
+        // Zero-initialize paramsBuf and DOM buffers so frame 0 descriptors hold finite/empty state.
+        {
+            HairParamsGpu zeroParams{};
+            auto cmd = gpu.begin();
+            vkCmdUpdateBuffer(cmd, paramsBuf.handle, 0, sizeof(zeroParams), &zeroParams);
+            vkCmdFillBuffer(cmd, domFrontBuf.handle, 0, domFrontBuf.bytes, 0xffffffffu);
+            vkCmdFillBuffer(cmd, domBinsBuf.handle, 0, domBinsBuf.bytes, 0u);
+            gpu.finish();
+        }
+
+        topologyKey = sim.proxyVertexCount() ^ (sim.proxyOpaqueIndexCount() * 2654435761u) ^
+                      (sim.proxyMaskedIndexCount() * 2246822519u);
+        proxyBlas.init(gpu, sim);
+
+        createSet1LayoutAndPipelines();
+    }
+
+    ~Impl() {
+        auto destroyPipe = [&](VkPipeline& p) {
+            if (p) vkDestroyPipeline(gpu.device, p, nullptr);
+            p = {};
+        };
+        destroyPipe(domClearPipe);
+        destroyPipe(domFrontPipe);
+        destroyPipe(domAccumPipe);
+        destroyPipe(proxyBoundsPipe);
+        destroyPipe(optDepthPipe);
+        destroyPipe(seedDepthPipe);
+        destroyPipe(visPipe);
+        destroyPipe(indirectTilePipe);
+        destroyPipe(resolvePipe);
+        destroyPipe(taaPipe);
+        destroyPipe(compositePipe);
+        if (pipeLayout) vkDestroyPipelineLayout(gpu.device, pipeLayout, nullptr);
+        if (descPool) vkDestroyDescriptorPool(gpu.device, descPool, nullptr);
+        if (set1Layout) vkDestroyDescriptorSetLayout(gpu.device, set1Layout, nullptr);
+    }
+
+    void createSet1LayoutAndPipelines() {
+        std::array<VkDescriptorSetLayoutBinding, kSet1BindingCount> bindings{};
+        uint32_t nBuf = 0, nSampled = 0, nStorage = 0;
+        for (uint32_t i = 0; i < kSet1BindingCount; ++i) {
+            bindings[i] = {i, kSlotTypes[i], 1u, VK_SHADER_STAGE_ALL, nullptr};
+            if (kSlotTypes[i] == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ++nBuf;
+            else if (kSlotTypes[i] == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ++nSampled;
+            else ++nStorage;
+        }
+        auto lInfo = vkInfo<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+        lInfo.bindingCount = static_cast<uint32_t>(bindings.size());
+        lInfo.pBindings = bindings.data();
+        VK_CHECK(vkCreateDescriptorSetLayout(gpu.device, &lInfo, nullptr, &set1Layout));
+
+        std::array<VkDescriptorPoolSize, 3> poolSizes{{
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nBuf * 2u},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nSampled * 2u},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nStorage * 2u},
+        }};
+        auto pInfo = vkInfo<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        pInfo.maxSets = 2u;
+        pInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
+        pInfo.pPoolSizes = poolSizes.data();
+        VK_CHECK(vkCreateDescriptorPool(gpu.device, &pInfo, nullptr, &descPool));
+
+        std::array<VkDescriptorSetLayout, 2> layouts{set1Layout, set1Layout};
+        auto aInfo = vkInfo<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        aInfo.descriptorPool = descPool;
+        aInfo.descriptorSetCount = 2u;
+        aInfo.pSetLayouts = layouts.data();
+        VK_CHECK(vkAllocateDescriptorSets(gpu.device, &aInfo, sets1.data()));
+
+        std::array<VkDescriptorSetLayout, 2> pipeSetLayouts{programs.setLayout(), set1Layout};
+        auto plInfo = vkInfo<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        plInfo.setLayoutCount = static_cast<uint32_t>(pipeSetLayouts.size());
+        plInfo.pSetLayouts = pipeSetLayouts.data();
+        VK_CHECK(vkCreatePipelineLayout(gpu.device, &plInfo, nullptr, &pipeLayout));
+
+        auto makeCompute = [&](const char* entry) {
+            VkShaderModule mod = loadHairRenderShader(gpu, entry, cookedShaders);
+            auto stage = vkInfo<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+            stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            stage.module = mod;
+            stage.pName = entry;
+            auto ci = vkInfo<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+            ci.stage = stage;
+            ci.layout = pipeLayout;
+            VkPipeline pipe{};
+            VkResult r = vkCreateComputePipelines(gpu.device, {}, 1, &ci, nullptr, &pipe);
+            vkDestroyShaderModule(gpu.device, mod, nullptr);
+            VK_CHECK(r);
+            return pipe;
+        };
+
+        auto makeGraphics = [&](const char* vs, const char* ps, VkFormat colorFmt, VkFormat depthFmt,
+                                VkSampleCountFlagBits samples, bool depthWrite, VkCompareOp depthOp,
+                                bool additiveBlend) {
+            VkShaderModule vsMod = loadHairRenderShader(gpu, vs, cookedShaders);
+            VkShaderModule psMod = loadHairRenderShader(gpu, ps, cookedShaders);
+            VkPipelineShaderStageCreateInfo stages[2]{};
+            stages[0] = vkInfo<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+            stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+            stages[0].module = vsMod;
+            stages[0].pName = vs;
+            stages[1] = vkInfo<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+            stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[1].module = psMod;
+            stages[1].pName = ps;
+
+            auto input = vkInfo<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+            auto assembly = vkInfo<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+            assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            auto viewport = vkInfo<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+            viewport.viewportCount = viewport.scissorCount = 1;
+            auto raster = vkInfo<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+            raster.cullMode = VK_CULL_MODE_NONE;
+            raster.lineWidth = 1.0f;
+            auto sampling = vkInfo<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+            sampling.rasterizationSamples = samples;
+            auto depthTest = vkInfo<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+            depthTest.depthTestEnable = depthFmt != VK_FORMAT_UNDEFINED;
+            depthTest.depthWriteEnable = depthWrite;
+            depthTest.depthCompareOp = depthOp;
+
+            VkPipelineColorBlendAttachmentState att{};
+            att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+            if (additiveBlend) {
+                att.blendEnable = VK_TRUE;
+                att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                att.colorBlendOp = VK_BLEND_OP_ADD;
+                att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                att.alphaBlendOp = VK_BLEND_OP_ADD;
+            }
+            auto blend = vkInfo<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+            blend.attachmentCount = colorFmt != VK_FORMAT_UNDEFINED ? 1u : 0u;
+            blend.pAttachments = colorFmt != VK_FORMAT_UNDEFINED ? &att : nullptr;
+
+            VkDynamicState dynStates[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            auto dynamic = vkInfo<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+            dynamic.dynamicStateCount = 2;
+            dynamic.pDynamicStates = dynStates;
+
+            auto rendering = vkInfo<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+            rendering.colorAttachmentCount = colorFmt != VK_FORMAT_UNDEFINED ? 1u : 0u;
+            rendering.pColorAttachmentFormats = colorFmt != VK_FORMAT_UNDEFINED ? &colorFmt : nullptr;
+            rendering.depthAttachmentFormat = depthFmt;
+
+            auto ci = vkInfo<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+            ci.pNext = &rendering;
+            ci.layout = pipeLayout;
+            ci.stageCount = 2;
+            ci.pStages = stages;
+            ci.pVertexInputState = &input;
+            ci.pInputAssemblyState = &assembly;
+            ci.pViewportState = &viewport;
+            ci.pRasterizationState = &raster;
+            ci.pMultisampleState = &sampling;
+            ci.pDepthStencilState = &depthTest;
+            ci.pColorBlendState = &blend;
+            ci.pDynamicState = &dynamic;
+
+            VkPipeline pipe{};
+            VkResult r = vkCreateGraphicsPipelines(gpu.device, {}, 1, &ci, nullptr, &pipe);
+            vkDestroyShaderModule(gpu.device, vsMod, nullptr);
+            vkDestroyShaderModule(gpu.device, psMod, nullptr);
+            VK_CHECK(r);
+            return pipe;
+        };
+
+        domClearPipe = makeCompute("hairDomClearCS");
+        domFrontPipe = makeCompute("hairDomFrontCS");
+        domAccumPipe = makeCompute("hairDomAccumCS");
+        proxyBoundsPipe = makeCompute("hairProxyBoundsCS");
+        optDepthPipe = makeGraphics("hairOptDepthVS", "hairOptDepthPS",
+                                    VK_FORMAT_R16_SFLOAT, VK_FORMAT_D32_SFLOAT,
+                                    VK_SAMPLE_COUNT_1_BIT, false, VK_COMPARE_OP_GREATER, true);
+        seedDepthPipe = makeGraphics("hairSeedDepthVS", "hairSeedDepthPS",
+                                     VK_FORMAT_UNDEFINED, VK_FORMAT_D32_SFLOAT,
+                                     VK_SAMPLE_COUNT_4_BIT, true, VK_COMPARE_OP_ALWAYS, false);
+        visPipe = makeGraphics("hairVisVS", "hairVisPS",
+                               VK_FORMAT_R32_UINT, VK_FORMAT_D32_SFLOAT,
+                               VK_SAMPLE_COUNT_4_BIT, true, VK_COMPARE_OP_GREATER, false);
+        indirectTilePipe = makeCompute("hairIndirectTileCS");
+        resolvePipe = makeCompute("hairResolveCS");
+        taaPipe = makeCompute("hairTaaCS");
+        compositePipe = makeCompute("hairCompositeCS");
+    }
+
+    void ensureTargets(const FrameView& fv) {
+        retiredHist.reset();
+        retiredTag.reset();
+
+        const bool sizeChanged = renderSize.width != fv.renderSize.width || renderSize.height != fv.renderSize.height;
+        if (sizeChanged) {
+            renderSize = fv.renderSize;
+            optDepth.create(gpu, renderSize, VK_FORMAT_R16_SFLOAT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            forceResetHistory = true;
+            prevCropRect = {0u, 0u, 0u, 0u};
+        }
+
+        // Predict conservative crop size from live head bounds + 0.08 m motion slack so cropAlloc stays tight.
+        const glm::vec3 padMin = liveLocalMin - glm::vec3(0.08f);
+        const glm::vec3 padMax = liveLocalMax + glm::vec3(0.08f);
+        const glm::uvec4 pred = computeHairScreenCrop(fv.vp, sim.headTransform(), padMin, padMax,
+                                                      renderSize.width, renderSize.height);
+        auto roundBucket = [](uint32_t v, uint32_t limit) -> uint32_t {
+            if (limit == 0u) return 64u;
+            const uint32_t b = std::max(256u, ((v + 128u + 255u) & ~255u));
+            return std::min(b, limit);
+        };
+        const uint32_t wantW = pred.z > 0u ? roundBucket(pred.z, renderSize.width) : std::max(256u, cropAlloc.width);
+        const uint32_t wantH = pred.w > 0u ? roundBucket(pred.w, renderSize.height) : std::max(256u, cropAlloc.height);
+        const VkExtent2D targetAlloc{std::min(wantW, std::max(1u, renderSize.width)),
+                                     std::min(wantH, std::max(1u, renderSize.height))};
+
+        const bool allocChanged = !msaaId.image || sizeChanged ||
+                                  targetAlloc.width > cropAlloc.width || targetAlloc.height > cropAlloc.height;
+        if (allocChanged) {
+            cropAlloc = {std::max(targetAlloc.width, sizeChanged ? 0u : cropAlloc.width),
+                         std::max(targetAlloc.height, sizeChanged ? 0u : cropAlloc.height)};
+            cropAlloc.width = std::min(cropAlloc.width, std::max(1u, renderSize.width));
+            cropAlloc.height = std::min(cropAlloc.height, std::max(1u, renderSize.height));
+
+            msaaId.create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SAMPLE_COUNT_4_BIT);
+            msaaDepth.create(gpu, cropAlloc, VK_FORMAT_D32_SFLOAT,
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             VK_SAMPLE_COUNT_4_BIT);
+            hairRaw.create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            hairMotion.create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
+                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
+
+        // Ensure current write history & indirect tile slots match cropAlloc (retaining prev slot extents).
+        const uint32_t currH = histSlot;
+        const uint32_t prevH = 1u - histSlot;
+        const VkExtent2D tileExt{(cropAlloc.width + 7u) / 8u, (cropAlloc.height + 7u) / 8u};
+        if (sizeChanged || !hairHistory[currH].image ||
+            hairHistory[currH].extent.width != cropAlloc.width ||
+            hairHistory[currH].extent.height != cropAlloc.height) {
+            hairHistory[currH].create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            hairTag[currH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
+                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            indirectTile[currH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
+        if (sizeChanged || !hairHistory[prevH].image) {
+            hairHistory[prevH].create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            hairTag[prevH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
+                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            indirectTile[prevH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            forceResetHistory = true;
+        }
+    }
+
+    void updateSet1Descriptors(ImageView opaqueResolved, ImageView compositedTarget) {
+        const uint32_t currH = histSlot;
+        const uint32_t prevH = 1u - histSlot;
+
+        for (uint32_t rs = 0u; rs < 2u; ++rs) {
+            const uint32_t prevRs = 1u - rs;
+            std::array<VkDescriptorBufferInfo, 6> bInfos{{
+                {sim.renderStrands().handle, 0, sim.renderStrands().bytes},
+                {renderPosBuf[rs]->handle, 0, renderPosBuf[rs]->bytes},
+                {renderPosBuf[prevRs]->handle, 0, renderPosBuf[prevRs]->bytes},
+                {domFrontBuf.handle, 0, domFrontBuf.bytes},
+                {domBinsBuf.handle, 0, domBinsBuf.bytes},
+                {proxyBoundsBuf.handle, 0, proxyBoundsBuf.bytes},
+            }};
+            std::array<VkDescriptorImageInfo, 17> iInfos{{
+                {{}, optDepth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},              // 6
+                {{}, msaaId.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},                // 7
+                {{}, msaaDepth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},             // 8
+                {{}, indirectTile[currH].view, VK_IMAGE_LAYOUT_GENERAL},                    // 9
+                {{}, indirectTile[currH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},   // 10
+                {{}, hairRaw.view, VK_IMAGE_LAYOUT_GENERAL},                                // 11
+                {{}, hairRaw.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},               // 12
+                {{}, hairMotion.view, VK_IMAGE_LAYOUT_GENERAL},                             // 13
+                {{}, hairMotion.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},            // 14
+                {{}, hairHistory[prevH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},    // 15
+                {{}, hairHistory[currH].view, VK_IMAGE_LAYOUT_GENERAL},                     // 16
+                {{}, hairHistory[currH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},    // 17
+                {{}, hairTag[prevH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},        // 18
+                {{}, hairTag[currH].view, VK_IMAGE_LAYOUT_GENERAL},                         // 19
+                {{}, opaqueResolved.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},        // 20
+                {{}, compositedTarget.view, VK_IMAGE_LAYOUT_GENERAL},                       // 21
+                {{}, indirectTile[prevH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},   // 22
+            }};
+            std::array<VkWriteDescriptorSet, kSet1BindingCount> writes{};
+            for (uint32_t i = 0; i < kSet1BindingCount; ++i) {
+                writes[i] = vkInfo<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+                writes[i].dstSet = sets1[rs];
+                writes[i].dstBinding = i;
+                writes[i].descriptorCount = 1u;
+                writes[i].descriptorType = kSlotTypes[i];
+                if (i < 6u) writes[i].pBufferInfo = &bInfos[i];
+                else writes[i].pImageInfo = &iInfos[i - 6u];
+            }
+            vkUpdateDescriptorSets(gpu.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        }
+    }
+
+    void readBackLiveBounds() {
+        if (!proxyBoundsValid) return;
+        const auto* data = static_cast<const uint32_t*>(proxyBoundsReadback.read());
+        const uint32_t validTris = data[7];
+        if (validTris == 0u) return;
+
+        auto decodeCoord = [](uint32_t q) {
+            return (static_cast<float>(q) - 1000000.0f) * 1e-4f;
+        };
+        const glm::vec3 lo{decodeCoord(data[0]), decodeCoord(data[1]), decodeCoord(data[2])};
+        const glm::vec3 hi{decodeCoord(data[3]), decodeCoord(data[4]), decodeCoord(data[5])};
+        if (isFiniteVec3(lo) && isFiniteVec3(hi) && lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) {
+            // Track live deformed proxy bounds dynamically (padded for wisps, clamped against runaway outliers)
+            // so real grooms of any length/shape need no test-groom bounds assumptions.
+            const glm::vec3 clampedLo = glm::max(glm::vec3(-2.5f), lo - glm::vec3(0.04f));
+            const glm::vec3 clampedHi = glm::min(glm::vec3(2.5f), hi + glm::vec3(0.04f));
+            liveLocalMin = clampedLo;
+            liveLocalMax = clampedHi;
+        }
+        const float sa = static_cast<float>(data[6]) * (1.0f / 1048576.0f);
+        if (std::isfinite(sa) && sa > 0.0f) lastMeasuredSurfaceArea = sa;
+    }
+
+    void bindSets(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipe) const {
+        vkCmdBindPipeline(cmd, point, pipe);
+        VkDescriptorSet both[2]{programs.set, sets1[activeRenderSlot]};
+        vkCmdBindDescriptorSets(cmd, point, pipeLayout, 0, 2, both, 0, nullptr);
+    }
+
+    void computeDomMatrix(const glm::mat4& headXform, uint32_t domSize,
+                          glm::mat4& outLightVP, float& outDepthSpan, float& outTexelSizeM,
+                          glm::vec3& outWorldCenter, float& outRadius) const {
+        const glm::vec3 localCenter = 0.5f * (liveLocalMin + liveLocalMax);
+        outWorldCenter = glm::vec3(headXform * glm::vec4(localCenter, 1.0f));
+        const float halfDiag = 0.5f * glm::length(liveLocalMax - liveLocalMin);
+        outRadius = std::clamp(halfDiag + 0.06f, 0.26f, 0.85f);
+        outDepthSpan = 2.0f * outRadius + 0.30f;
+        outTexelSizeM = domSize > 0u ? (2.0f * outRadius) / static_cast<float>(domSize) : 0.001f;
+
+        glm::vec3 lightL = view.sunDir;
+        const float l2 = glm::dot(lightL, lightL);
+        lightL = (std::isfinite(l2) && l2 > 1e-8f) ? (lightL / std::sqrt(l2)) : glm::vec3(0.0f, 1.0f, 0.0f);
+        const glm::vec3 refUp = std::abs(lightL.y) > 0.99f ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+        const glm::vec3 lightU = glm::normalize(glm::cross(refUp, lightL));
+        const glm::vec3 lightV = glm::cross(lightL, lightU);
+
+        // Snap DOM center to light-space texel increments so slow linear translation does not swim DOM texels.
+        const float snappedU = std::round(glm::dot(outWorldCenter, lightU) / outTexelSizeM) * outTexelSizeM;
+        const float snappedV = std::round(glm::dot(outWorldCenter, lightV) / outTexelSizeM) * outTexelSizeM;
+        const float projL = glm::dot(outWorldCenter, lightL);
+        const glm::vec3 snappedCenter = lightU * snappedU + lightV * snappedV + lightL * projL;
+
+        const glm::vec3 lightEye = snappedCenter + lightL * (outRadius + 0.15f);
+        const glm::mat4 lightView = glm::lookAt(lightEye, snappedCenter, lightV);
+        const glm::mat4 lightProj = glm::ortho(-outRadius, outRadius, -outRadius, outRadius,
+                                               0.01f, outDepthSpan + 0.01f);
+        outLightVP = lightProj * lightView;
+    }
+};
+
+HairRenderer::HairRenderer(Gpu& gpu, Programs& programs, HairSimGpu& sim, bool cookedShaders,
+                           glm::vec3 localBoundsMin, glm::vec3 localBoundsMax)
+    : impl_(std::make_unique<Impl>(gpu, programs, sim, cookedShaders, localBoundsMin, localBoundsMax)) {}
+
+HairRenderer::~HairRenderer() = default;
+
+void HairRenderer::setConfig(const HairFrameConfig& config) { impl_->cfg = config; }
+const HairFrameConfig& HairRenderer::config() const { return impl_->cfg; }
+void HairRenderer::setPreDisplayHook(std::function<void(VkCommandBuffer)> hook) {
+    impl_->preDisplayHook = std::move(hook);
+}
+
+void HairRenderer::bindSceneDescriptors(Programs& programs) const {
+    programs.buffer(Binding::hairParams, impl_->paramsBuf);
+    programs.buffer(Binding::hairDomFront, impl_->domFrontBuf);
+    programs.buffer(Binding::hairDomBins, impl_->domBinsBuf);
+    programs.buffer(Binding::hairProxyVertices, impl_->sim.proxyVertices());
+    programs.buffer(Binding::hairProxyIndices, impl_->sim.proxyIndices());
+}
+
+void HairRenderer::prepare(const FrameView& view) {
+    impl_->view = view;
+    impl_->readBackLiveBounds();
+    impl_->histSlot = 1u - impl_->histSlot;
+    impl_->ensureTargets(view);
+    impl_->updateSet1Descriptors(view.opaqueResolved, view.compositedTarget);
+}
+
+bool HairRenderer::worldBounds(glm::vec3& outMin, glm::vec3& outMax) const {
+    if (!impl_->cfg.visible || impl_->sim.strandCount() == 0u) return false;
+    const glm::mat4 head = impl_->sim.headTransform();
+    glm::vec3 lo(std::numeric_limits<float>::infinity());
+    glm::vec3 hi(-std::numeric_limits<float>::infinity());
+    const glm::vec3 bMin = impl_->liveLocalMin - glm::vec3(0.08f);
+    const glm::vec3 bMax = impl_->liveLocalMax + glm::vec3(0.08f);
+    for (int ci = 0; ci < 8; ++ci) {
+        const glm::vec3 p{ci & 1 ? bMax.x : bMin.x, ci & 2 ? bMax.y : bMin.y, ci & 4 ? bMax.z : bMin.z};
+        const glm::vec3 w = glm::vec3(head * glm::vec4(p, 1.0f));
+        lo = glm::min(lo, w);
+        hi = glm::max(hi, w);
+    }
+    if (!isFiniteVec3(lo) || !isFiniteVec3(hi)) return false;
+    outMin = lo;
+    outMax = hi;
+    return true;
+}
+
+void HairRenderer::recordDeform(VkCommandBuffer cmd) {
+    auto& d = *impl_;
+    d.activeLod = resolveHairLod({d.sim.strandCount(), d.cfg.activeStrandCount, d.cfg.domSize, d.cfg.domStride});
+
+    // 1. Run queued hair solver ticks, optional pre-display hook (e.g. poison test), and display expand + proxy deform.
+    d.sim.recordSolve(cmd);
+    if (d.preDisplayHook) {
+        auto hook = std::move(d.preDisplayHook);
+        d.preDisplayHook = nullptr;
+        hook(cmd);
+    }
+    if (d.cfg.visible && d.activeLod.activeStrands > 0u) {
+        d.sim.recordDisplay(cmd, d.cfg.displayAlpha, d.activeLod.activeStrands);
+    } else if (d.cfg.visible) {
+        d.sim.recordProxyDeform(cmd, d.cfg.displayAlpha);
+    }
+
+    // 2. Capture the newly-swapped render position buffer slot and updated head transforms.
+    d.activeRenderSlot = (d.sim.renderPositions().handle == d.renderPosBuf[0]->handle) ? 0u : 1u;
+    const glm::mat4 head = d.sim.headTransform();
+    const glm::mat4 prevHead = d.sim.previousHeadTransform();
+
+    // 3. Compute exact screen crop clamped to cropAlloc, and sun-space DOM orthographic projection.
+    glm::uvec4 crop{0u, 0u, 0u, 0u};
+    if (d.cfg.visible && d.activeLod.activeStrands > 0u) {
+        crop = computeHairScreenCrop(d.view.vp, head, d.liveLocalMin, d.liveLocalMax,
+                                     d.renderSize.width, d.renderSize.height);
+        crop.z = std::min(crop.z, d.cropAlloc.width);
+        crop.w = std::min(crop.w, d.cropAlloc.height);
+        if (crop.x + crop.z > d.renderSize.width) crop.x = d.renderSize.width - crop.z;
+        if (crop.y + crop.w > d.renderSize.height) crop.y = d.renderSize.height - crop.w;
+    }
+    d.currCropRect = crop;
+    d.frameActive = d.cfg.visible && d.activeLod.activeStrands > 0u && crop.z > 0u && crop.w > 0u;
+    d.frameDomActive = d.cfg.visible && d.activeLod.activeStrands > 0u &&
+                       d.activeLod.domSize > 0u && d.view.sunIrradiance > 0.0f;
+
+    glm::mat4 lightVP{1.0f};
+    float domDepthSpan = 0.90f;
+    float domTexelSizeM = 0.001f;
+    glm::vec3 worldCenter{0.0f};
+    float worldRadius = 0.30f;
+    d.computeDomMatrix(head, d.activeLod.domSize, lightVP, domDepthSpan, domTexelSizeM, worldCenter, worldRadius);
+
+    const bool resetHist = d.forceResetHistory || d.cfg.resetHistory || !d.view.historyValid;
+    const uint32_t flags = (d.frameActive ? 1u : 0u) | (resetHist ? 2u : 0u) | (d.frameDomActive ? 4u : 0u);
+    const uint32_t prevH = 1u - d.histSlot;
+
+    HairParamsGpu hp{};
+    hp.headTransform = head;
+    hp.prevHeadTransform = prevHead;
+    hp.currUnjitteredVP = d.view.unjitteredVP;
+    hp.lightVP = lightVP;
+    hp.baseAlbedoRough = {glm::clamp(d.cfg.material.baseAlbedo, glm::vec3(1e-4f), glm::vec3(0.98f)),
+                          std::clamp(d.cfg.material.baseRoughness, 0.15f, 0.95f)};
+    hp.shadingTuning = {std::clamp(d.cfg.material.pigmentVariation, 0.0f, 0.8f),
+                        std::max(0.0f, d.cfg.material.multipleScatterGain),
+                        std::clamp(d.cfg.material.forwardScatterFraction, 0.0f, 0.85f),
+                        d.activeLod.denseWidthScale};
+    hp.domInfo = {domDepthSpan, domTexelSizeM,
+                  std::clamp(d.cfg.material.taaBlendMin, 0.04f, 0.5f),
+                  std::clamp(d.cfg.material.taaBlendMax, 0.04f, 1.0f)};
+    hp.headCenterBound = {worldCenter, worldRadius};
+    hp.counts = {d.activeLod.activeStrands, d.sim.pointsPerStrand(), d.activeLod.domSize, d.activeLod.domStride};
+    hp.proxyCounts = {d.sim.proxyOpaqueIndexCount(), d.sim.proxyMaskedIndexCount(), d.sim.proxyVertexCount(), flags};
+    hp.cropRect = crop;
+    hp.prevCropRect = d.prevCropRect;
+    hp.allocExtents = {d.cropAlloc.width, d.cropAlloc.height,
+                       d.hairHistory[prevH].extent.width, d.hairHistory[prevH].extent.height};
+    d.activeParams = hp;
+
+    vkCmdUpdateBuffer(cmd, d.paramsBuf.handle, 0, sizeof(hp), &hp);
+    memoryBarrier(cmd,
+                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_UNIFORM_READ_BIT);
+
+    // 4. Compute deformed proxy AABB & surface area (read back cleanly next frame with zero stall).
+    const uint32_t totalProxyTris = (d.sim.proxyOpaqueIndexCount() + d.sim.proxyMaskedIndexCount()) / 3u;
+    if (d.cfg.visible && totalProxyTris > 0u) {
+        const std::array<uint32_t, 8> initBounds{0xffffffffu, 0xffffffffu, 0xffffffffu, 0u, 0u, 0u, 0u, 0u};
+        vkCmdUpdateBuffer(cmd, d.proxyBoundsBuf.handle, 0, sizeof(initBounds), initBounds.data());
+        memoryBarrier(cmd,
+                      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.proxyBoundsPipe);
+        vkCmdDispatch(cmd, (totalProxyTris + 63u) / 64u, 1u, 1u);
+        memoryBarrier(cmd,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferCopy cp{0, 0, d.proxyBoundsBuf.bytes};
+        vkCmdCopyBuffer(cmd, d.proxyBoundsBuf.handle, d.proxyBoundsReadback.handle, 1, &cp);
+        memoryBarrier(cmd,
+                      VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        d.proxyBoundsValid = true;
+    }
+
+    d.forceResetHistory = false;
+    d.prevCropRect = d.frameActive ? crop : glm::uvec4{0u, 0u, 0u, 0u};
+}
+
+void HairRenderer::recordProxyBlas(VkCommandBuffer cmd) {
+    auto& d = *impl_;
+    d.proxyInstActive = false;
+    if (!d.cfg.visible || !d.proxyBlas.valid) return;
+
+    const bool rebuild = d.rebuildTracker.shouldRebuild(d.lastMeasuredSurfaceArea, d.topologyKey);
+    d.proxyBlas.record(cmd, rebuild);
+    if (rebuild) ++d.rebuildCount;
+    else ++d.refitCount;
+
+    const glm::mat4 head = d.sim.headTransform();
+    d.proxyInst = {};
+    d.proxyInst.instanceCustomIndex = kProxyInstanceId;
+    d.proxyInst.mask = kProxyInstanceMask;
+    d.proxyInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+    d.proxyInst.accelerationStructureReference = d.proxyBlas.address;
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 4; ++col)
+            d.proxyInst.transform.matrix[row][col] = head[col][row];
+    d.proxyInstActive = true;
+}
+
+std::span<const VkAccelerationStructureInstanceKHR> HairRenderer::proxyInstances() const {
+    if (!impl_->proxyInstActive) return {};
+    return {&impl_->proxyInst, 1u};
+}
+
+void HairRenderer::recordDom(VkCommandBuffer cmd) {
+    auto& d = *impl_;
+    if (!d.frameDomActive) return;
+    const uint32_t domSize = d.activeLod.domSize;
+    const uint32_t pts = d.sim.pointsPerStrand();
+    if (domSize == 0u || pts < 2u) return;
+    const uint32_t totalSegs = d.activeLod.activeStrands * (pts - 1u);
+
+    d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.domClearPipe);
+    vkCmdDispatch(cmd, (domSize + 7u) / 8u, (domSize + 7u) / 8u, 1u);
+    memoryBarrier(cmd,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.domFrontPipe);
+    vkCmdDispatch(cmd, (totalSegs + 63u) / 64u, 1u, 1u);
+    memoryBarrier(cmd,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.domAccumPipe);
+    vkCmdDispatch(cmd, (totalSegs + 63u) / 64u, 1u, 1u);
+    memoryBarrier(cmd,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+}
+
+void HairRenderer::recordOpticalDepth(VkCommandBuffer cmd, ImageView opaqueDepth) {
+    auto& d = *impl_;
+    if (!d.frameActive) {
+        if (d.optDepth.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            d.optDepth.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+        }
+        return;
+    }
+
+    const uint32_t pts = d.sim.pointsPerStrand();
+    const uint32_t totalSegs = pts >= 2u ? d.activeLod.activeStrands * (pts - 1u) : 0u;
+    const glm::uvec4 crop = d.currCropRect;
+
+    d.optDepth.transition(cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, true);
+
+    auto colAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    colAtt.imageView = d.optDepth.view;
+    colAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    colAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    colAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+    auto depAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    depAtt.imageView = opaqueDepth.view;
+    depAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    depAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depAtt.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+
+    auto ri = vkInfo<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    ri.renderArea = {{static_cast<int32_t>(crop.x), static_cast<int32_t>(crop.y)}, {crop.z, crop.w}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &colAtt;
+    ri.pDepthAttachment = &depAtt;
+
+    vkCmdBeginRendering(cmd, &ri);
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(d.renderSize.width), static_cast<float>(d.renderSize.height), 0.0f, 1.0f};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &ri.renderArea);
+    d.bindSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.optDepthPipe);
+    if (totalSegs > 0u) vkCmdDraw(cmd, totalSegs * 6u, 1u, 0u, 0u);
+    vkCmdEndRendering(cmd);
+
+    d.optDepth.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+void HairRenderer::recordVisibility(VkCommandBuffer cmd) {
+    auto& d = *impl_;
+    if (!d.frameActive) {
+        if (d.msaaId.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            d.msaaId.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+        }
+        if (d.msaaDepth.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            d.msaaDepth.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+        }
+        return;
+    }
+
+    const uint32_t pts = d.sim.pointsPerStrand();
+    const uint32_t totalSegs = pts >= 2u ? d.activeLod.activeStrands * (pts - 1u) : 0u;
+    const glm::uvec4 crop = d.currCropRect;
+    const VkRect2D area{{0, 0}, {crop.z, crop.w}};
+    const VkViewport vp{0.0f, 0.0f, static_cast<float>(crop.z), static_cast<float>(crop.w), 0.0f, 1.0f};
+
+    // Pass 1: seed cropped 4x MSAA depth buffer from 1x opaque scene depth.
+    d.msaaDepth.transition(cmd, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                           true);
+    {
+        auto depAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+        depAtt.imageView = d.msaaDepth.view;
+        depAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        depAtt.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        depAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        auto ri = vkInfo<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+        ri.renderArea = area;
+        ri.layerCount = 1;
+        ri.pDepthAttachment = &depAtt;
+
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &area);
+        d.bindSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.seedDepthPipe);
+        vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
+        vkCmdEndRendering(cmd);
+    }
+
+    // Ensure seeded 4x depth is visible to early-Z before strand rasterization.
+    d.msaaDepth.transition(cmd, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+
+    // Pass 2: 4x MSAA strand segment ID + reversed-Z depth pass.
+    d.msaaId.transition(cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, true);
+    {
+        auto idAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+        idAtt.imageView = d.msaaId.view;
+        idAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        idAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        idAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        auto depAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+        depAtt.imageView = d.msaaDepth.view;
+        depAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        depAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        depAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        auto ri = vkInfo<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+        ri.renderArea = area;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &idAtt;
+        ri.pDepthAttachment = &depAtt;
+
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &area);
+        d.bindSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.visPipe);
+        if (totalSegs > 0u) vkCmdDraw(cmd, totalSegs * 6u, 1u, 0u, 0u);
+        vkCmdEndRendering(cmd);
+    }
+
+    d.msaaId.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    d.msaaDepth.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+void HairRenderer::recordIndirectTiles(VkCommandBuffer cmd) {
+    auto& d = *impl_;
+    const uint32_t currH = d.histSlot;
+    const uint32_t prevH = 1u - d.histSlot;
+    if (!d.frameActive) {
+        if (d.indirectTile[currH].layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            d.indirectTile[currH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+        }
+        return;
+    }
+
+    if (d.indirectTile[prevH].layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        d.indirectTile[prevH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+    }
+
+    const uint32_t tilesX = (d.currCropRect.z + 7u) / 8u;
+    const uint32_t tilesY = (d.currCropRect.w + 7u) / 8u;
+
+    d.indirectTile[currH].transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                     true);
+    d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.indirectTilePipe);
+    vkCmdDispatch(cmd, (tilesX + 7u) / 8u, (tilesY + 7u) / 8u, 1u);
+    d.indirectTile[currH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+void HairRenderer::recordResolve(VkCommandBuffer cmd) {
+    auto& d = *impl_;
+    if (!d.frameActive) {
+        if (d.hairRaw.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            d.hairRaw.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+        }
+        if (d.hairMotion.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            d.hairMotion.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+        }
+        return;
+    }
+
+    d.hairRaw.transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
+    d.hairMotion.transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
+
+    d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.resolvePipe);
+    vkCmdDispatch(cmd, (d.currCropRect.z + 7u) / 8u, (d.currCropRect.w + 7u) / 8u, 1u);
+
+    d.hairRaw.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    d.hairMotion.transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+
+void HairRenderer::recordTaaAndComposite(VkCommandBuffer cmd) {
+    auto& d = *impl_;
+    const uint32_t currH = d.histSlot;
+    const uint32_t prevH = 1u - d.histSlot;
+
+    if (d.frameActive) {
+        if (d.hairHistory[prevH].layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            d.hairHistory[prevH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+        }
+        if (d.hairTag[prevH].layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            d.hairTag[prevH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+        }
+
+        d.hairHistory[currH].transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
+        d.hairTag[currH].transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
+
+        d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.taaPipe);
+        vkCmdDispatch(cmd, (d.currCropRect.z + 7u) / 8u, (d.currCropRect.w + 7u) / 8u, 1u);
+
+        d.hairHistory[currH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        d.hairTag[currH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    } else if (d.hairHistory[currH].layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        d.hairHistory[currH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
+    }
+
+    // Composite resolved premultiplied hair over linear opaque Resolved HDR into Composited before Bloom.
+    d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.compositePipe);
+    vkCmdDispatch(cmd, (d.renderSize.width + 7u) / 8u, (d.renderSize.height + 7u) / 8u, 1u);
+}
+
+uint32_t HairRenderer::proxyRebuildCount() const { return impl_->rebuildCount; }
+uint32_t HairRenderer::proxyRefitCount() const { return impl_->refitCount; }
+glm::uvec4 HairRenderer::lastCropRect() const { return impl_->currCropRect; }
+} // namespace tatara

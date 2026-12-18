@@ -184,6 +184,7 @@ struct Scene {
     std::function<Camera(float)> camera;
     bool followCamera{};
     std::function<void(Frame)> update;
+    std::function<glm::vec3()> subjectPosition;
 
     void advance(float dt, float seconds, Input input = {}, float hours = 12) {
         wind.time = seconds;

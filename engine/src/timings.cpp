@@ -21,7 +21,8 @@ json distribution(std::span<const FrameTime> samples, double FrameTime::* metric
 }
 } // namespace
 
-void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTime> samples) {
+void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTime> samples,
+                 std::optional<glm::vec3> finalPosition) {
     const auto& settings = options.settings;
     json output{
         {"gpu", gpu.properties.deviceName}, {"driver", gpu.driver.driverInfo},
@@ -36,6 +37,8 @@ void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTi
                      {"cpu_ms", distribution(samples, &FrameTime::cpuMs)},
                      {"gpu_ms", distribution(samples, &FrameTime::gpuMs)}}}
     };
+    if (finalPosition)
+        output["final_position"] = {finalPosition->x, finalPosition->y, finalPosition->z};
     auto& frames = output["frames"];
     for (const auto& time : samples) {
         json row{{"frame_ms", time.frameMs}, {"cpu_ms", time.cpuMs}, {"gpu_ms", time.gpuMs},

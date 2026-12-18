@@ -464,18 +464,24 @@ class Cooker(unittest.TestCase):
     def test_character_cameras_and_assembled_glb_precedence(self):
         fig = self.character()
         export = fig.parent
+        cam_path = export / "figure.cameras.json"
+        # Public test figure now ships with figure.cameras.json; verify it cooks cleanly first.
+        out_default = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes, 11 clips, 4 cameras", out_default)
+
         # Missing <character>.cameras.json is valid for rigs without reference views.
+        cam_path.unlink()
         out = self.cook()
         self.assertIn("figure: 26 joints, 1 meshes, 11 clips", out)
         self.assertNotIn("cameras", out)
 
-        # Stray partial GLB beside <character>.glb is ignored when assembled <character>.glb exists.
+        # Stray partial GLB beside <character>.glb is ignored and logged when assembled <character>.glb exists.
         shutil.copyfile(fig, export / "figure-base.glb")
         out = self.cook()
         self.assertIn("figure: 26 joints, 1 meshes, 11 clips", out)
+        self.assertIn("figure: ignoring figure-base.glb because figure.glb exists", out)
 
         # Valid <character>.cameras.json cooks cleanly with zero mesh/texture/clip rebuilds.
-        cam_path = export / "figure.cameras.json"
         rig_path = self.out / "figure.rig"
         before_rig = rig_path.read_bytes()
         valid = {

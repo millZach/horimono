@@ -123,7 +123,10 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
             start = end;
         } else if (i + 1 == options.warmup) start = Clock::now();
     }
-    if (!samples.empty()) saveTimings(options, gpu, samples);
+    if (!samples.empty()) {
+        auto finalPos = scene.subjectPosition ? std::optional(scene.subjectPosition()) : std::nullopt;
+        saveTimings(options, gpu, samples, finalPos);
+    }
     renderer.save(options.capture);
     std::cout << "Captured " << options.frames << " frames at " << options.width << 'x' << options.height
               << " -> " << options.capture << '\n';
@@ -198,6 +201,9 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
         if (options.testWindow) test.presented(window, target);
         if (options.script || options.maxWindowFrames) {
             ++scriptedFrame;
+            if (scriptedFrame == 1 || scriptedFrame % 20 == 0 ||
+                (options.maxWindowFrames && scriptedFrame == options.maxWindowFrames))
+                std::cout << "Window frame " << scriptedFrame << std::endl;
             if (options.maxWindowFrames && scriptedFrame >= options.maxWindowFrames) running = false;
         }
     }

@@ -125,4 +125,30 @@ TEST_CASE("a cooked rig shares its bind pose, has four-weight vertices and moves
     REQUIRE(trajectories.size() == 11);
     CHECK(trajectories.at("walk").size() == clip.trajectory.size());
     CHECK(glm::length(lightDirection(scene, 7.5f)) == doctest::Approx(1.f));
+
+    // Verify cooked rig reference cameras read back with exact values and posed joints.
+    REQUIRE(rig.cameras.size() == 4);
+    const auto& face = rig.cameras[0];
+    CHECK(face.view.pose.name == "ref-face");
+    CHECK(face.view.pose.position.x == doctest::Approx(0.f));
+    CHECK(face.view.pose.position.y == doctest::Approx(1.55f));
+    CHECK(face.view.pose.position.z == doctest::Approx(1.f));
+    CHECK(face.view.verticalFov == doctest::Approx(24.f));
+    CHECK(face.hour == doctest::Approx(15.5f));
+    CHECK(face.alignLight);
+    CHECK(face.lightAzimuth == doctest::Approx(glm::radians(62.f)));
+    REQUIRE(face.pose.size() == rig.skeleton.size());
+    auto headIt = std::ranges::find(rig.skeleton, "head", &Joint::name);
+    REQUIRE(headIt != rig.skeleton.end());
+    const size_t headIdx = static_cast<size_t>(headIt - rig.skeleton.begin());
+    CHECK(face.pose[headIdx].rotation.y == doctest::Approx(0.0871557f));
+    CHECK(face.pose[headIdx].rotation.w == doctest::Approx(0.9961947f));
+    // Unposed joint inherits rest transform.
+    CHECK(face.pose[0].rotation.w == doctest::Approx(rig.skeleton[0].rest.rotation.w));
+
+    const auto& side = rig.cameras[2];
+    CHECK(side.view.pose.name == "ref-side");
+    CHECK(side.view.pose.position.x == doctest::Approx(4.f));
+    CHECK(side.view.pose.rotation.y == doctest::Approx(0.7071068f));
+    CHECK(side.lightAzimuth == doctest::Approx(glm::radians(57.f)));
 }

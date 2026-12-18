@@ -227,6 +227,7 @@ int main(int argc, char** argv) {
         if (opt.only == "strip-hair-render-validate") runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "validate"); });
         if (opt.only == "strip-hair-render-views")    runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "views"); });
         if (opt.only == "strip-hair-render-cost")     runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "cost"); });
+        if (opt.only == "strip-hair-render-audit")    runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "audit"); });
 
         uint64_t benchPeak = gpu.peakLocalBytes > guardBytes ? (gpu.peakLocalBytes - guardBytes) : gpu.peakLocalBytes;
         vramHoldGuard.reset();

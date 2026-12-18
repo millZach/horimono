@@ -20,15 +20,15 @@ static const float shadowMaxHalf = 60000.0;
 static const float shadowContactMeters = 0.1;
 
 bool isFiniteF(float x) {
-    return !(isnan(x) || isinf(x));
+    return isfinite(x);
 }
 
 bool isFinite3(float3 v) {
-    return !any(isnan(v)) && !any(isinf(v));
+    return isfinite(dot(v, v));
 }
 
 bool isFinite4(float4 v) {
-    return !any(isnan(v)) && !any(isinf(v));
+    return isfinite(dot(v, v));
 }
 
 float linearViewZ(float depth) {
@@ -102,9 +102,12 @@ ShadowGuide unpackShadowGuide(uint packed) {
     return g;
 }
 
+float3 relWorldPointFromZ(int2 pixel, float z) {
+    return z * worldRay((float2(pixel) + 0.5) * frame.size.zw);
+}
+
 float3 worldPointFromZ(int2 pixel, float z) {
-    float depth = shadowNearZ / max(z, shadowNearZ);
-    return worldPoint((float2(pixel) + 0.5) * frame.size.zw, depth);
+    return frame.eyeHours.xyz + relWorldPointFromZ(pixel, z);
 }
 
 // Deterministic 64-frame nested stratified sequence aligned to four 16-frame
@@ -156,18 +159,24 @@ float3 sunSampleDirection(uint2 pixel, uint frameNumber) {
     return safeNormalize(l + delta, l);
 }
 
+float geometricEdgeWeightFast(float zA, float3 nA, float3 pA, bool unA,
+                              float zB, float3 nB, float3 pB, bool unB) {
+    float3 delta = pB - pA;
+    float dist = length(delta);
+    float h = max(zA, zB) / max(1.0, min(shadowState.projInfo.x, shadowState.projInfo.y));
+    float tau = 0.30 * h + 0.035 * dist + 1.12e-4 * (zA + zB);
+    float planeErr = max(abs(dot(nA, delta)), abs(dot(nB, delta)));
+    float wp = 1.0 - smoothstep(tau, 2.0 * tau, planeErr);
+    float nd = dot(nA, nB);
+    // cos(35 deg) = 0.81915, cos(12 deg) = 0.97815
+    float wn = smoothstep(0.81915, 0.97815, nd);
+    if (unA || unB) wn = max(wn, 0.25 * smoothstep(0.5, 0.9, nd));
+    return wp * wn;
+}
+
 float geometricEdgeWeight(ShadowGuide a, float3 pa, ShadowGuide b, float3 pb) {
     if (!a.valid || !b.valid || a.skinned != b.skinned) return 0.0;
-    float3 delta = pb - pa;
-    float dist = length(delta);
-    float h = max(a.z, b.z) / max(1.0, min(shadowState.projInfo.x, shadowState.projInfo.y));
-    float tau = 0.30 * h + 0.035 * dist + 1.12e-4 * (a.z + b.z);
-    float planeErr = max(abs(dot(a.normal, delta)), abs(dot(b.normal, delta)));
-    float wp = 1.0 - smoothstep(tau, 2.0 * tau, planeErr);
-    // cos(35 deg) = 0.81915, cos(12 deg) = 0.97815
-    float wn = smoothstep(0.81915, 0.97815, dot(a.normal, b.normal));
-    if (a.unreliable || b.unreliable) wn = max(wn, 0.25 * smoothstep(0.5, 0.9, dot(a.normal, b.normal)));
-    return wp * wn;
+    return geometricEdgeWeightFast(a.z, a.normal, pa, a.unreliable, b.z, b.normal, pb, b.unreliable);
 }
 
 bool receiverInDirtyCasterShadow(float3 p, float3 l, float tanRho) {

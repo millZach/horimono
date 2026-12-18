@@ -6,11 +6,16 @@
 [[vk::binding(44)]] Texture2D<float4> previousShadowHistoryMap;
 [[vk::binding(45)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> shadowHistoryOut;
 
-struct TileSample {
-    uint raw;
-    uint guide;
+// Pre-decoded tile (40 B/texel, 4 KB/group) so exp2, oct-decode and worldRay
+// run once per texel instead of 9-13x per pixel.
+struct ResolveTile {
+    float2 raw;     // (visibility, blocker distance)
+    float z;        // linear view depth (0 if invalid/sky)
+    uint flags;     // bit 0: valid, bit 1: skinned, bit 2: unreliable
+    float3 normal;
+    float3 relPos;
 };
-groupshared TileSample resolveTile[10][10];
+groupshared ResolveTile resolveTile[10][10];
 
 // Temporal visibility accumulation with 3x3 same-surface statistics,
 // cone-supported blocker propagation, strict freeze eligibility (n in [1,64])
@@ -25,8 +30,14 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
         uint ty = i / 10u;
         uint tx = i - ty * 10u;
         int2 q = clamp(origin + int2(tx, ty), 0, limit);
-        resolveTile[ty][tx].raw = shadowRawMap[q];
-        resolveTile[ty][tx].guide = shadowGuideMap[q];
+        ShadowGuide g = unpackShadowGuide(shadowGuideMap[q]);
+        ResolveTile t;
+        t.raw = unpackShadowRaw(shadowRawMap[q]);
+        t.z = g.z;
+        t.flags = (g.valid ? 1u : 0u) | (g.skinned ? 2u : 0u) | (g.unreliable ? 4u : 0u);
+        t.normal = g.normal;
+        t.relPos = g.valid ? relWorldPointFromZ(q, g.z) : float3(0, 0, 0);
+        resolveTile[ty][tx] = t;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -34,13 +45,12 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     if (any(pixel >= size)) return;
 
     int2 tc = int2(thread.xy) + 1;
-    TileSample centerTile = resolveTile[tc.y][tc.x];
-    ShadowGuide guide = unpackShadowGuide(centerTile.guide);
-    float2 centerRaw = unpackShadowRaw(centerTile.raw);
+    uint centerFlags = resolveTile[tc.y][tc.x].flags;
+    float2 centerRaw = resolveTile[tc.y][tc.x].raw;
     float v = centerRaw.x;
     float dCenter = centerRaw.y;
 
-    if (!guide.valid) {
+    if ((centerFlags & 1u) == 0u) {
         shadowHistoryOut[pixel] = float4(1.0, 1.0, 64.0, 0.0);
         return;
     }
@@ -49,92 +59,122 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
         return;
     }
 
-    float3 p = worldPointFromZ(pixel, guide.z);
+    float centerZ = resolveTile[tc.y][tc.x].z;
+    float3 centerNormal = resolveTile[tc.y][tc.x].normal;
+    float3 centerRelPos = resolveTile[tc.y][tc.x].relPos;
+    bool centerSkinned = (centerFlags & 2u) != 0u;
+    bool centerUnreliable = (centerFlags & 4u) != 0u;
+    uint skinMask = centerFlags & 3u;
+
     float3 sunDir = frame.sun.xyz;
     float tanRho = shadowState.projInfo.z;
-    float hCenter = guide.z / max(1.0, min(shadowState.projInfo.x, shadowState.projInfo.y));
-
-    // Estimate per-pixel on-surface depth slope for jitter-tolerant temporal depth validation.
-    ShadowGuide gL = unpackShadowGuide(resolveTile[tc.y][tc.x - 1].guide);
-    ShadowGuide gR = unpackShadowGuide(resolveTile[tc.y][tc.x + 1].guide);
-    ShadowGuide gU = unpackShadowGuide(resolveTile[tc.y - 1][tc.x].guide);
-    ShadowGuide gD = unpackShadowGuide(resolveTile[tc.y + 1][tc.x].guide);
-    float dzX = 0.0;
-    if (gL.valid && gR.valid && gL.skinned == guide.skinned && gR.skinned == guide.skinned)
-        dzX = min(abs(gR.z - guide.z), abs(guide.z - gL.z));
-    else if (gR.valid && gR.skinned == guide.skinned) dzX = abs(gR.z - guide.z);
-    else if (gL.valid && gL.skinned == guide.skinned) dzX = abs(guide.z - gL.z);
-    float dzY = 0.0;
-    if (gU.valid && gD.valid && gU.skinned == guide.skinned && gD.skinned == guide.skinned)
-        dzY = min(abs(gD.z - guide.z), abs(guide.z - gU.z));
-    else if (gD.valid && gD.skinned == guide.skinned) dzY = abs(gD.z - guide.z);
-    else if (gU.valid && gU.skinned == guide.skinned) dzY = abs(guide.z - gU.z);
-    float dzSlope = min(1.25 * (dzX + dzY), 0.20 * guide.z);
-
-    // 3x3 same-surface current statistics and cone-supported blocker propagation.
-    float sumV = 0.0, sumV2 = 0.0, sumW = 0.0, sumW2 = 0.0;
-    float dProp = dCenter > 0.0 ? dCenter : shadowMaxHalf + 1.0;
-    bool contactVeto = (dCenter > 0.0 && dCenter < shadowContactMeters);
-    [unroll] for (int dy = -1; dy <= 1; ++dy) {
-        [unroll] for (int dx = -1; dx <= 1; ++dx) {
-            TileSample ts = resolveTile[tc.y + dy][tc.x + dx];
-            ShadowGuide ng = unpackShadowGuide(ts.guide);
-            if (!ng.valid) continue;
-            int2 q = clamp(pixel + int2(dx, dy), 0, limit);
-            float3 pq = (dx == 0 && dy == 0) ? p : worldPointFromZ(q, ng.z);
-            float w = (dx == 0 && dy == 0) ? 1.0 : geometricEdgeWeight(guide, p, ng, pq);
-            if (w <= 1e-4) continue;
-            float2 sr = unpackShadowRaw(ts.raw);
-            sumV += w * sr.x;
-            sumV2 += w * sr.x * sr.x;
-            sumW += w;
-            sumW2 += w * w;
-            if ((dx != 0 || dy != 0) && sr.y > 0.0 && w > 0.1) {
-                if (sr.y < shadowContactMeters && w > 0.25) contactVeto = true;
-                float3 lj = sunSampleDirection(uint2(q), frame.controls.x);
-                float3 bj = pq + sr.y * lj;
-                float3 X = bj - p;
-                float s = dot(X, sunDir);
-                float perp = length(X - s * sunDir);
-                if (s > 0.0 && perp <= s * tanRho + 0.5 * hCenter) {
-                    dProp = min(dProp, s);
-                }
-            }
-        }
-    }
-    if (dProp > shadowMaxHalf) dProp = 0.0;
-    float invW = sumW > 1e-5 ? rcp(sumW) : 1.0;
-    float meanM = sumW > 1e-5 ? saturate(sumV * invW) : v;
-    float varS = sumW > 1e-5 ? max(0.0, sumV2 * invW - meanM * meanM) : 0.0;
-    float nEff = sumW2 > 1e-6 ? (sumW * sumW / sumW2) : 1.0;
-
     float3 motion = motionMap[pixel].xyz;
+    bool motionFinite = isFinite3(motion);
     float expectedPrevZ = abs(motion.z);
-    float travel = isFinite3(motion) ? length(motion.xy * frame.size.xy) : 1e6;
-    bool dirty = receiverInDirtyCasterShadow(p, sunDir, tanRho);
+    float travel = motionFinite ? length(motion.xy * frame.size.xy) : 1e6;
+    bool dirty = receiverInDirtyCasterShadow(frame.eyeHours.xyz + centerRelPos, sunDir, tanRho);
     bool sunMoved = (shadowState.flags.y != 0u);
     bool scaleChanged = (shadowState.flags.z != 0u);
-    bool historyAllowed = (frame.controls.w != 0u) && !sunMoved && isFinite3(motion);
+    bool historyAllowed = (frame.controls.w != 0u) && !sunMoved && motionFinite;
     bool stationary = historyAllowed && !dirty && !scaleChanged && (travel <= 0.035);
 
+    // Scalar-only cardinal LDS reads for depth slope and fast uniform interior detection.
+    bool okL = (resolveTile[tc.y][tc.x - 1].flags & 3u) == skinMask;
+    bool okR = (resolveTile[tc.y][tc.x + 1].flags & 3u) == skinMask;
+    bool okU = (resolveTile[tc.y - 1][tc.x].flags & 3u) == skinMask;
+    bool okD = (resolveTile[tc.y + 1][tc.x].flags & 3u) == skinMask;
+    float dzL = abs(centerZ - resolveTile[tc.y][tc.x - 1].z);
+    float dzR = abs(resolveTile[tc.y][tc.x + 1].z - centerZ);
+    float dzU = abs(centerZ - resolveTile[tc.y - 1][tc.x].z);
+    float dzD = abs(resolveTile[tc.y + 1][tc.x].z - centerZ);
+    float dzX = (okL && okR) ? min(dzR, dzL) : (okR ? dzR : (okL ? dzL : 0.0));
+    float dzY = (okU && okD) ? min(dzD, dzU) : (okD ? dzD : (okU ? dzU : 0.0));
+    float dzSlope = min(1.25 * (dzX + dzY), 0.20 * centerZ);
+
+    // Single stationary history fetch: frozen n=64 pixels exit before touching 3x3 math.
+    bool statMatch = false;
+    float4 statHist = 0.0;
     if (stationary) {
         ShadowGuide pg = unpackShadowGuide(previousShadowGuideMap[pixel]);
         float4 ph = previousShadowHistoryMap[pixel];
-        bool match = pg.valid && pg.skinned == guide.skinned && isFinite4(ph) &&
-                     dot(pg.normal, guide.normal) > 0.86603 && // cos(30 deg)
-                     abs(pg.z - expectedPrevZ) <= max(0.015 * expectedPrevZ, dzSlope + 0.005);
-        if (match) {
+        statMatch = pg.valid && pg.skinned == centerSkinned && isFinite4(ph) &&
+                    dot(pg.normal, centerNormal) > 0.86603 && // cos(30 deg)
+                    abs(pg.z - expectedPrevZ) <= max(0.015 * expectedPrevZ, dzSlope + 0.005);
+        if (statMatch) {
             float H = saturate(ph.x);
             float H2 = clamp(ph.y, H * H, 1.0);
             float nPrev = clamp(ph.z, -64.0, 64.0);
             float D = clamp(ph.w, 0.0, shadowMaxHalf);
+            if (nPrev >= 64.0) {
+                shadowHistoryOut[pixel] = float4(H, H2, 64.0, D);
+                return;
+            }
+            statHist = float4(H, H2, nPrev, D);
+        }
+    }
 
-            if (nPrev >= 1.0) {
-                // Strictly clean stationary run: exact arithmetic mean to n = 64, then hold.
-                if (nPrev >= 64.0) {
-                    shadowHistoryOut[pixel] = float4(H, H2, 64.0, D);
-                    return;
+    float2 rL = resolveTile[tc.y][tc.x - 1].raw;
+    float2 rR = resolveTile[tc.y][tc.x + 1].raw;
+    float2 rU = resolveTile[tc.y - 1][tc.x].raw;
+    float2 rD = resolveTile[tc.y + 1][tc.x].raw;
+    bool uniformLit = (v > 0.999 && dCenter == 0.0) &&
+                      (rL.x > 0.999 && rL.y == 0.0) && (rR.x > 0.999 && rR.y == 0.0) &&
+                      (rU.x > 0.999 && rU.y == 0.0) && (rD.x > 0.999 && rD.y == 0.0);
+    bool uniformDark = (v < 0.001 && dCenter >= shadowContactMeters) &&
+                       (rL.x < 0.001 && rL.y >= shadowContactMeters) &&
+                       (rR.x < 0.001 && rR.y >= shadowContactMeters) &&
+                       (rU.x < 0.001 && rU.y >= shadowContactMeters) &&
+                       (rD.x < 0.001 && rD.y >= shadowContactMeters);
+
+    float meanM = v;
+    float varS = 0.0;
+    float nEff = 9.0;
+    float dProp = dCenter;
+    bool contactVeto = (dCenter > 0.0 && dCenter < shadowContactMeters);
+
+    if (!uniformLit && !uniformDark) {
+        float hCenter = centerZ / max(1.0, min(shadowState.projInfo.x, shadowState.projInfo.y));
+        float sumV = v, sumV2 = v * v, sumW = 1.0, sumW2 = 1.0;
+        dProp = dCenter > 0.0 ? dCenter : shadowMaxHalf + 1.0;
+        [loop] for (int dy = -1; dy <= 1; ++dy) {
+            [loop] for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                ResolveTile ts = resolveTile[tc.y + dy][tc.x + dx];
+                if ((ts.flags & 3u) != skinMask) continue;
+                float w = geometricEdgeWeightFast(centerZ, centerNormal, centerRelPos, centerUnreliable,
+                                                  ts.z, ts.normal, ts.relPos, (ts.flags & 4u) != 0u);
+                if (w <= 1e-4) continue;
+                sumV += w * ts.raw.x;
+                sumV2 += w * ts.raw.x * ts.raw.x;
+                sumW += w;
+                sumW2 += w * w;
+                if (ts.raw.y > 0.0 && w > 0.1) {
+                    if (ts.raw.y < shadowContactMeters && w > 0.25) contactVeto = true;
+                    float3 delta = ts.relPos - centerRelPos;
+                    float proj = dot(delta, sunDir);
+                    float s = proj + ts.raw.y;
+                    float3 perpVec = delta - proj * sunDir;
+                    float maxPerp = 2.0 * s * tanRho + 0.5 * hCenter;
+                    if (s > 0.0 && dot(perpVec, perpVec) <= maxPerp * maxPerp) {
+                        dProp = min(dProp, s);
+                    }
                 }
+            }
+        }
+        if (dProp > shadowMaxHalf) dProp = 0.0;
+        float invW = rcp(sumW);
+        meanM = saturate(sumV * invW);
+        varS = max(0.0, sumV2 * invW - meanM * meanM);
+        nEff = sumW * sumW / sumW2;
+    }
+
+    if (stationary) {
+        if (statMatch) {
+            float H = statHist.x;
+            float H2 = statHist.y;
+            float nPrev = statHist.z;
+            float D = statHist.w;
+            if (nPrev >= 1.0) {
                 float nNext = min(64.0, nPrev + 1.0);
                 float alpha = 1.0 / nNext;
                 float HNext = lerp(H, v, alpha);
@@ -151,7 +191,6 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
                 return;
             }
             if (nPrev < 0.0) {
-                // Uncertain/post-motion/scale-resampled history: smooth ramp, never freeze.
                 float conf = min(48.0, max(1.0, abs(nPrev)) + 1.0);
                 float alpha = 1.0 / conf;
                 float HNext = lerp(H, v, alpha);
@@ -168,7 +207,6 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
                 return;
             }
         }
-        // Stationary pixel with rejected/missing previous frame starts a fresh clean cycle.
         shadowHistoryOut[pixel] = float4(v, v * v, 1.0, clamp(dProp, 0.0, shadowMaxHalf));
         return;
     }
@@ -177,7 +215,7 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     float2 prevUV = (float2(pixel) + 0.5) * frame.size.zw + motion.xy;
     if (sunMoved) {
         float nOut = -1.0;
-        if (frame.controls.w != 0u && isFinite3(motion) && all(prevUV > 0.0) && all(prevUV < 1.0)) {
+        if (frame.controls.w != 0u && motionFinite && all(prevUV > 0.0) && all(prevUV < 1.0)) {
             uint2 prevDims;
             previousShadowHistoryMap.GetDimensions(prevDims.x, prevDims.y);
             int2 q = clamp(int2(prevUV * float2(prevDims)), 0, int2(prevDims) - 1);
@@ -188,8 +226,7 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
         return;
     }
     if (!historyAllowed || any(prevUV <= 0.0) || any(prevUV >= 1.0)) {
-        float nInit = (!dirty && !sunMoved && !scaleChanged && travel <= 0.035) ? 1.0 : -1.0;
-        shadowHistoryOut[pixel] = float4(v, v * v, nInit, clamp(dProp, 0.0, shadowMaxHalf));
+        shadowHistoryOut[pixel] = float4(v, v * v, -1.0, clamp(dProp, 0.0, shadowMaxHalf));
         return;
     }
 
@@ -209,8 +246,8 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
             int2 q = base + int2(ox, oy);
             if (any(q < 0) || any(q > prevLimit)) continue;
             ShadowGuide pg = unpackShadowGuide(previousShadowGuideMap[q]);
-            if (!pg.valid || pg.skinned != guide.skinned) continue;
-            if (dot(pg.normal, guide.normal) <= 0.81915) continue; // cos(35 deg)
+            if (!pg.valid || pg.skinned != centerSkinned) continue;
+            if (dot(pg.normal, centerNormal) <= 0.81915) continue; // cos(35 deg)
             if (abs(pg.z - expectedPrevZ) > zTol) continue;
             float4 ph = previousShadowHistoryMap[q];
             if (!isFinite4(ph)) continue;

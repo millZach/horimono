@@ -4,15 +4,21 @@
 [[vk::binding(42)]] Texture2D<uint> shadowGuideMap;
 [[vk::binding(46)]] Texture2D<float4> shadowHistoryMap;
 
+// Pre-decoded per-texel filter tile: decodes guide depth, normal, and
+// camera-relative world position once per texel instead of up to 24x per pixel.
 struct FilterTile {
-    float4 hist;
-    uint guide;
+    float H;        // saturated finite visibility, or -1 if non-finite
+    float D;        // clamped blocker distance
+    float z;        // linear view depth (0 if invalid/sky)
+    uint flags;     // bit 0: valid, bit 1: skinned, bit 2: unreliable
+    float3 normal;
+    float3 relPos;
 };
 groupshared FilterTile filterTile[12][12];
 
 // Penumbra-adaptive edge-stopping spatial reconstruction driven by blocker
 // distance, receiver-plane incidence foreshortening, and residual uncertainty
-// var / |n|. Keeps contact shadows sharp and exits early on confident regions.
+// var / |n|. Keeps contact shadows sharp and exits early on confident uniform regions.
 [numthreads(8, 8, 1)]
 void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     int2 size = int2(frame.size.xy);
@@ -23,8 +29,17 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
         uint ty = i / 12u;
         uint tx = i - ty * 12u;
         int2 q = clamp(origin + int2(tx, ty), 0, limit);
-        filterTile[ty][tx].hist = shadowHistoryMap[q];
-        filterTile[ty][tx].guide = shadowGuideMap[q];
+        float4 h = shadowHistoryMap[q];
+        ShadowGuide g = unpackShadowGuide(shadowGuideMap[q]);
+        bool hOk = isFinite4(h);
+        FilterTile t;
+        t.H = hOk ? saturate(h.x) : -1.0;
+        t.D = hOk ? clamp(h.w, 0.0, shadowMaxHalf) : 0.0;
+        t.z = g.z;
+        t.flags = (g.valid ? 1u : 0u) | (g.skinned ? 2u : 0u) | (g.unreliable ? 4u : 0u);
+        t.normal = g.normal;
+        t.relPos = g.valid ? relWorldPointFromZ(q, g.z) : float3(0, 0, 0);
+        filterTile[ty][tx] = t;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -33,28 +48,39 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
 
     int2 tc = int2(thread.xy) + 2;
     FilterTile center = filterTile[tc.y][tc.x];
-    ShadowGuide guide = unpackShadowGuide(center.guide);
-    float centerH = isFiniteF(center.hist.x) ? saturate(center.hist.x) : 1.0;
-    bool shadowCut = isFiniteF(center.hist.z) && center.hist.z < -0.25 && center.hist.z > -0.75;
+    float4 centerHist = shadowHistoryMap[pixel];
+    float centerH = center.H >= 0.0 ? center.H : 1.0;
+    bool shadowCut = isFiniteF(centerHist.z) && centerHist.z < -0.25 && centerHist.z > -0.75;
+    bool centerValid = (center.flags & 1u) != 0u;
 
-    if (!guide.valid || (frame.controls.y & Effect::filter) == 0 || !isFinite4(center.hist)) {
+    if (!centerValid || (frame.controls.y & Effect::filter) == 0 || center.H < 0.0 || !isFinite4(centerHist)) {
         shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
         return;
     }
 
-    float conf = clamp(abs(center.hist.z), 1.0, 64.0);
-    float var = max(0.0, center.hist.y - centerH * centerH);
+    float conf = clamp(abs(centerHist.z), 1.0, 64.0);
+    float var = max(0.0, centerHist.y - centerH * centerH);
     float se = sqrt(var / conf);
-    float D = clamp(center.hist.w, 0.0, shadowMaxHalf);
+    float D = center.D;
 
-    // Fast exit for confident unoccluded/umbra pixels with no nearby blocker.
-    if (D <= 0.0 && se < 0.015 && conf >= 8.0 && (centerH > 0.992 || centerH < 0.008)) {
-        shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
-        return;
+    // Fast exit for confident interior sunlit or deep-umbra regions (both still and moving).
+    if (conf >= 3.0 && se < 0.015 && (centerH > 0.995 || centerH < 0.005)) {
+        float hL = filterTile[tc.y][tc.x - 1].H;
+        float hR = filterTile[tc.y][tc.x + 1].H;
+        float hU = filterTile[tc.y - 1][tc.x].H;
+        float hD = filterTile[tc.y + 1][tc.x].H;
+        bool flatLit = (centerH > 0.995) && (hL > 0.995) && (hR > 0.995) && (hU > 0.995) && (hD > 0.995);
+        bool flatDark = (centerH < 0.005) &&
+                        (hL >= 0.0 && hL < 0.005) && (hR >= 0.0 && hR < 0.005) &&
+                        (hU >= 0.0 && hU < 0.005) && (hD >= 0.0 && hD < 0.005);
+        if (flatLit || flatDark) {
+            shadowOut[pixel] = shadowCut ? -(1.0 + centerH) : centerH;
+            return;
+        }
     }
 
     float tanRho = shadowState.projInfo.z;
-    float pxPerMeter = max(1.0, shadowState.projInfo.y) / max(guide.z, shadowNearZ);
+    float pxPerMeter = max(1.0, shadowState.projInfo.y) / max(center.z, shadowNearZ);
     float rWorld = D * tanRho;
     float rPx = rWorld * pxPerMeter;
 
@@ -77,61 +103,49 @@ void shadowFilterCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThrea
         return;
     }
 
-    float3 p = worldPointFromZ(pixel, guide.z);
     float3 sunDir = frame.sun.xyz;
-    float3 crossNL = cross(guide.normal, sunDir);
+    float3 crossNL = cross(center.normal, sunDir);
     float3 bAxis = dot(crossNL, crossNL) > 1e-8
         ? normalize(crossNL)
-        : safeNormalize(cross(abs(guide.normal.y) > 0.99 ? float3(1, 0, 0) : float3(0, 1, 0), guide.normal), float3(1, 0, 0));
-    float3 tAxis = cross(bAxis, guide.normal);
-    float cInc = max(abs(dot(guide.normal, sunDir)), 0.25);
+        : safeNormalize(cross(abs(center.normal.y) > 0.99 ? float3(1, 0, 0) : float3(0, 1, 0), center.normal), float3(1, 0, 0));
+    float3 tAxis = cross(bAxis, center.normal);
+    float cInc = max(abs(dot(center.normal, sunDir)), 0.25);
 
     float sigmaWorld = max(sigmaPx / pxPerMeter, 1e-4);
-    float invSigma2 = rcp(sigmaWorld * sigmaWorld);
     float sigmaCapWorld = sigmaPxCap / pxPerMeter;
+    float tapScale = tanRho * max(sigmaFrac, 0.15);
     int radius = sigmaPx > 0.85 ? 2 : 1;
+    uint skinMask = center.flags & 3u;
+    bool centerUnreliable = (center.flags & 4u) != 0u;
 
     float sum = centerH;
     float total = 1.0;
 
-    for (int dy = -radius; dy <= radius; ++dy) {
-        for (int dx = -radius; dx <= radius; ++dx) {
-            if (dx == 0 && dy == 0) continue;
+    [loop] for (int dy = -radius; dy <= radius; ++dy) {
+        [loop] for (int dx = -radius; dx <= radius; ++dx) {
+            if ((dx == 0 && dy == 0) || (abs(dx) == 2 && abs(dy) == 2)) continue;
             FilterTile tap = filterTile[tc.y + dy][tc.x + dx];
-            if (!isFinite4(tap.hist)) continue;
-            ShadowGuide ng = unpackShadowGuide(tap.guide);
-            if (!ng.valid || ng.skinned != guide.skinned) continue;
-            int2 q = clamp(pixel + int2(dx, dy), 0, limit);
-            float3 pq = worldPointFromZ(q, ng.z);
-            float wg = geometricEdgeWeight(guide, p, ng, pq);
+            if (tap.H < 0.0 || (tap.flags & 3u) != skinMask) continue;
+            float wg = geometricEdgeWeightFast(center.z, center.normal, center.relPos, centerUnreliable,
+                                               tap.z, tap.normal, tap.relPos, (tap.flags & 4u) != 0u);
             if (wg <= 1e-4) continue;
 
-            float3 delta = pq - p;
+            float effSigma = sigmaWorld;
+            if (tap.D > 0.0) {
+                if (tap.D < shadowContactMeters) continue;
+                float tapSigma = clamp(tap.D * tapScale, 1e-4, sigmaCapWorld);
+                effSigma = min(effSigma, tapSigma);
+            }
+
+            float3 delta = tap.relPos - center.relPos;
             float ub = dot(bAxis, delta);
             float ut = cInc * dot(tAxis, delta);
-            float qi2 = (ub * ub + ut * ut) * invSigma2;
-
-            // Require compatible penumbra footprint at the neighbour endpoint so
-            // a contact shadow never bleeds into a distant leaf penumbra.
-            float qEff2 = qi2;
-            float tapD = clamp(tap.hist.w, 0.0, shadowMaxHalf);
-            if (tapD > 0.0) {
-                if (tapD < shadowContactMeters) continue;
-                float tapSigma = clamp(tapD * tanRho * max(sigmaFrac, 0.15), 1e-4, sigmaCapWorld);
-                float3 crossJL = cross(ng.normal, sunDir);
-                float3 bj = dot(crossJL, crossJL) > 1e-8 ? normalize(crossJL) : bAxis;
-                float3 tj = cross(bj, ng.normal);
-                float cj = max(abs(dot(ng.normal, sunDir)), 0.25);
-                float jb = dot(bj, delta);
-                float jt = cj * dot(tj, delta);
-                float qj2 = (jb * jb + jt * jt) / (tapSigma * tapSigma);
-                qEff2 = max(qi2, qj2);
-            }
+            float qEff2 = (ub * ub + ut * ut) / (effSigma * effSigma);
 
             float ws = exp(-0.5 * qEff2);
             float w = wg * ws;
             if (w > 1e-4) {
-                sum += saturate(tap.hist.x) * w;
+                sum += tap.H * w;
                 total += w;
             }
         }

@@ -70,9 +70,10 @@ bool covered(uint instance, uint primitive, float2 bary) {
 // Fractional visibility query: accumulates footprint-filtered hair transmittance through
 // non-duplicate hair candidates while committing ordinary MASK and opaque blockers.
 float shadowTransmittance(RayDesc ray, float receiverWidth, float tanAngularRadius) {
-    if (!all(isfinite(ray.Origin)) || !all(isfinite(ray.Direction)) || dot(ray.Direction, ray.Direction) <= 1e-12 ||
-        !isfinite(ray.TMin) || !isfinite(ray.TMax) || ray.TMin < 0 || ray.TMax < ray.TMin)
-        return 1.0;
+    float d2 = dot(ray.Direction, ray.Direction);
+    bool valid = all(bool4(isfinite(dot(ray.Origin, ray.Origin)), d2 > 1e-12, isfinite(d2),
+                           all(bool3(ray.TMin >= 0, ray.TMax >= ray.TMin, isfinite(ray.TMax)))));
+    if (!valid) return 1.0;
     float vis = 1.0;
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xff, ray);
@@ -122,9 +123,10 @@ float shadowTransmittance(RayDesc ray, float receiverWidth, float tanAngularRadi
 #endif
 
 Hit trace(RayDesc ray, uint flags) {
-    if (!all(isfinite(ray.Origin)) || !all(isfinite(ray.Direction)) || dot(ray.Direction, ray.Direction) <= 1e-12 ||
-        !isfinite(ray.TMin) || !isfinite(ray.TMax) || ray.TMin < 0 || ray.TMax < ray.TMin)
-        return (Hit)0;
+    float d2 = dot(ray.Direction, ray.Direction);
+    bool valid = all(bool4(isfinite(dot(ray.Origin, ray.Origin)), d2 > 1e-12, isfinite(d2),
+                           all(bool3(ray.TMin >= 0, ray.TMax >= ray.TMin, isfinite(ray.TMax)))));
+    if (!valid) return (Hit)0;
 #ifdef TATARA_COOKED
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(scene, flags, 0xff, ray);

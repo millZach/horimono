@@ -609,7 +609,7 @@ GeneratedGroomBundle makeRenderTestGroom(uint32_t numGuides, uint32_t ptsPerGuid
                 vert.position = c + off;
                 vert.normal = glm::normalize(off);
                 vert.tangent = {t, 1.0f};
-                vert.uv = {side * 0.25f, s};
+                vert.uv = {static_cast<float>(side) * 0.25f, s};
                 g.proxyOpaque.vertices.push_back(vert);
                 GroomProxyBinding b{};
                 b.guides[0] = bestG;
@@ -1396,7 +1396,7 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         Scene scScale = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
         Options sOpt = makeCaptureOptions(960u, 540u);
         sOpt.renderScale.automatic = true;
-        sOpt.renderScale.budgetMs = 0.05; // Force automatic scale-down step cleanly
+        sOpt.renderScale.budgetMs = 0.05f; // Force automatic scale-down step cleanly
         Renderer rScale(gpu, scScale, sOpt);
         HairSimGpu simScale(gpu, bundle.groom);
         FixedStepDriver drvS;

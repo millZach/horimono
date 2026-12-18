@@ -13,7 +13,7 @@ enum class Binding : uint32_t {
     mirrorWrite, mirror, sky, emission, bindPose, palette, previousPositions,
     previousIndirect, bounce, indirectWrite, air,
     skinLut, skinDWrite, skinD, skinXWrite, skinX, skinSharpWrite, skinSharp,
-    opticsTrans, opticsGlint, count
+    opticsTrans, opticsGlint, windRest, windPlacements, count
 };
 
 class Programs {

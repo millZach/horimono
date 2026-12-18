@@ -32,7 +32,7 @@ float3 skinBacklight(float3 P, float3 Gp, float3 Up, float roughness, float f0,
     if (!hit.found || hit.distance < 0.0002) return 0;
 
     Object obj = objects[hit.instance];
-    if (obj.range.w == 0xffffffffu) return 0; // Must belong to a skinned character mesh.
+    if (!isCharacterHistory(obj)) return 0; // Must belong to a skinned character mesh.
     uint first = obj.range.x + hit.primitive * 3u;
     Vertex a = vertices[indices[first]];
     Vertex b = vertices[indices[first + 1u]];

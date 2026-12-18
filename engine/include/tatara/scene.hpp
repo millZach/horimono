@@ -149,6 +149,16 @@ struct Air {
     std::vector<glm::vec2> stops; // Metres, fraction of air colour
 };
 
+struct Wind {
+    glm::vec3 direction{0.8f, 0.f, 0.6f};
+    float strength = 0.f;
+    glm::vec3 origin{};
+    float activeRadius = 43.f;
+    float fadeStart = 36.f;
+    float fadeEnd = 46.f;
+    float time = 0.f;
+};
+
 struct Scene {
     std::vector<Mesh> meshes;
     std::vector<Object> objects;
@@ -163,6 +173,7 @@ struct Scene {
     Sun sun;
     float exposureStops = .9f;
     Air air;
+    Wind wind;
     // Generated textures can still be supplied as an uncompressed layer array.
     uint32_t textureSize{};
     std::vector<uint32_t> texturePixels;
@@ -175,6 +186,7 @@ struct Scene {
     std::function<void(Frame)> update;
 
     void advance(float dt, float seconds, Input input = {}, float hours = 12) {
+        wind.time = seconds;
         if (!update) return;
         for (auto& object : objects) object.previous = object.transform;
         update({dt, seconds, objects, materials, joints, input, hours});

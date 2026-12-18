@@ -78,6 +78,11 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
     }
     if (!scene.camera) scene.camera = [view = camera(scene, options.camera)](float) { return view; };
     lightYard(scene);
+    if (name != "fixture" && name != "playground") {
+        auto start = std::ranges::find(scene.markers, "player-start", &tatara::Pose::name);
+        const glm::vec3 origin = start != scene.markers.end() ? start->position : glm::vec3(0.f);
+        scene.wind = {glm::normalize(glm::vec3(0.8f, 0.f, 0.6f)), 0.75f, origin, 43.f, 36.f, 46.f, 0.f};
+    }
     if (!timeSet) options.settings.hours = scene.sun.hour;
     return scene;
 }

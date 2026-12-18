@@ -20,7 +20,7 @@ float3 traceReflection(float3 p, float3 n, float3 dir, float roughness, uint2 pi
     bool skinned = false;
 #ifdef TATARA_COOKED
     // Mirror hits use the same signed-depth convention as rasterized surfaces.
-    skinned = objects[result.instance].range.w != 0xffffffffu;
+    skinned = isCharacterHistory(objects[result.instance]);
     if (skinned) distance = -t;
 #endif
     float3 hit = ray.Origin + t * dir;

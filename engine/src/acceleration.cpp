@@ -1,8 +1,12 @@
 #include "acceleration.hpp"
 #include <algorithm>
+#include <iostream>
 
 namespace tatara {
 namespace {
+VkDeviceSize alignUp(VkDeviceSize value, VkDeviceSize alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
 // Consecutive builds share scratch storage and the top level reads the
 // updated bottom levels. Both dependencies must be visible before reuse.
 void afterBuild(VkCommandBuffer cmd) {
@@ -43,6 +47,7 @@ VkDeviceSize Acceleration::Structure::allocate(Gpu& gpu, VkAccelerationStructure
     info.buffer = storage.handle;
     VK_CHECK(vkCreateAccelerationStructureKHR(gpu.device, &info, nullptr, &handle));
     build.dstAccelerationStructure = handle;
+    updateScratchSize = sizes.updateScratchSize;
     return std::max(sizes.buildScratchSize, sizes.updateScratchSize);
 }
 
@@ -64,14 +69,16 @@ void Acceleration::create(const World& world) {
     auto props = vkInfo<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
     props.pNext = &limits;
     vkGetPhysicalDeviceProperties2(gpu_.physical, &props);
-    alignment = limits.minAccelerationStructureScratchOffsetAlignment;
+    alignment = std::max<VkDeviceSize>(1, limits.minAccelerationStructureScratchOffsetAlignment);
     constexpr VkBufferUsageFlags work = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
-    // One BLAS per batch, updatable only on skinned geometry. Raster and trace share the same
-    // vertex/index buffers, so a hit's primitive ID identifies its material.
-    VkDeviceSize largest{};
-    for (auto& draw : world.ranges) {
-        if (draw.clear) {
+    // One BLAS per batch, updatable on skinned and active wind geometry. Raster and
+    // trace share the same vertex/index buffers, so a hit's primitive ID identifies its material.
+    VkDeviceSize largest{}, totalDynamicScratch{}, maxDynamicScratch{}, dynamicStorage{};
+    uint32_t dynamicTris = 0;
+    for (size_t i = 0; i < world.ranges.size(); ++i) {
+        const auto& draw = world.ranges[i];
+        if (draw.clear || !draw.indexCount) {
             bottoms.emplace_back();
             continue;
         }
@@ -87,10 +94,26 @@ void Acceleration::create(const World& world) {
         triangles.maxVertex = draw.firstVertex + draw.vertexCount - 1;
         triangles.indexType = VK_INDEX_TYPE_UINT32;
         triangles.indexData.deviceAddress = world.indices.address() + draw.firstIndex * sizeof(uint32_t);
-        const bool skinned = draw.staticBefore != UINT32_MAX;
-        auto size = s.allocate(gpu_, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, draw.indexCount/3, skinned);
+        const bool dynamic = draw.staticBefore != UINT32_MAX;
+        auto size = s.allocate(gpu_, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, draw.indexCount / 3, dynamic);
         largest = std::max(largest, size);
-        if (skinned) refitBytes = std::max(refitBytes, size);
+        if (dynamic) {
+            dynamicBottoms.push_back(i);
+            const VkDeviceSize slice = alignUp(std::max<VkDeviceSize>(1, s.updateScratchSize), alignment);
+            totalDynamicScratch += slice;
+            maxDynamicScratch = std::max(maxDynamicScratch, slice);
+            dynamicStorage += s.storage.bytes;
+            dynamicTris += draw.indexCount / 3;
+        }
+    }
+    constexpr VkDeviceSize batchCap = 16ull * 1024 * 1024;
+    refitBytes = std::max(maxDynamicScratch, std::min(totalDynamicScratch, batchCap));
+    batchBuilds.reserve(dynamicBottoms.size());
+    batchRanges.reserve(dynamicBottoms.size());
+    if (dynamicBottoms.size() > 2) {
+        std::cout << "Acceleration: " << dynamicBottoms.size() << " dynamic BLASes, " << dynamicTris
+                  << " dynamic tris, " << (dynamicStorage / (1024.0 * 1024.0)) << " MiB BLAS, "
+                  << (refitBytes / (1024.0 * 1024.0)) << " MiB batched scratch\n";
     }
     Buffer temporary;
     temporary.create(gpu_, largest + alignment, work);
@@ -132,12 +155,32 @@ void Acceleration::reserve(uint32_t capacity) {
 }
 
 void Acceleration::update(VkCommandBuffer cmd, const World& world) {
-    if (refitBytes) {
-        for (size_t i = 0; i < bottoms.size(); ++i) {
-            if (!bottoms[i] || world.ranges[i].staticBefore == UINT32_MAX) continue;
-            bottoms[i]->record(cmd, aligned(scratch), true);
+    if (!dynamicBottoms.empty()) {
+        const VkDeviceAddress base = aligned(scratch);
+        batchBuilds.clear();
+        batchRanges.clear();
+        VkDeviceSize offset = 0;
+        auto flush = [&] {
+            if (batchBuilds.empty()) return;
+            vkCmdBuildAccelerationStructuresKHR(cmd, static_cast<uint32_t>(batchBuilds.size()),
+                                                batchBuilds.data(), batchRanges.data());
             afterBuild(cmd);
+            batchBuilds.clear();
+            batchRanges.clear();
+            offset = 0;
+        };
+        for (size_t i : dynamicBottoms) {
+            auto& s = *bottoms[i];
+            const VkDeviceSize need = alignUp(std::max<VkDeviceSize>(1, s.updateScratchSize), alignment);
+            if (!batchBuilds.empty() && offset + need > refitBytes) flush();
+            s.build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+            s.build.srcAccelerationStructure = s.handle;
+            s.build.scratchData.deviceAddress = base + offset;
+            batchBuilds.push_back(s.build);
+            batchRanges.push_back(&s.range);
+            offset += need;
         }
+        flush();
     }
     // The refit path requires an unchanged primitive count. A different
     // number of placements needs a fresh build, but reuses reserved storage.
@@ -145,12 +188,13 @@ void Acceleration::update(VkCommandBuffer cmd, const World& world) {
     instances.reserve(world.draws.size());
     for (uint32_t i = 0; i < static_cast<uint32_t>(world.draws.size()); ++i) {
         const auto& draw = world.draws[i];
-        if (!bottoms[draw.mesh]) continue;
+        const uint32_t mesh = draw.meshIndex();
+        if (!bottoms[mesh]) continue;
         auto& instance = instances.emplace_back();
         instance.instanceCustomIndex = i & 0xffffffu;
         instance.mask = 0xff;
         instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-        instance.accelerationStructureReference = bottoms[draw.mesh]->address;
+        instance.accelerationStructureReference = bottoms[mesh]->address;
         for (int row = 0; row < 3; ++row)
             for (int col = 0; col < 4; ++col)
                 instance.transform.matrix[row][col] = draw.transform[col][row];

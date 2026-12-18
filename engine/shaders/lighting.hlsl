@@ -18,7 +18,7 @@ float3 clothEdgeBacklight(float3 P, float3 Gp, float3 albedo) {
     Hit hit = trace(chord, RAY_FLAG_NONE);
     if (!hit.found || hit.distance < 0.0002) return 0;
     Object obj = objects[hit.instance];
-    if (obj.range.w == 0xffffffffu) return 0;
+    if (!isCharacterHistory(obj)) return 0;
     uint first = obj.range.x + hit.primitive * 3u;
     Vertex a = vertices[indices[first]];
     if ((materials[a.material].flags & MaterialFlag::kindMask) != SurfaceKind::cloth) return 0;

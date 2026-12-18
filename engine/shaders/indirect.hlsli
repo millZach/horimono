@@ -19,7 +19,7 @@ Surface hitSurface(uint instance, uint primitive, float2 bary, float lod, float3
     float4 local = float4(a.position*w.x + b.position*w.y + c.position*w.z, 1);
     previousDelta = mul(obj.previous - obj.transform, local).xyz;
 #ifdef TATARA_COOKED
-    if (obj.range.w != 0xffffffffu) {
+    if (hasPreviousPositions(obj)) {
         float4 old = previousPositions[indices[start] - obj.range.w] * w.x
                    + previousPositions[indices[start+1] - obj.range.w] * w.y
                    + previousPositions[indices[start+2] - obj.range.w] * w.z;
@@ -164,7 +164,7 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
     bool skinned = false;
     bool hitGlobe = false;
 #ifdef TATARA_COOKED
-    skinned = objects[hit.instance].range.w != 0xffffffffu;
+    skinned = isCharacterHistory(objects[hit.instance]);
     hitGlobe = isEyeGlobeProfile(s.profile);
 #endif
     color += indirectDiffuse(s, previousLight(at + previousDelta, s.normal, skinned, hitGlobe).rgb, -direction);

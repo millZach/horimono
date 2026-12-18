@@ -2,6 +2,7 @@
 #include <tatara/controls.h>
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <iostream>
 #include <map>
 
@@ -18,6 +19,38 @@ struct SkinVertex {
 };
 static_assert(sizeof(SkinVertex) == 96);
 
+struct WindRest {
+    glm::vec3 position;
+    uint32_t packed;
+};
+static_assert(sizeof(WindRest) == 16);
+
+struct WindPlacement {
+    glm::mat4 toWorld;
+    glm::mat4 invLinear;
+    glm::vec4 anchorFade;
+    glm::uvec4 layout;
+};
+static_assert(sizeof(WindPlacement) == 160);
+
+namespace {
+struct WindBinding {
+    uint32_t restBase{};
+    uint32_t placementIndex{};
+};
+
+float wrapUnit(float v) {
+    float f = v - std::floor(v);
+    return f < 0.f ? f + 1.f : f;
+}
+
+uint32_t packWindRest(float weight, float phi, bool isCloth, bool hasFlutter) {
+    const uint32_t wq = static_cast<uint32_t>(std::clamp<long>(std::lround(weight * 32767.f), 0, 32767));
+    const uint32_t pq = static_cast<uint32_t>(std::clamp<long>(std::lround(wrapUnit(phi) * 32767.f), 0, 32767));
+    return wq | (pq << 15u) | (isCloth ? 0x40000000u : 0u) | (hasFlutter ? 0x80000000u : 0u);
+}
+} // namespace
+
 World::~World() {
     vkDestroySampler(gpu_.device, sampler, nullptr);
 }
@@ -25,8 +58,253 @@ World::~World() {
 void World::load(Scene& scene) {
     uploadTextures(scene);
     scene.texturePixels = std::vector<uint32_t>{};
+
+    // Prepare deterministic wind deformation for rigid near-field foliage and cloth.
+    // Static trunks and hardware are split into shared static ranges while active
+    // dynamic placements receive private output slices, previous-position slices
+    // and updatable BLASes sharing one compact 16-byte immutable rest vertex copy per source asset.
+    std::vector<WindRest> windRestCpu;
+    std::vector<WindPlacement> windPlacementsCpu;
+    std::map<size_t, WindBinding> windBindings;
+    const float windStrength = scene.wind.strength;
+    const float windActiveRadius = scene.wind.activeRadius;
+    const float windFadeStart = scene.wind.fadeStart;
+    const float windFadeEnd = scene.wind.fadeEnd;
+
+    if (windStrength > 0.f && !scene.meshes.empty()) {
+        const size_t origMeshes = scene.meshes.size();
+        const size_t origObjects = scene.objects.size();
+        std::vector<std::vector<float>> weights(origMeshes);
+        std::vector<std::vector<uint8_t>> kinds(origMeshes);
+        std::vector<bool> meshDynamic(origMeshes, false);
+        std::vector<bool> meshHasCloth(origMeshes, false);
+
+        // 1. Precondition wind weights per source asset group (solid + masked share branch phases).
+        size_t gStart = 0;
+        while (gStart < origMeshes) {
+            size_t gEnd = gStart + 1;
+            const bool rigid = scene.meshes[gStart].influences.empty() && !scene.meshes[gStart].clear &&
+                               scene.meshes[gStart].emitters.empty();
+            if (rigid) {
+                while (gEnd < origMeshes && scene.meshes[gEnd].objectCount == 0 &&
+                       scene.meshes[gEnd].influences.empty() && !scene.meshes[gEnd].clear &&
+                       scene.meshes[gEnd].emitters.empty()) {
+                    ++gEnd;
+                }
+            }
+            if (rigid) {
+                float maxB0 = 0.f;
+                bool hasTree = false;
+                for (size_t m = gStart; m < gEnd; ++m) {
+                    const auto& mesh = scene.meshes[m];
+                    weights[m].assign(mesh.vertices.size(), 0.f);
+                    kinds[m].assign(mesh.vertices.size(), 0u);
+                    for (size_t vi = 0; vi < mesh.vertices.size(); ++vi) {
+                        const auto& v = mesh.vertices[vi];
+                        const uint32_t mflags = scene.materials[v.material].flags;
+                        if (mflags & MaterialFlag::windCloth) {
+                            const float b0 = std::clamp(v.wind.x, 0.f, 1.f);
+                            weights[m][vi] = b0;
+                            kinds[m][vi] = 2u;
+                            maxB0 = std::max(maxB0, b0);
+                            if (b0 > 0.f) meshHasCloth[m] = true;
+                        } else if (mflags & MaterialFlag::windTree) {
+                            const float t = std::clamp((v.wind.x - 0.15f) / 0.85f, 0.f, 1.f);
+                            const float b0 = t * t;
+                            weights[m][vi] = b0;
+                            kinds[m][vi] = 1u;
+                            hasTree = true;
+                            maxB0 = std::max(maxB0, b0);
+                        }
+                    }
+                }
+                if (maxB0 > 0.005f) {
+                    if (hasTree) {
+                        struct TreeRef { size_t mesh, vert; glm::vec3 pos; float b0; };
+                        std::map<int, std::vector<TreeRef>> buckets;
+                        for (size_t m = gStart; m < gEnd; ++m) {
+                            const auto& mesh = scene.meshes[m];
+                            for (size_t vi = 0; vi < mesh.vertices.size(); ++vi) {
+                                if (kinds[m][vi] != 1u) continue;
+                                const int key = static_cast<int>(std::lround(wrapUnit(mesh.vertices[vi].wind.y) * 1024.f)) & 1023;
+                                buckets[key].push_back({m, vi, mesh.vertices[vi].position, weights[m][vi]});
+                            }
+                        }
+                        for (auto& [key, list] : buckets) {
+                            std::ranges::sort(list, {}, &TreeRef::b0);
+                            for (size_t i = 0; i < list.size(); ++i) {
+                                float b = list[i].b0;
+                                if (b <= 0.f) continue;
+                                for (size_t j = 0; j < list.size() && list[j].b0 < b; ++j) {
+                                    const float cand = list[j].b0 + 0.40f * glm::length(list[i].pos - list[j].pos);
+                                    if (cand < b) b = cand;
+                                }
+                                weights[list[i].mesh][list[i].vert] = b;
+                            }
+                        }
+                    }
+                    for (size_t m = gStart; m < gEnd; ++m) {
+                        if (!meshHasCloth[m]) continue;
+                        const auto& mesh = scene.meshes[m];
+                        auto& w = weights[m];
+                        const auto& k = kinds[m];
+                        for (int iter = 0; iter < 24; ++iter) {
+                            bool changed = false;
+                            for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+                                const uint32_t tri[3]{mesh.indices[t], mesh.indices[t + 1], mesh.indices[t + 2]};
+                                for (int e = 0; e < 3; ++e) {
+                                    const uint32_t u = tri[e], v = tri[(e + 1) % 3];
+                                    if (k[u] != 2u || k[v] != 2u) continue;
+                                    const float step = 0.65f * glm::length(mesh.vertices[u].position - mesh.vertices[v].position);
+                                    if (w[v] + step < w[u]) { w[u] = w[v] + step; changed = true; }
+                                    if (w[u] + step < w[v]) { w[v] = w[u] + step; changed = true; }
+                                }
+                            }
+                            if (!changed) break;
+                        }
+                    }
+                    for (size_t m = gStart; m < gEnd; ++m) {
+                        for (float w : weights[m]) {
+                            if (w > 0.001f) { meshDynamic[m] = true; break; }
+                        }
+                    }
+                }
+            }
+            gStart = gEnd;
+        }
+
+        // 2. Split active wind placements into shared static trunks + dynamic wind slices.
+        uint32_t windPlacementCount = 0, windDynTriangles = 0, windStaticSplitTriangles = 0;
+        for (size_t m = 0; m < origMeshes; ++m) {
+            if (!meshDynamic[m]) continue;
+            const auto& src = scene.meshes[m];
+            const auto& w = weights[m];
+            const auto& k = kinds[m];
+            glm::vec3 bmin(1e30f), bmax(-1e30f);
+            for (size_t vi = 0; vi < src.vertices.size(); ++vi) {
+                if (w[vi] > 0.f) {
+                    bmin = glm::min(bmin, src.vertices[vi].position);
+                    bmax = glm::max(bmax, src.vertices[vi].position);
+                }
+            }
+            const glm::vec3 localCenter = 0.5f * (bmin + bmax);
+            struct ActiveObj { size_t objIdx; glm::vec3 worldCenter; float fade; };
+            std::vector<ActiveObj> active;
+            size_t staticKeep = 0;
+            for (size_t oi = 0; oi < origObjects; ++oi) {
+                if (scene.objects[oi].mesh != m) continue;
+                const auto& xf = scene.objects[oi].transform;
+                const glm::vec3 wc = glm::vec3(xf * glm::vec4(localCenter, 1.f));
+                const float r = glm::length(glm::vec2(wc.x - scene.wind.origin.x, wc.z - scene.wind.origin.z));
+                const float det = glm::determinant(glm::mat3(xf));
+                float fade = 0.f;
+                if (std::isfinite(det) && std::abs(det) > 1e-12f && (meshHasCloth[m] || r < windActiveRadius)) {
+                    fade = windFadeEnd > windFadeStart
+                         ? (1.f - glm::smoothstep(windFadeStart, windFadeEnd, r))
+                         : 1.f;
+                    if (meshHasCloth[m]) fade = std::max(fade, r < windFadeEnd ? 1.f : 0.f);
+                }
+                if (fade > 0.001f) active.push_back({oi, wc, fade});
+                else ++staticKeep;
+            }
+            if (active.empty()) continue;
+
+            // Partition triangles: static (all 3 corners pinned) vs dynamic (any corner moves).
+            std::vector<uint32_t> staticMap(src.vertices.size(), UINT32_MAX);
+            std::vector<uint32_t> dynMap(src.vertices.size(), UINT32_MAX);
+            Mesh staticMesh;
+            staticMesh.masked = src.masked;
+            staticMesh.objectCount = 0;
+            std::vector<Vertex> dynVerts;
+            std::vector<WindRest> dynRest;
+            std::vector<uint32_t> dynIndices;
+            for (size_t t = 0; t + 2 < src.indices.size(); t += 3) {
+                const uint32_t i0 = src.indices[t], i1 = src.indices[t + 1], i2 = src.indices[t + 2];
+                const bool moving = w[i0] > 0.f || w[i1] > 0.f || w[i2] > 0.f;
+                if (moving) {
+                    for (uint32_t idx : {i0, i1, i2}) {
+                        if (dynMap[idx] == UINT32_MAX) {
+                            dynMap[idx] = static_cast<uint32_t>(dynVerts.size());
+                            Vertex v = src.vertices[idx];
+                            v.wind.x = w[idx];
+                            v.wind.y = wrapUnit(v.wind.y);
+                            dynVerts.push_back(v);
+                            const bool isCloth = k[idx] == 2u;
+                            const bool hasFlutter = !isCloth && src.masked && w[idx] > 0.f;
+                            dynRest.push_back({v.position, packWindRest(v.wind.x, v.wind.y, isCloth, hasFlutter)});
+                        }
+                        dynIndices.push_back(dynMap[idx]);
+                    }
+                } else {
+                    for (uint32_t idx : {i0, i1, i2}) {
+                        if (staticMap[idx] == UINT32_MAX) {
+                            staticMap[idx] = static_cast<uint32_t>(staticMesh.vertices.size());
+                            staticMesh.vertices.push_back(src.vertices[idx]);
+                        }
+                        staticMesh.indices.push_back(staticMap[idx]);
+                    }
+                }
+            }
+            if (dynIndices.empty()) continue;
+            // Skip predominantly static architectural/terrain meshes with sparse decorative weeds.
+            if (!src.masked && !meshHasCloth[m] && staticMesh.indices.size() > 6 * dynIndices.size()) continue;
+
+            const bool srcMasked = src.masked;
+            const uint32_t srcObjectCount = src.objectCount;
+            const uint32_t restBase = static_cast<uint32_t>(windRestCpu.size());
+            windRestCpu.insert(windRestCpu.end(), dynRest.begin(), dynRest.end());
+
+            uint32_t staticMeshIdx = UINT32_MAX;
+            if (staticKeep == 0) {
+                if (!staticMesh.indices.empty()) {
+                    scene.meshes[m] = std::move(staticMesh);
+                    staticMeshIdx = static_cast<uint32_t>(m);
+                } else {
+                    scene.meshes[m].vertices.clear();
+                    scene.meshes[m].indices.clear();
+                    scene.meshes[m].objectCount = 0;
+                }
+            } else if (!staticMesh.indices.empty()) {
+                staticMeshIdx = static_cast<uint32_t>(scene.meshes.size());
+                scene.meshes.push_back(std::move(staticMesh));
+            }
+            if (staticMeshIdx != UINT32_MAX)
+                windStaticSplitTriangles += static_cast<uint32_t>(scene.meshes[staticMeshIdx].indices.size() / 3);
+
+            for (const auto& act : active) {
+                const auto origObj = scene.objects[act.objIdx];
+                const glm::mat4 invLinear(glm::inverse(glm::mat3(origObj.transform)));
+                const uint32_t pIdx = static_cast<uint32_t>(windPlacementsCpu.size());
+                windPlacementsCpu.push_back({origObj.transform, invLinear, glm::vec4(act.worldCenter, act.fade), {}});
+                Mesh dyn;
+                dyn.vertices = dynVerts;
+                dyn.indices = dynIndices;
+                dyn.masked = srcMasked;
+                dyn.objectCount = srcObjectCount;
+                const size_t dynMeshIdx = scene.meshes.size();
+                scene.meshes.push_back(std::move(dyn));
+                windBindings[dynMeshIdx] = {restBase, pIdx};
+                windDynTriangles += static_cast<uint32_t>(scene.meshes[dynMeshIdx].indices.size() / 3);
+                ++windPlacementCount;
+                scene.objects[act.objIdx].mesh = static_cast<uint32_t>(dynMeshIdx);
+                if (staticMeshIdx != UINT32_MAX)
+                    scene.objects.push_back({staticMeshIdx, origObj.transform, origObj.previous});
+            }
+        }
+        if (windPlacementCount) {
+            std::cout << "Wind: " << windPlacementCount << " dynamic ranges, "
+                      << windDynTriangles << " dynamic triangles, " << windRestCpu.size()
+                      << " unique rest vertices, " << windStaticSplitTriangles
+                      << " static trunk triangles split\n";
+        }
+    }
+
     uint32_t pointCount = 0, indexCount = 0;
+    uint32_t totalSkinVerts = 0;
+    for (const auto& mesh : scene.meshes)
+        if (!mesh.influences.empty()) totalSkinVerts += static_cast<uint32_t>(mesh.vertices.size());
     std::vector<SkinVertex> skin;
+    uint32_t windVertTotal = 0;
     for (const auto& mat : scene.materials) {
         const uint32_t kind = mat.flags & MaterialFlag::kindMask;
         if (kind == SurfaceKind::skinFine || kind == SurfaceKind::skin || kind == SurfaceKind::eyeGlobe)
@@ -34,7 +312,8 @@ void World::load(Scene& scene) {
         if (kind == SurfaceKind::hair || kind == SurfaceKind::hairShort)
             hasHair = true;
     }
-    for (const auto& mesh : scene.meshes) {
+    for (size_t mi = 0; mi < scene.meshes.size(); ++mi) {
+        const auto& mesh = scene.meshes[mi];
         MeshRange part;
         part.firstIndex = indexCount;
         part.masked = mesh.masked;
@@ -67,12 +346,22 @@ void World::load(Scene& scene) {
         if (!mesh.influences.empty()) {
             if (mesh.influences.size() != mesh.vertices.size() || scene.joints.empty())
                 throw std::logic_error("Incomplete vertex skin");
+            part.skinned = true;
             part.staticBefore = part.firstVertex - static_cast<uint32_t>(skin.size());
             for (uint32_t i = 0; i < part.vertexCount; ++i) {
                 const auto& influence = mesh.influences[i];
                 skin.push_back({mesh.vertices[i], influence.weights, influence.joints, mesh.firstJoint,
                                 part.firstVertex + i});
             }
+        } else if (auto it = windBindings.find(mi); it != windBindings.end()) {
+            part.wind = true;
+            const uint32_t prevBase = totalSkinVerts + windVertTotal;
+            if (part.firstVertex < prevBase)
+                throw std::logic_error("Wind dynamic slice precedes previous-position base");
+            part.staticBefore = part.firstVertex - prevBase;
+            const auto& wb = it->second;
+            windPlacementsCpu[wb.placementIndex].layout = {part.vertexCount, wb.restBase, part.firstVertex, prevBase};
+            windVertTotal += part.vertexCount;
         }
         ranges.push_back(part);
         pointCount += part.vertexCount;
@@ -82,8 +371,18 @@ void World::load(Scene& scene) {
     if (!skin.empty()) {
         skinCount = static_cast<uint32_t>(skin.size());
         bindPose.upload(gpu_, std::as_bytes(std::span(skin)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        previousPositions.create(gpu_, skin.size() * sizeof(glm::vec4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         palette.create(gpu_, scene.joints.size() * sizeof(glm::mat4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
+    }
+    if (windVertTotal > 0) {
+        windCount = windVertTotal;
+        windDispatchCounts.reserve(windPlacementsCpu.size());
+        for (const auto& p : windPlacementsCpu) windDispatchCounts.push_back(p.layout.x);
+        windRest.upload(gpu_, std::as_bytes(std::span(windRestCpu)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        windPlacements.upload(gpu_, std::as_bytes(std::span(windPlacementsCpu)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    }
+    if (skinCount + windCount > 0) {
+        previousPositions.create(gpu_, static_cast<size_t>(skinCount + windCount) * sizeof(glm::vec4),
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     }
 
     // Upload each mesh once, however many placements refer to it.
@@ -93,9 +392,11 @@ void World::load(Scene& scene) {
     for (size_t i = 0; i < ranges.size(); ++i) {
         auto& mesh = scene.meshes[i];
         auto& part = ranges[i];
-        for (auto& index : mesh.indices) index += part.firstVertex;
-        points.write(mesh.vertices.data(), part.vertexCount * sizeof(Vertex), part.firstVertex * sizeof(Vertex));
-        elements.write(mesh.indices.data(), part.indexCount * sizeof(uint32_t), part.firstIndex * sizeof(uint32_t));
+        if (part.vertexCount && part.indexCount) {
+            for (auto& index : mesh.indices) index += part.firstVertex;
+            points.write(mesh.vertices.data(), part.vertexCount * sizeof(Vertex), part.firstVertex * sizeof(Vertex));
+            elements.write(mesh.indices.data(), part.indexCount * sizeof(uint32_t), part.firstIndex * sizeof(uint32_t));
+        }
         mesh.vertices = std::vector<Vertex>{};
         mesh.indices = std::vector<uint32_t>{};
         mesh.influences = std::vector<Influences>{};
@@ -121,7 +422,8 @@ uint32_t World::update(const Scene& scene) {
     objects = triangles = 0;
     for (const auto& object : scene.objects) {
         const auto& part = ranges.at(object.mesh);
-        draws.push_back({object.transform, object.previous, part.firstIndex, part.indexCount, object.mesh, part.staticBefore});
+        const uint32_t taggedMesh = object.mesh | (part.skinned ? 0x80000000u : 0u);
+        draws.push_back({object.transform, object.previous, part.firstIndex, part.indexCount, taggedMesh, part.staticBefore});
         objects += scene.meshes[object.mesh].objectCount;
         triangles += part.indexCount / 3;
     }

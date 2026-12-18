@@ -27,7 +27,8 @@ function(tatara_shader source entry profile)
                 ${defines} -T "${profile}_6_6" -E "${entry}" -O3 -Ges -WX -Fo "${out}"
                 -I "${sky_dir}" -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include" "${code}/${source}.hlsl"
         DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli"
-                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/controls.h" ${ARGN} "${DIRECTX_DXC_TOOL}"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/controls.h"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/wind.h" ${ARGN} "${DIRECTX_DXC_TOOL}"
         VERBATIM)
     set(outputs ${outputs} "${out}" PARENT_SCOPE)
 endfunction()
@@ -43,6 +44,7 @@ function(tatara_shader_set shader_dir)
     set(skin "${code}/skin.hlsli")
     tatara_shader(surface surfaceVS vs)
     tatara_shader(surface surfacePS ps)
+    tatara_shader(wind windCS cs)
     if(defines)
         tatara_shader(skin skinCS cs)
         tatara_shader(surface maskedPS ps)

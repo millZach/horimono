@@ -1,4 +1,5 @@
 #include <tatara/controls.h>
+#include <tatara/wind.h>
 
 static const float PI = 3.14159265;
 
@@ -21,6 +22,7 @@ struct Frame {
     float4 air; // linear colour, number of distance stops
     float4 projInfo; // fy_px, fx_px, nearPlane, windTime
     uint4 clearBounds; // minX, minY, maxX, maxY (empty when minX >= maxX)
+    WindField wind;
 };
 struct Vertex {
     float3 position;
@@ -34,8 +36,14 @@ struct Vertex {
 struct Object {
     float4x4 transform;
     float4x4 previous;
-    uint4 range;
+    uint4 range; // x: firstIndex, y: indexCount, z: mesh | (isCharacterHistory << 31), w: staticBefore (or UINT_MAX)
 };
+bool hasPreviousPositions(Object obj) {
+    return obj.range.w != 0xffffffffu;
+}
+bool isCharacterHistory(Object obj) {
+    return (obj.range.z & 0x80000000u) != 0u;
+}
 struct Material {
     float3 color;
     float reflectance;

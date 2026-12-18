@@ -90,7 +90,7 @@ float3 shadeEyeReflectedHit(Hit hit, float3 origin, float3 dir, uint2 pixel) {
     float3 toward = s.normal;
     if (s.transmission > 0 && dot(toward, frame.sun.xyz) < 0) toward = -toward;
     float sun = visibility(pHit, toward, frame.sun.xyz, -dir);
-    bool skinned = objects[hit.instance].range.w != 0xffffffffu;
+    bool skinned = isCharacterHistory(objects[hit.instance]);
     float3 diffuse = 0;
     if (frame.controls.y & Effect::indirect) {
         float4 measured = previousLight(pHit + prevDelta, s.normal, skinned, isEyeGlobeProfile(s.profile));

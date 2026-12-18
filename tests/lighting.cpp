@@ -3,6 +3,7 @@
 #include "daylight.hpp"
 #include "lights.hpp"
 #include "skin_lut.hpp"
+#include <tatara/wind.h>
 
 TEST_CASE("a camera turn fades light slots between two sets of visible sources") {
     tatara::Scene scene;
@@ -119,4 +120,53 @@ TEST_CASE("tabulated Burley diffusion and dual-lobe GGX skin LUTs match numerica
     const auto wb = glm::mix(lut[wideBase + wi * 2 + 1], lut[wideBase + (wi + 1) * 2 + 1], wf);
     CHECK((wa.x + 2.f * (wa.y + wa.z + wa.w + wb.x + wb.y + wb.z)) == doctest::Approx(1.f).epsilon(1e-4f));
     CHECK(wb.z > 0.002f);
+}
+
+TEST_CASE("deterministic travelling wind field is exact, periodic and bounded") {
+    const glm::vec3 dir = glm::normalize(glm::vec3(0.8f, 0.f, 0.6f));
+    const glm::vec3 origin{15.5f, 0.f, -2.f};
+    // Zero strength gives exact zero everywhere.
+    const auto calm = tatara::makeWindField(dir, 0.f, origin, 12.34);
+    CHECK(tatara::windVelocity(calm, {18.f, 4.f, 3.f}) == glm::vec3(0.f));
+    CHECK(tatara::windTreeDisplacement(calm, {18.f, 4.f, 3.f}, 1.f, 0.3f, 1.f, 1.f) == glm::vec3(0.f));
+    CHECK(tatara::windClothDisplacement(calm, {18.f, 4.f, 3.f}, 1.f, 0.3f, 1.f) == glm::vec3(0.f));
+    // Pinned vertices stay strictly at rest.
+    const auto gust = tatara::makeWindField(dir, 0.75f, origin, 7.25);
+    CHECK(tatara::windTreeDisplacement(gust, {22.f, 6.f, -8.f}, 0.f, 0.4f, 1.f, 1.f) == glm::vec3(0.f));
+    CHECK(tatara::windClothDisplacement(gust, {22.f, 6.f, -8.f}, 0.f, 0.4f, 1.f) == glm::vec3(0.f));
+    // Advection identity: field travels at exactly 4 m/s along dir across negative and positive times.
+    for (double t : {-1.0, -0.25, 0.0, 3.5, 47.8, 99.75}) {
+        const double dt = 0.75;
+        const auto w0 = tatara::makeWindField(dir, 0.85f, origin, t);
+        const auto w1 = tatara::makeWindField(dir, 0.85f, origin, t + dt);
+        const glm::vec3 p{21.3f, 5.f, -6.7f};
+        const glm::vec3 advected = p + dir * static_cast<float>(4.0 * dt);
+        CHECK(glm::distance(tatara::windVelocity(w0, p), tatara::windVelocity(w1, advected)) < 1e-4f);
+    }
+    // Exact 100 s (6,000-tick at 60 Hz) wrap continuity across negative and positive ticks.
+    const auto wm = tatara::makeWindField(dir, 1.f, origin, -100.0 + 13.0 / 60.0);
+    const auto w0 = tatara::makeWindField(dir, 1.f, origin, 13.0 / 60.0);
+    const auto wp = tatara::makeWindField(dir, 1.f, origin, 100.0 + 13.0 / 60.0);
+    const glm::vec3 probe{30.f, 8.f, 5.f};
+    CHECK(glm::distance(tatara::windVelocity(wm, probe), tatara::windVelocity(w0, probe)) < 1e-5f);
+    CHECK(glm::distance(tatara::windVelocity(wp, probe), tatara::windVelocity(w0, probe)) < 1e-5f);
+    CHECK(glm::distance(tatara::windTreeDisplacement(wm, probe, 0.8f, 0.25f, 1.f, 1.f),
+                        tatara::windTreeDisplacement(wp, probe, 0.8f, 0.25f, 1.f, 1.f)) < 1e-5f);
+    CHECK(glm::distance(tatara::windClothDisplacement(wm, probe, 0.8f, 0.25f, 1.f),
+                        tatara::windClothDisplacement(wp, probe, 0.8f, 0.25f, 1.f)) < 1e-5f);
+    // Displacements stay strictly bounded at full strength and flutter vanishes when flutterVis == 0.
+    float maxTree = 0.f, maxCloth = 0.f;
+    for (int i = 0; i < 200; ++i) {
+        const auto wf = tatara::makeWindField(dir, 1.f, origin, i * 0.13);
+        const glm::vec3 pt = origin + glm::vec3(i * 0.37f - 25.f, 4.f, (i % 19) * 1.4f - 12.f);
+        const glm::vec3 dt0 = tatara::windTreeDisplacement(wf, pt, 1.f, 0.31f, 1.f, 0.f);
+        const glm::vec3 dt1 = tatara::windTreeDisplacement(wf, pt, 1.f, 0.31f, 1.f, 1.f);
+        CHECK(glm::distance(dt0, dt1) <= 0.0051f);
+        maxTree = std::max(maxTree, glm::length(dt1));
+        maxCloth = std::max(maxCloth, glm::length(tatara::windClothDisplacement(wf, pt, 1.f, 0.31f, 1.f)));
+    }
+    CHECK(maxTree > 0.08f);
+    CHECK(maxTree <= 0.17f);
+    CHECK(maxCloth > 0.03f);
+    CHECK(maxCloth <= 0.10f);
 }

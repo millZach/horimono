@@ -27,13 +27,14 @@ Varyings surfaceVS(uint id : SV_VertexID) {
 #ifdef TATARA_COOKED
     o.worldPos = world.xyz;
     o.flow = unpackFlow(v.tint);
-    if (obj.range.w != 0xffffffffu) p = previousPositions[id - obj.range.w];
+    if (hasPreviousPositions(obj)) p = previousPositions[id - obj.range.w];
 #endif
     o.previous = mul(frame.previousVP, mul(obj.previous, p));
 #ifdef TATARA_COOKED
     // XY/W reprojects the surface. Use the spare Z component to tag
-    // skinned history with a negative view depth.
-    o.previous.z = obj.range.w == 0xffffffffu ? o.previous.w : -o.previous.w;
+    // skinned character history with a negative view depth while keeping
+    // wind-deformed scenery on positive view depth.
+    o.previous.z = isCharacterHistory(obj) ? -o.previous.w : o.previous.w;
 #endif
     o.normal = v.normal;
     o.tangent = v.tangent;

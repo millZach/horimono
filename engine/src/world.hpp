@@ -17,6 +17,8 @@ struct MeshRange {
     uint32_t staticBefore = UINT32_MAX;
     bool masked{};
     bool clear{};
+    bool skinned{};
+    bool wind{};
     std::vector<JointBound> clearBounds;
 };
 
@@ -24,6 +26,7 @@ struct ObjectData {
     glm::mat4 transform{1};
     glm::mat4 previous{1};
     uint32_t firstIndex{}, indexCount{}, mesh{}, staticBefore{};
+    uint32_t meshIndex() const { return mesh & 0x7fffffffu; }
 };
 
 class World {
@@ -38,7 +41,9 @@ public:
 
     Buffer vertices, indices, materials, instances, sky;
     Buffer bindPose, palette, previousPositions;
-    uint32_t skinCount{};
+    Buffer windRest, windPlacements;
+    std::vector<uint32_t> windDispatchCounts;
+    uint32_t skinCount{}, windCount{};
     bool hasSkin{}, hasClear{}, hasHair{};
     std::vector<MeshRange> ranges;
     std::vector<ObjectData> draws;

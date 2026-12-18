@@ -1,5 +1,6 @@
 #include "renderer.hpp"
 #include "skin_lut.hpp"
+#include <tatara/wind.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -21,7 +22,9 @@ struct FrameData {
     glm::vec4 air;
     glm::vec4 projInfo;
     glm::uvec4 clearBounds;
+    WindField wind;
 };
+static_assert(sizeof(WindField) == 64);
 
 VkRenderingAttachmentInfo attachment(ImageView image, bool depth) {
     auto a = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -62,9 +65,18 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
         programs.buffer(Binding::palette, world.palette);
         skinPass = programs.compute("skinCS");
     }
+    if (world.windCount) {
+        programs.buffer(Binding::windRest, world.windRest);
+        programs.buffer(Binding::windPlacements, world.windPlacements);
+        windPass = programs.compute("windCS");
+    } else {
+        programs.buffer(Binding::windRest, world.vertices);
+        programs.buffer(Binding::windPlacements, world.vertices);
+    }
     // The cooked shader also runs on fully rigid scenes. It skips this
     // binding for static meshes, but the descriptor must still be valid.
-    programs.buffer(Binding::previousPositions, world.skinCount ? world.previousPositions : world.vertices);
+    programs.buffer(Binding::previousPositions,
+                    (world.skinCount || world.windCount) ? world.previousPositions : world.vertices);
     programs.buffer(Binding::indices, world.indices);
     programs.buffer(Binding::materials, world.materials);
     programs.buffer(Binding::sky, world.sky);
@@ -128,15 +140,36 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->input("History", Access::undefined);
     graph->input("Previous indirect", Access::undefined);
     graph->input("Camera", Access::buffer);
-    if (world.skinCount) {
-        graph->input("Bind pose", Access::buffer);
-        graph->input("Joints", Access::buffer);
-        graph->add("Skinning", {{"Camera", Access::buffer}, {"Bind pose", Access::buffer},
-                                {"Joints", Access::buffer}, {"Geometry", Access::bufferWrite}},
+    if (world.skinCount || world.windCount) {
+        std::vector<Use> deformUses{{"Camera", Access::buffer}, {"Geometry", Access::bufferWrite}};
+        if (world.skinCount) {
+            graph->input("Bind pose", Access::buffer);
+            graph->input("Joints", Access::buffer);
+            deformUses.push_back({"Bind pose", Access::buffer});
+            deformUses.push_back({"Joints", Access::buffer});
+        }
+        if (world.windCount) {
+            graph->input("Wind rest", Access::buffer);
+            graph->input("Wind placements", Access::buffer);
+            deformUses.push_back({"Wind rest", Access::buffer});
+            deformUses.push_back({"Wind placements", Access::buffer});
+        }
+        graph->add("Deform", std::move(deformUses),
             [this](auto cmd) {
-                programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skinPass);
-                vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(world.skinCount), &world.skinCount);
-                vkCmdDispatch(cmd, (world.skinCount + 63) / 64, 1, 1);
+                if (world.skinCount) {
+                    programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, skinPass);
+                    vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(world.skinCount), &world.skinCount);
+                    vkCmdDispatch(cmd, (world.skinCount + 63) / 64, 1, 1);
+                }
+                if (world.windCount) {
+                    programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, windPass);
+                    for (uint32_t i = 0; i < static_cast<uint32_t>(world.windDispatchCounts.size()); ++i) {
+                        const uint32_t n = world.windDispatchCounts[i];
+                        if (!n) continue;
+                        vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
+                        vkCmdDispatch(cmd, (n + 63) / 64, 1, 1);
+                    }
+                }
             });
     } else graph->input("Geometry", Access::buffer);
     graph->input("Objects", Access::buffer);
@@ -344,12 +377,13 @@ void Renderer::parameters(const Camera& camera, float dt) {
     const float projScale = 1.f / std::tan(.5f * glm::radians(camera.verticalFov));
     const float fy = .5f * h * projScale;
     const float fx = .5f * w * projScale / (outW / outH);
-    data.projInfo = {fy, fx, .045f, 0.f};
+    data.projInfo = {fy, fx, .045f, scene_.wind.time};
+    data.wind = makeWindField(scene_.wind.direction, scene_.wind.strength, scene_.wind.origin, scene_.wind.time);
     clearRect = {size.width, size.height, 0u, 0u};
     if (world.hasClear && settings.view == View::lit) {
         float minX = w, minY = h, maxX = 0.f, maxY = 0.f;
         for (const auto& draw : world.draws) {
-            const auto& range = world.ranges[draw.mesh];
+            const auto& range = world.ranges[draw.meshIndex()];
             if (!range.clear) continue;
             for (const auto& bound : range.clearBounds) {
                 glm::mat4 xform = draw.transform;
@@ -413,8 +447,9 @@ void Renderer::surfaces(VkCommandBuffer cmd) {
     vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
     for (uint32_t i = 0; i < world.draws.size(); ++i) {
         auto& draw = world.draws[i];
-        if (world.ranges[draw.mesh].clear) continue;
-        auto pipeline = world.ranges[draw.mesh].masked ? maskedPass : surfacePass;
+        const auto& range = world.ranges[draw.meshIndex()];
+        if (range.clear || !draw.indexCount) continue;
+        auto pipeline = range.masked ? maskedPass : surfacePass;
         if (pipeline != bound) {
             programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             bound = pipeline;
@@ -450,7 +485,7 @@ void Renderer::clearEyes(VkCommandBuffer cmd) {
     vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
     for (uint32_t i = 0; i < world.draws.size(); ++i) {
         const auto& draw = world.draws[i];
-        if (!world.ranges[draw.mesh].clear) continue;
+        if (!world.ranges[draw.meshIndex()].clear) continue;
         vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
         vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
     }

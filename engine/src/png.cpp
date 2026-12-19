@@ -20,7 +20,7 @@ size_t countNonFiniteHalf4(const uint16_t* data, size_t count) {
 }
 } // namespace
 
-void Renderer::save(const std::string& path) {
+void Renderer::save(const std::string& path, bool quiet) {
     std::ofstream file(path, std::ios::binary);
     auto write = [](void* context, void* data, int length) {
         static_cast<std::ofstream*>(context)->write(static_cast<const char*>(data), length);
@@ -34,7 +34,8 @@ void Renderer::save(const std::string& path) {
     const size_t badHdr = countNonFiniteHdr();
     const size_t badIndirect = countNonFiniteHalf4(static_cast<const uint16_t*>(indirectPixels.read()),
                                                    size_t(indirectExtent.width) * indirectExtent.height);
-    std::cout << "Non-finite pixels: HDR " << badHdr << ", Indirect " << badIndirect << '\n';
+    if (!quiet || badHdr || badIndirect)
+        std::cout << "Non-finite pixels: HDR " << badHdr << ", Indirect " << badIndirect << '\n';
     if (badHdr || badIndirect)
         throw std::runtime_error("Non-finite pixels in capture: HDR " + std::to_string(badHdr) +
                                  ", Indirect " + std::to_string(badIndirect));

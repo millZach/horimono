@@ -184,7 +184,7 @@ void skinLightCS(uint3 id : SV_DispatchThreadID) {
             float3 diff = Ci * ((1.0 - Fh) / PI);
             float3 spec = Ci * (Fh * dTermGGX * gVis);
             if (all(s.albedo * irisGain * diff + spec < .0004)) continue;
-            float reach = dist - frame.intensity[i].w;
+            float reach = localLightShadowReach(dist, frame.intensity[i].w);
             float visible = 1;
             if ((frame.controls.y & Effect::shadows) && reach > .002) {
                 float3 origin = rayOrigin(P, N, V, .00005);
@@ -249,7 +249,7 @@ void skinLightCS(uint3 id : SV_DispatchThreadID) {
         float3 dTerm = Ci * ((1.0 - el) / max(0.05, 1.0 - ebar) / PI);
         float3 sTerm = Ci * skinDualGGX(N, V, L, r, f0);
         if (all(s.albedo * dTerm + sTerm < .0004)) continue;
-        float reach = dist - frame.intensity[i].w;
+        float reach = localLightShadowReach(dist, frame.intensity[i].w);
         float visible = 1;
         if ((frame.controls.y & Effect::shadows) && reach > .002) {
             float3 origin = rayOrigin(P, G, V, .00022);

@@ -165,7 +165,7 @@ float3 shadeHairLocalLights(float3 wPos, float3 T, float3 V, HairParams hp, uint
         float3 l = delta / dist;
         float3 unshadowed = frame.intensity[i].rgb * (cutoff * cutoff / (0.16 + r2)) * hairDirect(T, V, l, hp);
         if (all(unshadowed < 0.0004)) continue;
-        float reach = dist - frame.intensity[i].w;
+        float reach = localLightShadowReach(dist, frame.intensity[i].w);
         float visible = 1.0;
         if ((frame.controls.y & Effect::shadows) != 0u && reach > 0.002) {
             float3 n = safeNormalize(V - T * dot(V, T), V);
@@ -242,15 +242,15 @@ void hairIndirectTileCS(uint3 id : SV_DispatchThreadID) {
     // and the 1-px border halo catches thick (diam >= 2 px) strands grazing a tile edge.
     if (foundSeg == 0u && cropSize.x >= 2u && cropSize.y >= 2u) {
         float2 cropMinPx = float2(hairParams.cropRect.xy);
-        float2 minUvPx = cropMinPx + 1.0;
-        float2 maxUvPx = cropMinPx + float2(cropSize) - 1.0;
+        float2 minUvPx = cropMinPx + 1.01;
+        float2 maxUvPx = max(minUvPx, cropMinPx + float2(cropSize) - 1.01);
         float2 tileFullBase = cropMinPx + float2(tileBase);
         bool hasHair = false;
         [unroll] for (int gy = -1; gy <= 7; gy += 2) {
             float4 rowMax = 0.0;
             [unroll] for (int gx = -1; gx <= 7; gx += 2) {
                 float2 gatherPx = clamp(tileFullBase + float2(gx + 1, gy + 1), minUvPx, maxUvPx);
-                rowMax = max(rowMax, optDepthTex.GatherRed(repeatSampler, gatherPx * frame.size.zw));
+                rowMax = max(rowMax, optDepthTex.GatherRed(repeatSampler, gatherPx * frame.allocSize.zw));
             }
             if (any(rowMax > 0.0)) {
                 hasHair = true;
@@ -546,7 +546,7 @@ void hairResolveCS(uint3 id : SV_DispatchThreadID) {
             sRay.Direction = sunDir;
             sRay.TMin = 0.0;
             sRay.TMax = rayLimit;
-            float rw = 2.0 * segs[firstValid].linZ / max(1.0, frame.projInfo.x);
+            float rw = segs[firstValid].linZ / max(1.0, frame.projInfo.x);
             sceneSunVis = shadowTransmittanceDist(sRay, rw, frame.skyLight.w, 0x03u).x;
 #else
             if (occluded(origin, sunDir, rayLimit, 0x03u)) sceneSunVis = 0.0;

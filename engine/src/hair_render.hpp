@@ -39,7 +39,7 @@ struct HairFrameConfig {
     HairMaterial material{};
 };
 
-// Shared UBO layout bound at set 0 binding 60 (must match HairParamsData in engine/shaders/ray.hlsli).
+// Shared UBO layout bound at set 0 binding TATARA_BINDING_HAIR_PARAMS (must match HairParamsData in engine/shaders/ray.hlsli).
 struct HairParamsGpu {
     glm::mat4 headTransform{1.0f};
     glm::mat4 prevHeadTransform{1.0f};
@@ -163,7 +163,8 @@ public:
 
     HairRenderer(Gpu& gpu, Programs& programs, HairSimGpu& sim, bool cookedShaders,
                  glm::vec3 localBoundsMin = {-0.26f, -0.34f, -0.26f},
-                 glm::vec3 localBoundsMax = {0.26f, 0.24f, 0.26f});
+                 glm::vec3 localBoundsMax = {0.26f, 0.24f, 0.26f},
+                 bool allowMarginPoison = false);
     ~HairRenderer();
     HairRenderer(const HairRenderer&) = delete;
     HairRenderer& operator=(const HairRenderer&) = delete;
@@ -183,6 +184,9 @@ public:
         float sunIrradiance = 0.0f;
         uint32_t renderWidth = 0u;
         uint32_t renderHeight = 0u;
+        uint32_t allocWidth = 0u;
+        uint32_t allocHeight = 0u;
+        uint32_t poisonMargin = 0u; // 0 = none, 1 = nan, 2 = magenta
         bool historyValid = false;
         bool shadowsEnabled = true;
         bool screenCompositeEnabled = true;
@@ -224,6 +228,8 @@ public:
     uint32_t proxyRefitCount() const;
     glm::uvec4 lastCropRect() const;
     glm::uvec2 allocatedCropExtent() const;
+    uint32_t targetAllocationCount() const;
+    size_t targetVramBytes() const;
     float lastDomTexelSizeMeters() const;
     float lastDomRadiusMeters() const;
 

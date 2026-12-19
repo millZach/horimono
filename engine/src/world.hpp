@@ -14,6 +14,8 @@ struct JointBound {
 
 struct MeshRange {
     uint32_t firstIndex{}, indexCount{}, firstVertex{}, vertexCount{};
+    uint32_t maskedIndexCount{}, shortHairIndexCount{};
+    uint32_t firstJoint{}, jointCount{};
     // Rigid vertices omitted from the compact previous-position buffer.
     uint32_t staticBefore = UINT32_MAX;
     bool masked{};
@@ -57,9 +59,10 @@ public:
     std::vector<uint32_t> windDispatchCounts;
     WindPool windPool;
     uint32_t skinCount{}, windCount{};
-    bool hasSkin{}, hasClear{}, hasHair{};
+    bool hasSkin{}, hasClear{}, hasShortHair{}, hasHair{};
     std::vector<MeshRange> ranges;
     std::vector<ObjectData> draws;
+    std::vector<uint32_t> drawSeeds;
     std::vector<std::unique_ptr<Image>> textures;
     uint32_t textureCount{};
     size_t compressedBytes{};

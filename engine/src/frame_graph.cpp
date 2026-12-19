@@ -56,12 +56,17 @@ State state(Access use) {
 }
 } // namespace
 
+VkImageLayout accessLayout(Access use) {
+    return state(use).layout;
+}
+
 FrameGraph::~FrameGraph() {
     vkDestroyQueryPool(gpu_.device, timestamps, nullptr);
 }
 
-void FrameGraph::transient(std::string name, VkFormat format, uint32_t divisor, VkExtent2D fixed) {
-    if (!divisor || !formats.emplace(name, ImageSpec{format, divisor, fixed}).second)
+void FrameGraph::transient(std::string name, VkFormat format, uint32_t divisor, VkExtent2D fixed,
+                           VkImageUsageFlags extraUsage) {
+    if (!divisor || !formats.emplace(name, ImageSpec{format, divisor, fixed, extraUsage, fixed.width != 0}).second)
         throw std::logic_error("Invalid transient: " + name);
 }
 void FrameGraph::input(std::string name, Access initial) {
@@ -71,26 +76,38 @@ void FrameGraph::bind(const std::string& name, ImageView value, Access initial) 
     images.insert_or_assign(name, value);
     initialStates.insert_or_assign(name, initial);
 }
+void FrameGraph::setInitialAccess(const std::string& name, Access initial) {
+    initialStates.insert_or_assign(name, initial);
+}
+Access FrameGraph::finalAccess(const std::string& name) const {
+    auto it = initialStates.find(name);
+    Access result = it != initialStates.end() ? it->second : Access::undefined;
+    for (const auto& step : plan.steps) {
+        for (const auto& use : graph.pass(step.pass).uses)
+            if (use.resource == name) result = use.access;
+    }
+    return result;
+}
 ImageView FrameGraph::image(const std::string& name) const {
     auto it = images.find(name);
     if (it == images.end()) throw std::logic_error("Image has no binding: " + name);
     return it->second;
 }
-Access FrameGraph::finalAccess(const std::string& name) const {
-    for (size_t i = plan.steps.size(); i-- > 0;) {
-        for (const auto& use : graph.pass(plan.steps[i].pass).uses) {
-            if (use.resource == name) return use.access;
-        }
+std::vector<TransientInfo> FrameGraph::transients() const {
+    std::vector<TransientInfo> out;
+    for (const auto& [name, spec] : formats) {
+        auto it = images.find(name);
+        if (it == images.end()) continue;
+        out.push_back({name, it->second, spec.extent, spec.divisor, spec.fixed});
     }
-    auto it = initialStates.find(name);
-    return it != initialStates.end() ? it->second : Access::undefined;
+    return out;
 }
 void FrameGraph::add(std::string name, std::vector<Use> uses, std::function<void(VkCommandBuffer)> recordPass) {
     graph.add(std::move(name), std::move(uses));
     callbacks.push_back(std::move(recordPass));
 }
 
-void FrameGraph::compile(const std::string& outputPass, VkExtent2D size) {
+void FrameGraph::compile(const std::string& outputPass, VkExtent2D size, VkImageUsageFlags extraTransientUsage) {
     if (timestamps) throw std::logic_error("Frame graph already compiled");
     extent = size;
     plan = graph.compile(outputPass);
@@ -104,9 +121,11 @@ void FrameGraph::compile(const std::string& outputPass, VkExtent2D size) {
     }
     for (const auto& [name, usage] : flags) {
         auto resource = std::make_unique<Image>(gpu_);
-        auto& [format, d, pixels] = formats.at(name);
-        if (!pixels.width) pixels = {(size.width + d - 1) / d, (size.height + d - 1) / d};
-        resource->create(pixels, format, usage);
+        auto& spec = formats.at(name);
+        if (!spec.extent.width) spec.extent = {(size.width + spec.divisor - 1) / spec.divisor,
+                                               (size.height + spec.divisor - 1) / spec.divisor};
+        const VkImageUsageFlags extra = spec.extraUsage | (spec.fixed ? 0u : extraTransientUsage);
+        resource->create(spec.extent, spec.format, usage | extra);
         bind(name, *resource);
         owned.push_back(std::move(resource));
     }

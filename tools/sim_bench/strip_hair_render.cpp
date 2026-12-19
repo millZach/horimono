@@ -2550,10 +2550,12 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         }
     }
 
-    // 10. Shadows-off DOM skip + pixel parity, and crop-image shrinking after ~2 s under half allocated extent.
-    uint64_t shadowsOffDomDiffPx = 0u;
+    // 10. Shadows-off DOM skip + pixel parity, ADR 0023 single allocation across zoom/scale steps,
+    //     and margin-poison invariance on hair targets.
+    uint64_t shadowsOffDomDiffPx = 0u, hairPoisonNanDiffPx = 0u, hairPoisonMagDiffPx = 0u;
     double shadowsOffDomMs = 0.0;
-    glm::uvec2 cropPeakAlloc{}, cropShrunkAlloc{};
+    glm::uvec2 singleAllocExt{};
+    uint32_t singleAllocCount = 0u;
     {
         auto renderShadowsOff = [&](uint32_t domSz, std::vector<uint8_t>& outRgba, double& outDomMs) {
             Scene scS = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
@@ -2594,10 +2596,13 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
                                      ", domPassMs=" + std::to_string(shadowsOffDomMs));
         }
 
-        // Crop-image shrinking: grow cropAlloc to full 640x360 with camera near head, then pull back to 5 m
-        // where targetAlloc is 256x256 (under half width) and step 126 frames (> 2 s) to verify release.
+        // ADR 0023 single allocation: allocate once at the capped maximum extent (640x360), step through
+        // near zoom, scale steps (1.0 -> 0.75 -> 0.50 -> 0.75 -> 1.0), and far camera (5 m), verifying
+        // targetAllocationCount() stays 1 and no non-finite values appear.
         Scene scSh = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
         Options optSh = makeCaptureOptions(640u, 360u);
+        optSh.renderScale.automatic = false;
+        optSh.renderScale.fixed = 1.0f;
         Renderer rSh(gpu, scSh, optSh);
         HairSimGpu simSh(gpu, bundle.groom);
         FixedStepDriver drvSh;
@@ -2610,33 +2615,78 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         rSh.setHairConfig(cfgSh);
 
         Camera nearCam;
-        nearCam.eye = {0.0f, kHeadBindY, 0.25f}; // Close enough to put corners behind camera -> full 640x360 crop
+        nearCam.eye = {0.0f, kHeadBindY, 0.25f};
         nearCam.verticalFov = 55.0f;
         nearCam.aimAt({0.0f, kHeadBindY, 0.0f});
-        for (uint32_t f = 0; f < 3u; ++f) {
-            drvSh.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1u) / 60.0f), wZero, simSh);
-            rSh.draw(nearCam, nullptr, false, 1.0f / 60.0f);
-        }
-        cropPeakAlloc = rSh.hairRenderer()->allocatedCropExtent();
-
         Camera farCam;
         farCam.eye = {0.0f, kHeadBindY, 5.0f};
         farCam.verticalFov = 45.0f;
         farCam.aimAt({0.0f, kHeadBindY, 0.0f});
-        for (uint32_t f = 0; f < 126u; ++f) {
-            drvSh.stepTick(rig.pose(glm::mat4(1.0f), float(4u + f) / 60.0f), wZero, simSh);
-            rSh.draw(farCam, nullptr, f == 125u, 1.0f / 60.0f);
+
+        const std::array<float, 5> scales{1.0f, 0.75f, 0.50f, 0.75f, 1.0f};
+        uint32_t tickIdx = 1u;
+        for (float sc : scales) {
+            rSh.setScaleMode(false, sc);
+            for (uint32_t f = 0; f < 4u; ++f) {
+                drvSh.stepTick(rig.pose(glm::mat4(1.0f), float(tickIdx++) / 60.0f), wZero, simSh);
+                rSh.draw(f < 2u ? nearCam : farCam, nullptr, false, 1.0f / 60.0f);
+            }
         }
-        cropShrunkAlloc = rSh.hairRenderer()->allocatedCropExtent();
+        singleAllocExt = rSh.hairRenderer()->allocatedCropExtent();
+        singleAllocCount = rSh.hairRenderer()->targetAllocationCount();
         const auto shRaw = rSh.hairRenderer()->countNonFiniteTargets();
-        std::cout << "Crop target shrink after 2 s under half size: peak=" << cropPeakAlloc.x << "x" << cropPeakAlloc.y
-                  << " -> shrunk=" << cropShrunkAlloc.x << "x" << cropShrunkAlloc.y
+        std::cout << "ADR 0023 hair single allocation across zoom & scale steps: allocs=" << singleAllocCount
+                  << ", extent=" << singleAllocExt.x << "x" << singleAllocExt.y
                   << ", rawNonFinite=" << (shRaw.rawPixels + shRaw.historyPixels) << "\n";
-        if (cropPeakAlloc.x < 600u || cropShrunkAlloc.x >= cropPeakAlloc.x ||
+        if (singleAllocCount != 1u || singleAllocExt.x != 640u || singleAllocExt.y != 360u ||
             shRaw.rawPixels != 0u || shRaw.historyPixels != 0u) {
-            throw std::runtime_error("Crop shrink check failed: peak=" + std::to_string(cropPeakAlloc.x) + "x" +
-                                     std::to_string(cropPeakAlloc.y) + ", shrunk=" +
-                                     std::to_string(cropShrunkAlloc.x) + "x" + std::to_string(cropShrunkAlloc.y));
+            throw std::runtime_error("ADR 0023 single-allocation check failed: allocs=" +
+                                     std::to_string(singleAllocCount) + ", extent=" +
+                                     std::to_string(singleAllocExt.x) + "x" + std::to_string(singleAllocExt.y));
+        }
+
+        // Hair margin-poison invariance at scale 0.75 (clean vs nan vs magenta must be byte-identical).
+        auto renderScaledPoison = [&](MarginPoison pm, std::vector<uint8_t>& outRgba) {
+            Scene scP = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
+            Options optP = makeCaptureOptions(640u, 360u);
+            optP.renderScale.automatic = false;
+            optP.renderScale.fixed = 0.75f;
+            optP.poisonMargin = pm;
+            Renderer rP(gpu, scP, optP);
+            HairSimGpu simP(gpu, bundle.groom);
+            FixedStepDriver drvP;
+            drvP.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wZero, simP);
+            rP.attachHair(&simP, bundle.localMin, bundle.localMax);
+            HairFrameConfig cfgP{};
+            cfgP.activeStrandCount = 10000u;
+            cfgP.domSize = 256u;
+            rP.setHairConfig(cfgP);
+            for (uint32_t f = 0; f < 8u; ++f) {
+                drvP.stepTick(rig.pose(glm::mat4(1.0f), float(f + 1u) / 60.0f), wZero, simP);
+                rP.draw(cam, nullptr, f == 7u, 1.0f / 60.0f);
+            }
+            const auto pNf = rP.hairRenderer()->countNonFiniteTargets();
+            if (rP.countNonFiniteHdr() != 0u || pNf.rawPixels != 0u || pNf.historyPixels != 0u) {
+                throw std::runtime_error("Hair margin-poison check produced non-finite HDR/hair pixels");
+            }
+            rP.copyCapturedRgba(outRgba);
+        };
+        std::vector<uint8_t> imgClean, imgNan, imgMag;
+        renderScaledPoison(MarginPoison::none, imgClean);
+        renderScaledPoison(MarginPoison::nan, imgNan);
+        renderScaledPoison(MarginPoison::magenta, imgMag);
+        for (size_t i = 0; i < imgClean.size(); i += 4u) {
+            if (imgClean[i] != imgNan[i] || imgClean[i + 1] != imgNan[i + 1] || imgClean[i + 2] != imgNan[i + 2])
+                ++hairPoisonNanDiffPx;
+            if (imgClean[i] != imgMag[i] || imgClean[i + 1] != imgMag[i + 1] || imgClean[i + 2] != imgMag[i + 2])
+                ++hairPoisonMagDiffPx;
+        }
+        std::cout << "Hair margin-poison invariance (0.75x): nanDiffPx=" << hairPoisonNanDiffPx
+                  << ", magentaDiffPx=" << hairPoisonMagDiffPx << "\n";
+        if (hairPoisonNanDiffPx != 0u || hairPoisonMagDiffPx != 0u) {
+            throw std::runtime_error("Hair margin-poison check failed: nanDiffPx=" +
+                                     std::to_string(hairPoisonNanDiffPx) + ", magentaDiffPx=" +
+                                     std::to_string(hairPoisonMagDiffPx));
         }
     }
 
@@ -2744,6 +2794,63 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         }
     }
 
+    // 12. Dither-seed invariance when an earlier object is hidden: a stochastic-alpha masked quad
+    //     placed after an off-screen object must render identically whether that object is hidden or not.
+    uint64_t ditherAfterHiddenDiffPx = 0u;
+    {
+        constexpr uint32_t kDW = 256u, kDH = 144u;
+        auto renderDither = [&](bool hidePrefix, std::vector<uint8_t>& outRgba) {
+            Scene scD = buildHairTestScene({0.45f, 0.72f, 0.52f}, false, nullptr, false);
+            const uint32_t halfAlphaTex = static_cast<uint32_t>(scD.textures.size());
+            scD.textures.push_back(makeSolidBc7(TextureFormat::bc7Srgb, 210, 170, 130, 128));
+            Material dMat = scD.materials[5];
+            dMat.albedoMap = halfAlphaTex;
+            dMat.flags = MaterialFlag::stochasticAlpha | SurfaceKind::hair;
+            dMat.opacity = 1.0f;
+            const uint32_t dMatIdx = static_cast<uint32_t>(scD.materials.size());
+            scD.materials.push_back(dMat);
+
+            Mesh offscreen{};
+            offscreen.objectCount = 1u;
+            appendBox(offscreen, {0.0f, -15.0f, 10.0f}, {0.1f, 0.1f, 0.1f}, 1u);
+            scD.meshes.push_back(std::move(offscreen));
+            Object prefObj{static_cast<uint32_t>(scD.meshes.size() - 1u), glm::mat4(1.0f), glm::mat4(1.0f)};
+            prefObj.hidden = hidePrefix;
+            scD.objects.push_back(prefObj);
+
+            Mesh card{};
+            card.masked = true;
+            card.objectCount = 1u;
+            appendBox(card, {0.0f, 1.35f, 0.25f}, {0.45f, 0.45f, 0.01f}, dMatIdx);
+            scD.meshes.push_back(std::move(card));
+            scD.objects.push_back({static_cast<uint32_t>(scD.meshes.size() - 1u), glm::mat4(1.0f), glm::mat4(1.0f)});
+
+            Camera dCam;
+            dCam.eye = {0.0f, 1.35f, 1.35f};
+            dCam.verticalFov = 45.0f;
+            dCam.aimAt({0.0f, 1.35f, 0.25f});
+            Options dOpt = makeCaptureOptions(kDW, kDH);
+            dOpt.settings.filter = false;
+            Renderer rD(gpu, scD, dOpt);
+            for (uint32_t f = 0; f < 4u; ++f) rD.draw(dCam, nullptr, f == 3u, 1.0f / 60.0f);
+            rD.copyCapturedRgba(outRgba);
+        };
+        std::vector<uint8_t> imgVisiblePrefix, imgHiddenPrefix;
+        renderDither(false, imgVisiblePrefix);
+        renderDither(true, imgHiddenPrefix);
+        for (size_t i = 0; i < imgVisiblePrefix.size(); i += 4u) {
+            if (imgVisiblePrefix[i] != imgHiddenPrefix[i] ||
+                imgVisiblePrefix[i + 1] != imgHiddenPrefix[i + 1] ||
+                imgVisiblePrefix[i + 2] != imgHiddenPrefix[i + 2])
+                ++ditherAfterHiddenDiffPx;
+        }
+        std::cout << "Hidden-prefix dither-seed invariance: diffPx=" << ditherAfterHiddenDiffPx << "\n";
+        if (ditherAfterHiddenDiffPx != 0u) {
+            throw std::runtime_error("Hidden-prefix dither-seed invariance failed: diffPx=" +
+                                     std::to_string(ditherAfterHiddenDiffPx));
+        }
+    }
+
     return {
         {"poison_tripwire_detected_px", trippedRaw.historyPixels},
         {"poison_non_finite_raw", poisonGuideRaw.rawPixels + recRaw.rawPixels},
@@ -2769,12 +2876,15 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         {"moving_shadow_detach_lag_mean", detachLagMean},
         {"shadows_off_dom_diff_px", shadowsOffDomDiffPx},
         {"shadows_off_dom_ms", shadowsOffDomMs},
-        {"crop_peak_alloc", {cropPeakAlloc.x, cropPeakAlloc.y}},
-        {"crop_shrunk_alloc", {cropShrunkAlloc.x, cropShrunkAlloc.y}},
+        {"single_alloc_extent", {singleAllocExt.x, singleAllocExt.y}},
+        {"single_alloc_count", singleAllocCount},
+        {"hair_poison_nan_diff_px", hairPoisonNanDiffPx},
+        {"hair_poison_magenta_diff_px", hairPoisonMagDiffPx},
         {"lamp_after_hidden_diff_px", lampAfterHiddenDiffPx},
         {"hidden_lamp_diff_px", hiddenLampDiffPx},
         {"lamp_visible_luma", lampVisibleLuma},
         {"lamp_hidden_luma", lampHiddenLuma},
+        {"dither_after_hidden_diff_px", ditherAfterHiddenDiffPx},
         {"fallback_card_raster_det", fbRasterDet},
         {"fallback_card_raster_no_hide", fbRasterNoHide},
         {"fallback_card_raster_shown", fbRasterShown},

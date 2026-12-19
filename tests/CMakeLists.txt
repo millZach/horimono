@@ -5,7 +5,7 @@ add_custom_target(cook_fixtures ALL
     DEPENDS tatara-cook VERBATIM)
 install(DIRECTORY "${fixtures}" DESTINATION .)
 
-add_executable(tatara_tests tests.cpp device.cpp graph.cpp flight.cpp resolution.cpp scene.cpp assets.cpp
+add_executable(tatara_tests tests.cpp device.cpp graph.cpp flight.cpp resolution.cpp eye_adapt.cpp scene.cpp assets.cpp
     animation.cpp physics.cpp lighting.cpp sim.cpp)
 target_sources(tatara_tests PRIVATE cook_sim.cpp)
 target_sources(tatara_tests PRIVATE hair_sim.cpp)

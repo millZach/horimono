@@ -1,0 +1,9 @@
+#pragma once
+// Shared Vulkan descriptor bindings read by both C++ (programs.hpp) and HLSL shaders.
+#define TATARA_BINDING_EYE_HISTOGRAM 60
+#define TATARA_BINDING_EYE_EXPOSURE 61
+#define TATARA_BINDING_HAIR_PARAMS 62
+#define TATARA_BINDING_HAIR_DOM_FRONT 63
+#define TATARA_BINDING_HAIR_DOM_BINS 64
+#define TATARA_BINDING_HAIR_PROXY_VERTICES 65
+#define TATARA_BINDING_HAIR_PROXY_INDICES 66

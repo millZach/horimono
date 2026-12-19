@@ -8,6 +8,7 @@ namespace tatara {
 class Resolution {
 public:
     VkExtent2D select(VkExtent2D output, const RenderScale& scale);
+    VkExtent2D maximum(VkExtent2D output, const RenderScale& scale) const;
     void observe(double gpuMs);
 private:
     VkExtent2D display{};

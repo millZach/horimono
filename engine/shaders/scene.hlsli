@@ -1,4 +1,6 @@
+#include "bindings.h"
 #include <tatara/controls.h>
+#include <tatara/eye_adapt.h>
 #include <tatara/wind.h>
 
 static const float PI = 3.14159265;
@@ -10,8 +12,11 @@ struct Frame {
     float4 eyeHours;
     float4 sun;       // Direction, irradiance
     float4 sunTint;   // RGB, daylight
-    float4 size;      // Dimensions and reciprocals
+    float4 size;      // Active render dimensions and reciprocals
     float4 outputSize; // Window or PNG dimensions and reciprocals
+    float4 prevSize;   // Previous frame active render dimensions and reciprocals
+    float4 allocSize;  // Current backing render-target allocation dimensions and reciprocals
+    float4 prevAllocSize; // Previous history backing allocation dimensions and reciprocals
     float4 jitter;    // XY subpixel offset in UV space, Z minimum current weight, W exposure multiplier
     float4 skyLight;  // Upper default sky radiance, angular light radius
     float4 groundLight; // Lower default sky radiance, reference-hour blend
@@ -22,6 +27,8 @@ struct Frame {
     float4 air; // linear colour, number of distance stops
     float4 projInfo; // fy_px, fx_px, nearPlane, windTime
     uint4 clearBounds; // minX, minY, maxX, maxY (empty when minX >= maxX)
+    float4 eyeParams0; // baseStops, anchorLog2, minOffsetStops, maxOffsetStops
+    float4 eyeParams1; // enabled (0/1), dtFixed, snapExposure (0/1), holdExposure (0/1)
     WindField wind;
 };
 struct Vertex {
@@ -122,6 +129,19 @@ float3 worldRay(float2 uv) {
 
 static const float maxHalf = 65000.0;
 static const float HALF_MAX = maxHalf;
+
+// Map logical [0, 1] UV or pixel coordinates inside an active top-left corner into
+// backing-image UV, clamped strictly inside [0, activeSize - 1] (beating 8-bit TMU
+// sub-texel rounding so bilinear and 2x2 Gather never touch unrendered margin texels).
+float2 activePxUV(float2 px, float2 activeSize, float2 allocSize, float2 allocInv) {
+    float2 inset = select(activeSize < allocSize, 0.51, 0.5);
+    float2 hi = max(inset, activeSize - inset);
+    return clamp(px, inset, hi) * allocInv;
+}
+
+float2 activeTexUV(float2 uv, float2 activeSize, float2 allocSize, float2 allocInv) {
+    return activePxUV(uv * activeSize, activeSize, allocSize, allocInv);
+}
 
 bool isFinite3(float3 v) {
     return isfinite(v.x + v.y + v.z);

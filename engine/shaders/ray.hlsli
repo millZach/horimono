@@ -18,11 +18,11 @@ struct HairParamsData {
     uint4 allocExtents;
     uint4 prevRenderSize;
 };
-[[vk::binding(60)]] ConstantBuffer<HairParamsData> hairParams;
-[[vk::binding(61)]] StructuredBuffer<uint> hairDomFront;
-[[vk::binding(62)]] StructuredBuffer<uint> hairDomBins;
-[[vk::binding(63)]] StructuredBuffer<Vertex> hairProxyVertices;
-[[vk::binding(64)]] StructuredBuffer<uint> hairProxyIndices;
+[[vk::binding(TATARA_BINDING_HAIR_PARAMS)]] ConstantBuffer<HairParamsData> hairParams;
+[[vk::binding(TATARA_BINDING_HAIR_DOM_FRONT)]] StructuredBuffer<uint> hairDomFront;
+[[vk::binding(TATARA_BINDING_HAIR_DOM_BINS)]] StructuredBuffer<uint> hairDomBins;
+[[vk::binding(TATARA_BINDING_HAIR_PROXY_VERTICES)]] StructuredBuffer<Vertex> hairProxyVertices;
+[[vk::binding(TATARA_BINDING_HAIR_PROXY_INDICES)]] StructuredBuffer<uint> hairProxyIndices;
 
 static const uint HAIR_PROXY_INSTANCE_ID = 0x00ffffffu;
 static const float HAIR_DOM_TAU_SCALE = 1024.0;
@@ -242,7 +242,7 @@ float2 shadowTransmittanceDist(RayDesc ray, float receiverWidth, float tanAngula
         float density2 = float(tw) * float(th) * abs(duv1.x * duv2.y - duv1.y * duv2.x) / max(area2, 1e-14);
         float cone = tHit * tanAngularRadius;
         float w2 = receiverWidth * receiverWidth + cone * cone;
-        float lod = clamp(0.5 * log2(max(1.0, w2 * density2 * 2.0)), 0.0, 8.0);
+        float lod = clamp(0.5 * log2(max(1.0, w2 * density2)), 0.0, 8.0);
         float P = saturate(MAP(mat.albedoMap).SampleLevel(repeatSampler, uv, lod).a * mat.opacity);
         float leak = (mat.flags & MaterialFlag::kindMask) == SurfaceKind::hair ? 0.04 : 0.02;
         float atten = P * (1.0 - leak);

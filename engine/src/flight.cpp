@@ -104,13 +104,18 @@ void Flight::fly(Camera& camera, const Input& input, float dt) {
 }
 
 Camera Navigation::advance(Scene& scene, Input input, float dt, float seconds, bool windowed, float hours) {
-    if (scene.followCamera && input.toggleCamera) detached = !detached;
+    bool toggled = false;
+    if (scene.followCamera && input.toggleCamera) {
+        detached = !detached;
+        toggled = true;
+    }
     const bool flying = detached || (!scene.followCamera && windowed);
     scene.advance(dt, seconds, flying ? Input{} : input, hours);
     if (flying) {
         Flight::fly(camera, input, dt);
         scene.wind.focus = camera.eye;
     } else camera = scene.camera(seconds);
+    camera.cut = flying ? toggled : (camera.cut || toggled);
     return camera;
 }
 } // namespace tatara

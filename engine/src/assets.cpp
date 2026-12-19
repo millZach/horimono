@@ -120,10 +120,25 @@ Scene loadScene(const std::filesystem::path& path) {
         cooked::Manifest data;
         cooked::manifest(input, data);
         input.finish();
+        auto validExposureStops = [](float stops) {
+            const float gain = std::exp2(stops);
+            return std::isfinite(stops) && std::isfinite(gain) && gain > 0.f;
+        };
+        require(validExposureStops(data.exposureStops), "Invalid cooked exposure_stops");
+        require(!data.hasEyeAnchor || validExposureStops(data.eyeAnchorLog2), "Invalid cooked eye_anchor_log2");
+        require(std::isfinite(data.exposureRangeStops.x) && std::isfinite(data.exposureRangeStops.y) &&
+                data.exposureRangeStops.x <= data.exposureRangeStops.y &&
+                validExposureStops(data.exposureStops + data.exposureRangeStops.x) &&
+                validExposureStops(data.exposureStops + data.exposureRangeStops.y),
+                "Invalid cooked exposure_range_stops");
         Scene scene;
         Loader loader{path.parent_path(), scene, {}};
         scene.sun = data.sun;
         scene.exposureStops = data.exposureStops;
+        scene.eyeAdaptation = data.eyeAdaptation;
+        scene.hasEyeAnchor = data.hasEyeAnchor;
+        scene.eyeAnchorLog2 = data.eyeAnchorLog2;
+        scene.exposureRangeStops = data.exposureRangeStops;
         scene.air = std::move(data.air);
         scene.cameras = std::move(data.cameras);
         scene.markers = std::move(data.markers);
@@ -207,6 +222,7 @@ Rig loadRig(Scene& scene, const std::filesystem::path& path) {
             require(!cam.view.pose.name.empty() && cam.view.verticalFov > 0 && cam.view.verticalFov < 180 &&
                     std::isfinite(cam.view.verticalFov) &&
                     std::isfinite(cam.hour) && cam.hour <= 24.f && std::isfinite(cam.lightAzimuth) &&
+                    (!cam.hasExposure || (std::isfinite(std::exp2(cam.exposureStops)) && std::exp2(cam.exposureStops) > 0)) &&
                     (cam.pose.empty() || cam.pose.size() == rig.skeleton.size()),
                     "Invalid cooked rig camera");
         }

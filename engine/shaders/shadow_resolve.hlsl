@@ -264,8 +264,7 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
     if (sunMoved) {
         float nOut = -1.0;
         if (frame.controls.w != 0u && motionFinite && all(prevUV > 0.0) && all(prevUV < 1.0)) {
-            uint2 prevDims;
-            previousShadowHistoryMap.GetDimensions(prevDims.x, prevDims.y);
+            uint2 prevDims = uint2(shadowState.prevSizeJitter.xy);
             int2 q = clamp(int2(prevUV * float2(prevDims)), 0, int2(prevDims) - 1);
             float4 prevH4 = previousShadowHistoryMap[q];
             float decayedCut = decayShadowCut(decodeShadowCut(prevH4.z));
@@ -283,8 +282,7 @@ void shadowResolveCS(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThre
         return;
     }
 
-    uint2 prevDims;
-    previousShadowHistoryMap.GetDimensions(prevDims.x, prevDims.y);
+    uint2 prevDims = uint2(shadowState.prevSizeJitter.xy);
     int2 prevLimit = int2(prevDims) - 1;
     float2 prevPos = prevUV * float2(prevDims) - 0.5;
     int2 base = int2(floor(prevPos));

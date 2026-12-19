@@ -29,8 +29,9 @@ function(tatara_shader source entry profile)
         COMMAND "${DIRECTX_DXC_TOOL}" -spirv -fspv-target-env=vulkan1.3 -fvk-use-dx-layout
                 ${defines} -T "${profile}_6_6" -E "${entry}" -O3 -Ges -WX -Fo "${out}"
                 -I "${sky_dir}" -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include" "${code}/${source}.hlsl"
-        DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli"
+        DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli" "${code}/bindings.h"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/controls.h"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/eye_adapt.h"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/wind.h" ${ARGN} "${DIRECTX_DXC_TOOL}"
         VERBATIM)
     set(outputs ${outputs} "${out}" PARENT_SCOPE)
@@ -55,6 +56,8 @@ function(tatara_shader_set shader_dir)
         tatara_shader(skin_sss skinBlurXCS cs ${skin})
         tatara_shader(eye_optics eyeVS vs ${indirect})
         tatara_shader(eye_optics eyePS ps ${indirect})
+        tatara_shader(eye_optics shortHairVS vs ${indirect})
+        tatara_shader(eye_optics shortHairPS ps ${indirect})
     endif()
     set(shadow_common "${code}/shadow_common.hlsli")
     tatara_shader(shadow shadowCS cs ${rays} ${shadow_common})
@@ -66,6 +69,8 @@ function(tatara_shader_set shader_dir)
     tatara_shader(reflection reflectionCS cs ${indirect})
     tatara_shader(lighting lightingCS cs ${indirect} ${filter} ${skin})
     tatara_shader(temporal temporalCS cs)
+    tatara_shader(eye_adapt eyeHistogramCS cs)
+    tatara_shader(eye_adapt eyeAdaptCS cs)
     tatara_shader(bloom bloomCS cs)
     tatara_shader(display displayVS vs ${filter} "${code}/neutral.h")
     tatara_shader(display displayPS ps ${filter} "${code}/neutral.h")
@@ -102,6 +107,7 @@ function(tatara_shader_set shader_dir)
     if(ARGN)
         tatara_shader(skin_light skinLightCS cs ${indirect} ${filter} ${skin})
         tatara_shader(eye_optics eyePS ps ${indirect})
+        tatara_shader(eye_optics shortHairPS ps ${indirect})
     endif()
     tatara_shader(shadow shadowCS cs ${rays} ${shadow_common})
     tatara_shader(shadow_ref shadowRefCS cs ${rays})

@@ -12,7 +12,7 @@
 // to the layout or the cooking rules to invalidate old content keys.
 namespace tatara::cooked {
 namespace fs = std::filesystem;
-inline constexpr uint32_t version = 8;
+inline constexpr uint32_t version = 9;
 // A new manifest or mesh layout need not invalidate compressed mip chains.
 inline constexpr uint32_t textureVersion = 2;
 // Independent versions for simulation assets so mesh/scene caches stay valid.
@@ -77,6 +77,10 @@ struct Manifest {
     std::vector<Pose> markers;
     Sun sun;
     float exposureStops = .9f;
+    bool eyeAdaptation = false;
+    bool hasEyeAnchor = false;
+    float eyeAnchorLog2 = 0.f;
+    glm::vec2 exposureRangeStops{eyeMinOffsetStops, eyeMaxOffsetStops};
     Air air;
 };
 
@@ -205,10 +209,12 @@ template<class IO> void rig(IO& io, RigFiles& files) {
         io.scalar(camera.view.verticalFov);
         io.array(camera.pose);
         io.scalar(camera.hour);
-        uint8_t align = camera.alignLight ? 1 : 0;
-        io.scalar(align);
-        camera.alignLight = align != 0;
+        uint8_t flags = (camera.alignLight ? 1u : 0u) | (camera.hasExposure ? 2u : 0u);
+        io.scalar(flags);
+        camera.alignLight = (flags & 1u) != 0u;
+        camera.hasExposure = (flags & 2u) != 0u;
         io.scalar(camera.lightAzimuth);
+        io.scalar(camera.exposureStops);
     });
 }
 
@@ -235,6 +241,12 @@ template<class IO> void manifest(IO& io, Manifest& data) {
     io.list(data.markers, pose);
     io.scalar(data.sun);
     io.scalar(data.exposureStops);
+    uint8_t eyeFlags = (data.eyeAdaptation ? 1u : 0u) | (data.hasEyeAnchor ? 2u : 0u);
+    io.scalar(eyeFlags);
+    data.eyeAdaptation = (eyeFlags & 1u) != 0u;
+    data.hasEyeAnchor = (eyeFlags & 2u) != 0u;
+    io.scalar(data.eyeAnchorLog2);
+    io.scalar(data.exposureRangeStops);
     io.scalar(data.air.color);
     io.array(data.air.stops);
 }

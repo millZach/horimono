@@ -1,11 +1,34 @@
 #include <doctest/doctest.h>
 #include <tatara/assets.hpp>
+#include "cooked.hpp"
 #include "lights.hpp"
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <set>
 
 using namespace tatara;
+
+namespace {
+struct ManifestWriter {
+    std::ofstream file;
+    explicit ManifestWriter(const std::filesystem::path& p) : file(p, std::ios::binary | std::ios::trunc) {}
+    void bytes(const void* data, size_t n) {
+        if (n) file.write(static_cast<const char*>(data), static_cast<std::streamsize>(n));
+    }
+    template<class T> void scalar(T& value) { bytes(&value, sizeof(T)); }
+    template<class Container> void array(Container& values) {
+        uint32_t count = static_cast<uint32_t>(values.size());
+        scalar(count);
+        bytes(values.data(), values.size() * sizeof(typename Container::value_type));
+    }
+    template<class T, class F> void list(std::vector<T>& values, F item) {
+        uint32_t count = static_cast<uint32_t>(values.size());
+        scalar(count);
+        for (auto& value : values) item(value);
+    }
+};
+} // namespace
 
 TEST_CASE("binary scene loads shared geometry, material maps and collision without a graphics device") {
     auto scene = loadScene("fixtures/fixture.scene");
@@ -91,6 +114,41 @@ TEST_CASE("the loader rejects missing, stale or truncated caches") {
     fs::resize_file(path, 14);
     CHECK_THROWS_WITH_AS(loadScene(path), doctest::Contains("truncated cooked file"), std::runtime_error);
     fs::remove(path);
+}
+
+TEST_CASE("the loader rejects non-finite or overflowing exposure ranges and anchors") {
+    namespace fs = std::filesystem;
+    cooked::Reader reader("fixtures/fixture.scene");
+    cooked::Manifest base;
+    cooked::manifest(reader, base);
+    reader.finish();
+
+    const fs::path mutated = "fixtures/mutated-exposure.scene";
+    auto writeAndLoad = [&](cooked::Manifest m) {
+        {
+            ManifestWriter out(mutated);
+            cooked::manifest(out, m);
+        }
+        return loadScene(mutated);
+    };
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    auto expectFail = [&](auto mutate, const char* needle) {
+        cooked::Manifest m = base;
+        mutate(m);
+        CHECK_THROWS_WITH_AS(writeAndLoad(m), doctest::Contains(needle), std::runtime_error);
+    };
+    expectFail([](auto& m) { m.exposureRangeStops = {500.f, 500.f}; }, "exposure_range_stops");
+    expectFail([](auto& m) { m.exposureRangeStops = {-500.f, -500.f}; }, "exposure_range_stops");
+    expectFail([&](auto& m) { m.exposureRangeStops = {nan, 1.f}; }, "exposure_range_stops");
+    expectFail([&](auto& m) { m.exposureRangeStops = {-1.f, inf}; }, "exposure_range_stops");
+    expectFail([](auto& m) { m.exposureRangeStops = {2.f, 1.f}; }, "exposure_range_stops");
+    expectFail([](auto& m) { m.exposureStops = 126.f; m.exposureRangeStops = {-1.f, 4.f}; }, "exposure_range_stops");
+    expectFail([&](auto& m) { m.hasEyeAnchor = true; m.eyeAnchorLog2 = nan; }, "eye_anchor_log2");
+    expectFail([](auto& m) { m.hasEyeAnchor = true; m.eyeAnchorLog2 = 500.f; }, "eye_anchor_log2");
+    expectFail([&](auto& m) { m.exposureStops = nan; }, "exposure_stops");
+    expectFail([](auto& m) { m.exposureStops = 500.f; }, "exposure_stops");
+    fs::remove(mutated);
 }
 
 TEST_CASE("a cooked rig shares its bind pose, has four-weight vertices and moves by the separate root") {

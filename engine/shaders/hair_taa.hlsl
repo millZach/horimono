@@ -36,10 +36,13 @@ float4 safePremul(float4 v) {
 }
 
 // 5-tap Catmull-Rom premultiplied RGBA sample clamped inside the previous crop rect.
+// Uses a 0.51 texel inset whenever prevCropSize < prevAlloc so 8-bit TMU fixed-point rounding
+// never pulls from a poisoned allocation margin (ADR 0023).
 // Sets valid = false if any raw tap is non-finite so poisoned history resets immediately (like temporal.hlsl).
-float4 samplePrevHairCatmullRom(float2 prevLocalPx, float2 prevCropSize, float2 prevAllocInv, out bool valid) {
+float4 samplePrevHairCatmullRom(float2 prevLocalPx, float2 prevCropSize, float2 prevAlloc, float2 prevAllocInv, out bool valid) {
     float2 minPx = float2(0.5, 0.5);
-    float2 maxPx = max(minPx, prevCropSize - 0.5);
+    float2 inset = select(prevCropSize < prevAlloc, float2(0.51, 0.51), float2(0.5, 0.5));
+    float2 maxPx = max(minPx, prevCropSize - inset);
     float2 p = clamp(prevLocalPx, minPx, maxPx) - 0.5;
     float2 f = frac(p);
     float2 left = -0.5 * f * (1.0 - f) * (1.0 - f);
@@ -71,9 +74,10 @@ float4 samplePrevHairCatmullRom(float2 prevLocalPx, float2 prevCropSize, float2 
 
 // Integrate each quadrant of the new pixel with one bilinear tap on scale-down
 // (crop-space equivalent of temporal.hlsl's shrinkHistory).
-float4 shrinkPrevHairHistory(float2 prevLocalPx, float2 prevCropSize, float2 prevAllocInv, out bool valid) {
+float4 shrinkPrevHairHistory(float2 prevLocalPx, float2 prevCropSize, float2 prevAlloc, float2 prevAllocInv, out bool valid) {
     float2 minPx = float2(0.5, 0.5);
-    float2 maxPx = max(minPx, prevCropSize - 0.5);
+    float2 inset = select(prevCropSize < prevAlloc, float2(0.51, 0.51), float2(0.5, 0.5));
+    float2 maxPx = max(minPx, prevCropSize - inset);
     float2 center = floor(prevLocalPx) + 0.5;
     float2 radius = 0.5 * float2(hairParams.prevRenderSize.xy) * frame.size.zw;
     float2 a = clamp(center - saturate(1.0 - frac(prevLocalPx) / radius), minPx, maxPx) * prevAllocInv;
@@ -115,7 +119,8 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
 
     float2 prevCropMin = float2(hairParams.prevCropRect.xy);
     float2 prevCropSize = float2(hairParams.prevCropRect.zw);
-    float2 prevAllocInv = 1.0 / max(float2(1.0, 1.0), float2(hairParams.allocExtents.zw));
+    float2 prevAlloc = max(float2(1.0, 1.0), float2(hairParams.allocExtents.zw));
+    float2 prevAllocInv = 1.0 / prevAlloc;
     float2 prevRenderDim = float2(max(1u, hairParams.prevRenderSize.x), max(1u, hairParams.prevRenderSize.y));
     float2 currUv = (float2(fullPix) + 0.5) * frame.size.zw;
     int2 prevCropMax = int2(hairParams.prevCropRect.zw) - 1;
@@ -162,9 +167,10 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
         float4 prevH;
         bool prevHValid = true;
         if (any(hairParams.prevRenderSize.xy > uint2(frame.size.xy))) {
-            prevH = shrinkPrevHairHistory(prevLocal, prevCropSize, prevAllocInv, prevHValid);
+            prevH = shrinkPrevHairHistory(prevLocal, prevCropSize, prevAlloc, prevAllocInv, prevHValid);
         } else {
-            float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - 0.5)) * prevAllocInv;
+            float2 inset = select(prevCropSize < prevAlloc, float2(0.51, 0.51), float2(0.5, 0.5));
+            float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - inset)) * prevAllocInv;
             float4 rawPrev = hairHistPrevTex.SampleLevel(repeatSampler, prevUv, 0);
             prevHValid = isFinite4(rawPrev);
             prevH = safePremul(rawPrev);
@@ -285,11 +291,12 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
     float4 hist;
     bool histValid = true;
     if (any(hairParams.prevRenderSize.xy > uint2(frame.size.xy))) {
-        hist = shrinkPrevHairHistory(prevLocal, prevCropSize, prevAllocInv, histValid);
+        hist = shrinkPrevHairHistory(prevLocal, prevCropSize, prevAlloc, prevAllocInv, histValid);
     } else if (travel > 0.035 || any(hairParams.prevRenderSize.xy < uint2(frame.size.xy))) {
-        hist = samplePrevHairCatmullRom(prevLocal, prevCropSize, prevAllocInv, histValid);
+        hist = samplePrevHairCatmullRom(prevLocal, prevCropSize, prevAlloc, prevAllocInv, histValid);
     } else {
-        float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - 0.5)) * prevAllocInv;
+        float2 inset = select(prevCropSize < prevAlloc, float2(0.51, 0.51), float2(0.5, 0.5));
+        float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - inset)) * prevAllocInv;
         float4 rawHist = hairHistPrevTex.SampleLevel(repeatSampler, prevUv, 0);
         histValid = isFinite4(rawHist);
         hist = safePremul(rawHist);

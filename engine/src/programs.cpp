@@ -20,6 +20,7 @@ constexpr std::array types{uniform, bufferType, bufferType, bufferType, bufferTy
                            bufferType, bufferType, storage, sample, storage, sample, storage, sample,
                            sample, sample, bufferType, bufferType,
                            storage, sample, storage, sample, sample, sample, storage, sample, uniform, bufferType,
+                           bufferType, bufferType,
                            uniform, bufferType, bufferType, bufferType, bufferType};
 static_assert(types.size() == static_cast<size_t>(Binding::count));
 

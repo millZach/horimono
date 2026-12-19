@@ -1,5 +1,6 @@
 #pragma once
 #include "world.hpp"
+#include "../shaders/bindings.h"
 #include <array>
 #include <string_view>
 
@@ -16,9 +17,16 @@ enum class Binding : uint32_t {
     opticsTrans, opticsGlint, windRest, windPlacements,
     shadowRawWrite, shadowRaw, shadowGuideWrite, shadowGuide,
     previousShadowGuide, previousShadowHistory, shadowHistoryWrite, shadowHistory,
-    shadowState, shadowDirty,
+    shadowState, shadowDirty, eyeHistogram, eyeExposure,
     hairParams, hairDomFront, hairDomBins, hairProxyVertices, hairProxyIndices, count
 };
+static_assert(static_cast<uint32_t>(Binding::eyeHistogram) == TATARA_BINDING_EYE_HISTOGRAM);
+static_assert(static_cast<uint32_t>(Binding::eyeExposure) == TATARA_BINDING_EYE_EXPOSURE);
+static_assert(static_cast<uint32_t>(Binding::hairParams) == TATARA_BINDING_HAIR_PARAMS);
+static_assert(static_cast<uint32_t>(Binding::hairDomFront) == TATARA_BINDING_HAIR_DOM_FRONT);
+static_assert(static_cast<uint32_t>(Binding::hairDomBins) == TATARA_BINDING_HAIR_DOM_BINS);
+static_assert(static_cast<uint32_t>(Binding::hairProxyVertices) == TATARA_BINDING_HAIR_PROXY_VERTICES);
+static_assert(static_cast<uint32_t>(Binding::hairProxyIndices) == TATARA_BINDING_HAIR_PROXY_INDICES);
 
 class Programs {
 public:

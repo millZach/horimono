@@ -1,5 +1,6 @@
 #pragma once
 #include <tatara/camera.hpp>
+#include <tatara/eye_adapt.h>
 #include <tatara/input.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <cstddef>
@@ -212,6 +213,10 @@ struct Scene {
     std::vector<Pose> markers;
     Sun sun;
     float exposureStops = .9f;
+    bool eyeAdaptation = false;
+    bool hasEyeAnchor = false;
+    float eyeAnchorLog2 = 0.f;
+    glm::vec2 exposureRangeStops{eyeMinOffsetStops, eyeMaxOffsetStops};
     Air air;
     Wind wind;
     // Generated textures can still be supplied as an uncompressed layer array.

@@ -68,6 +68,7 @@ struct HairImage {
     VmaAllocation allocation{};
     VkFormat format{};
     VkExtent2D extent{};
+    VkDeviceSize allocBytes{};
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -80,9 +81,10 @@ struct HairImage {
         if (this != &o) {
             reset();
             gpu = o.gpu; image = o.image; view = o.view; allocation = o.allocation;
-            format = o.format; extent = o.extent; samples = o.samples; layout = o.layout;
+            format = o.format; extent = o.extent; allocBytes = o.allocBytes;
+            samples = o.samples; layout = o.layout;
             o.gpu = nullptr; o.image = {}; o.view = {}; o.allocation = {};
-            o.extent = {}; o.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            o.extent = {}; o.allocBytes = 0u; o.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         }
         return *this;
     }
@@ -93,7 +95,7 @@ struct HairImage {
             if (image) vmaDestroyImage(gpu->allocator, image, allocation);
         }
         gpu = nullptr; image = {}; view = {}; allocation = {};
-        extent = {}; layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        extent = {}; allocBytes = 0u; layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
     void create(Gpu& g, VkExtent2D size, VkFormat fmt, VkImageUsageFlags usage,
@@ -115,7 +117,9 @@ struct HairImage {
         info.usage = usage;
         VmaAllocationCreateInfo mem{};
         mem.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        VK_CHECK(vmaCreateImage(g.allocator, &info, &mem, &image, &allocation, nullptr));
+        VmaAllocationInfo allocInfo{};
+        VK_CHECK(vmaCreateImage(g.allocator, &info, &mem, &image, &allocation, &allocInfo));
+        allocBytes = allocInfo.size;
 
         auto viewInfo = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
         viewInfo.image = image;
@@ -538,7 +542,10 @@ struct HairRenderer::Impl {
     VkExtent2D renderSize{};
     VkExtent2D prevRenderSize{};
     VkExtent2D cropAlloc{};
-    uint32_t smallCropFrames = 0u;
+    bool allowMarginPoison = false;
+    uint32_t targetAllocations = 0u;
+    uint32_t poisonPatternMode = 0u;
+    Buffer poisonR16F, poisonRGBA16F, poisonR32U;
     HairImage optDepth;
     HairImage msaaId;
     HairImage msaaDepth;
@@ -610,9 +617,10 @@ struct HairRenderer::Impl {
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  // 24: opticsGlintOut
     };
 
-    Impl(Gpu& g, Programs& p, HairSimGpu& s, bool cooked, glm::vec3 bMin, glm::vec3 bMax)
+    Impl(Gpu& g, Programs& p, HairSimGpu& s, bool cooked, glm::vec3 bMin, glm::vec3 bMax, bool marginPoison)
         : gpu(g), programs(p), sim(s), cookedShaders(cooked),
-          restLocalMin(bMin), restLocalMax(bMax), liveLocalMin(bMin), liveLocalMax(bMax) {
+          restLocalMin(bMin), restLocalMax(bMax), liveLocalMin(bMin), liveLocalMax(bMax),
+          allowMarginPoison(marginPoison) {
         // Verify 4x MSAA support on integer visibility ID and depth formats up front.
         auto require4xFormat = [&](VkFormat fmt, VkImageUsageFlags usage, const char* label) {
             VkImageFormatProperties fp{};
@@ -847,58 +855,23 @@ struct HairRenderer::Impl {
     }
 
     void ensureTargets(const FrameView& fv) {
-        const bool sizeChanged = renderSize.width != fv.renderWidth || renderSize.height != fv.renderHeight;
-        if (sizeChanged) {
-            renderSize = {fv.renderWidth, fv.renderHeight};
-            optDepth.create(gpu, renderSize, VK_FORMAT_R16_SFLOAT,
-                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        }
-
-        // Predict conservative crop size from live strand+proxy bounds + motion slack so cropAlloc stays tight.
-        const glm::vec3 padMin = liveLocalMin - glm::vec3(0.08f);
-        const glm::vec3 padMax = liveLocalMax + glm::vec3(0.08f);
-        const glm::mat4 predHead = sim.nextHeadTransform(cfg.displayAlpha);
-        const glm::uvec4 pred = computeHairScreenCrop(fv.vp, predHead, padMin, padMax,
-                                                      renderSize.width, renderSize.height);
-        auto roundBucket = [](uint32_t v, uint32_t limit) -> uint32_t {
-            if (limit == 0u) return 64u;
-            const uint32_t b = std::max(256u, ((v + 128u + 255u) & ~255u));
-            return std::min(b, limit);
+        renderSize = {std::max(1u, fv.renderWidth), std::max(1u, fv.renderHeight)};
+        // ADR 0023 single allocation: create full-size and crop hair targets once at the capped
+        // maximum extent so render-scale steps and camera zooms use the active corner with zero
+        // image reallocations.
+        const VkExtent2D wantAlloc{
+            std::max(renderSize.width, fv.allocWidth),
+            std::max(renderSize.height, fv.allocHeight)
         };
-        const uint32_t wantW = pred.z > 0u ? roundBucket(pred.z, renderSize.width) : std::min(256u, std::max(1u, renderSize.width));
-        const uint32_t wantH = pred.w > 0u ? roundBucket(pred.w, renderSize.height) : std::min(256u, std::max(1u, renderSize.height));
-        const VkExtent2D targetAlloc{std::min(wantW, std::max(1u, renderSize.width)),
-                                     std::min(wantH, std::max(1u, renderSize.height))};
-
-        const bool needGrow = !msaaId.image || sizeChanged ||
-                              targetAlloc.width > cropAlloc.width || targetAlloc.height > cropAlloc.height;
-        bool needShrink = false;
-        if (needGrow) {
-            smallCropFrames = 0u;
-        } else {
-            const bool underHalf = (targetAlloc.width * 2u <= cropAlloc.width || targetAlloc.height * 2u <= cropAlloc.height) &&
-                                   (targetAlloc.width < cropAlloc.width || targetAlloc.height < cropAlloc.height);
-            if (underHalf) {
-                ++smallCropFrames;
-                if (smallCropFrames >= HairRenderer::kCropIdleDelayFrames) {
-                    needShrink = true;
-                    smallCropFrames = 0u;
-                }
-            } else {
-                smallCropFrames = 0u;
-            }
-        }
-
-        if (needGrow || needShrink) {
-            if (needShrink) {
-                cropAlloc = targetAlloc;
-            } else {
-                cropAlloc = {std::max(targetAlloc.width, sizeChanged ? 0u : cropAlloc.width),
-                             std::max(targetAlloc.height, sizeChanged ? 0u : cropAlloc.height)};
-            }
-            cropAlloc.width = std::min(cropAlloc.width, std::max(1u, renderSize.width));
-            cropAlloc.height = std::min(cropAlloc.height, std::max(1u, renderSize.height));
-
+        const VkImageUsageFlags marginDst =
+            allowMarginPoison ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0u;
+        const bool allocChanged = !optDepth.image || !msaaId.image ||
+                                  wantAlloc.width != cropAlloc.width || wantAlloc.height != cropAlloc.height;
+        if (allocChanged) {
+            cropAlloc = wantAlloc;
+            ++targetAllocations;
+            optDepth.create(gpu, cropAlloc, VK_FORMAT_R16_SFLOAT,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst);
             msaaId.create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SAMPLE_COUNT_4_BIT);
             msaaDepth.create(gpu, cropAlloc, VK_FORMAT_D32_SFLOAT,
@@ -906,23 +879,22 @@ struct HairRenderer::Impl {
                              VK_SAMPLE_COUNT_4_BIT);
             hairRaw.create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | marginDst);
             hairMotion.create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
-                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst);
         }
 
-        // Preserve previous history slot across render-scale and crop-shrink changes so hairTaaCS and
-        // hairIndirectTileCS reproject seamlessly in normalized UVs like temporal.hlsl. Only allocate
-        // or resize the current write slot (and initialize prevH on frame 0).
+        // Preserve previous history slot across capped backing-extent changes (e.g. Auto <-> 1.0 above
+        // 1080p) so hairTaaCS and hairIndirectTileCS reproject seamlessly using allocExtents.zw.
         const uint32_t currH = histSlot;
         const uint32_t prevH = 1u - histSlot;
         const VkExtent2D tileExt{(cropAlloc.width + 7u) / 8u, (cropAlloc.height + 7u) / 8u};
         const VkImageUsageFlags histUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         const VkImageUsageFlags tileUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | marginDst;
         const VkImageUsageFlags tagUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | marginDst;
         if (!hairHistory[currH].image ||
             hairHistory[currH].extent.width != cropAlloc.width ||
             hairHistory[currH].extent.height != cropAlloc.height) {
@@ -935,6 +907,110 @@ struct HairRenderer::Impl {
             hairTag[prevH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT, tagUsage);
             indirectTile[prevH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT, tileUsage);
             forceResetHistory = true;
+        }
+    }
+
+    void recordPoisonMargins(VkCommandBuffer cmd, uint32_t currH, uint32_t prevH,
+                             glm::uvec4 currCrop, glm::uvec4 prevCrop) {
+        if (!allowMarginPoison || view.poisonMargin == 0u) return;
+        const bool isNan = (view.poisonMargin == 1u);
+        auto ensureBuf = [&](Buffer& buf, VkDeviceSize needBytes, const void* pattern, size_t stride) {
+            if (buf.handle && buf.bytes >= needBytes && poisonPatternMode == view.poisonMargin) return;
+            const size_t count = static_cast<size_t>((needBytes + stride - 1u) / stride);
+            std::vector<std::byte> bytes(count * stride);
+            for (size_t i = 0; i < count; ++i)
+                std::memcpy(bytes.data() + i * stride, pattern, stride);
+            buf.reset();
+            buf.create(gpu, bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+            buf.write(bytes.data(), bytes.size());
+        };
+        auto marginNeed = [](VkExtent2D act, VkExtent2D tot, size_t stride) -> VkDeviceSize {
+            if (act.width >= tot.width && act.height >= tot.height) return 0u;
+            const size_t rightPx = size_t(tot.width - act.width) * tot.height;
+            const size_t bottomPx = size_t(act.width) * (tot.height - act.height);
+            return VkDeviceSize(std::max(rightPx, bottomPx)) * stride;
+        };
+
+        const VkExtent2D currCropExt{currCrop.z, currCrop.w};
+        const VkExtent2D currTileExt{(currCrop.z + 7u) / 8u, (currCrop.w + 7u) / 8u};
+        const VkExtent2D prevCropExt{prevCrop.z, prevCrop.w};
+        const VkExtent2D prevTileExt{(prevCrop.z + 7u) / 8u, (prevCrop.w + 7u) / 8u};
+
+        VkDeviceSize needR16 = VkDeviceSize(optDepth.extent.width) * optDepth.extent.height * 2u;
+        VkDeviceSize needRGBA16 = std::max({
+            marginNeed(currCropExt, hairRaw.extent, 8u),
+            marginNeed(currCropExt, hairMotion.extent, 8u),
+            marginNeed(currCropExt, hairHistory[currH].extent, 8u),
+            marginNeed(currTileExt, indirectTile[currH].extent, 8u),
+            (prevCrop.z > 0u && prevCrop.w > 0u) ? marginNeed(prevCropExt, hairHistory[prevH].extent, 8u) : VkDeviceSize{0u},
+            (prevCrop.z > 0u && prevCrop.w > 0u) ? marginNeed(prevTileExt, indirectTile[prevH].extent, 8u) : VkDeviceSize{0u}
+        });
+        VkDeviceSize needR32U = std::max(
+            marginNeed(currCropExt, hairTag[currH].extent, 4u),
+            (prevCrop.z > 0u && prevCrop.w > 0u) ? marginNeed(prevCropExt, hairTag[prevH].extent, 4u) : VkDeviceSize{0u});
+
+        if (needR16 > 0u) {
+            const uint16_t p = isNan ? 0x7e00u : 0x5640u; // qNaN or +100.0 (fp16)
+            ensureBuf(poisonR16F, needR16, &p, sizeof(p));
+        }
+        if (needRGBA16 > 0u) {
+            const std::array<uint16_t, 4> p = isNan
+                ? std::array<uint16_t, 4>{0x7e00u, 0x7c00u, 0xfc00u, 0x7e01u}
+                : std::array<uint16_t, 4>{0x5640u, 0x0000u, 0x5640u, 0x3c00u};
+            ensureBuf(poisonRGBA16F, needRGBA16, p.data(), sizeof(p));
+        }
+        if (needR32U > 0u) {
+            const uint32_t p = isNan ? 0x7e007e00u : 0xffff00ffu;
+            ensureBuf(poisonR32U, needR32U, &p, sizeof(p));
+        }
+        poisonPatternMode = view.poisonMargin;
+
+        auto poisonOne = [&](HairImage& img, VkExtent2D act, VkBuffer src, bool preserveActive) {
+            if (!img.image || !src || (act.width >= img.extent.width && act.height >= img.extent.height)) return;
+            const VkImageLayout saved = img.layout;
+            img.transition(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           !preserveActive);
+            if (act.width < img.extent.width) {
+                VkBufferImageCopy right{};
+                right.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                right.imageOffset = {static_cast<int32_t>(act.width), 0, 0};
+                right.imageExtent = {img.extent.width - act.width, img.extent.height, 1};
+                vkCmdCopyBufferToImage(cmd, src, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &right);
+            }
+            if (act.height < img.extent.height && act.width > 0u) {
+                VkBufferImageCopy bottom{};
+                bottom.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                bottom.imageOffset = {0, static_cast<int32_t>(act.height), 0};
+                bottom.imageExtent = {act.width, img.extent.height - act.height, 1};
+                vkCmdCopyBufferToImage(cmd, src, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bottom);
+            }
+            if (preserveActive && saved != VK_IMAGE_LAYOUT_UNDEFINED) {
+                img.transition(cmd, saved,
+                               VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+        };
+
+        // Poison the full optDepth image before Hair OptDepth clears only currCropRect, so every
+        // texel outside currCropRect (all 4 crop borders plus render-scale margin) stays poisoned.
+        poisonOne(optDepth, {0u, 0u}, poisonR16F.handle, false);
+        if (frameActive) {
+            poisonOne(hairRaw, currCropExt, poisonRGBA16F.handle, false);
+            poisonOne(hairMotion, currCropExt, poisonRGBA16F.handle, false);
+            poisonOne(indirectTile[currH], currTileExt, poisonRGBA16F.handle, false);
+            poisonOne(hairHistory[currH], currCropExt, poisonRGBA16F.handle, false);
+            poisonOne(hairTag[currH], currCropExt, poisonR32U.handle, false);
+        }
+        if (prevCrop.z > 0u && prevCrop.w > 0u) {
+            if (hairHistory[prevH].layout != VK_IMAGE_LAYOUT_UNDEFINED)
+                poisonOne(hairHistory[prevH], prevCropExt, poisonRGBA16F.handle, true);
+            if (hairTag[prevH].layout != VK_IMAGE_LAYOUT_UNDEFINED)
+                poisonOne(hairTag[prevH], prevCropExt, poisonR32U.handle, true);
+            if (indirectTile[prevH].layout != VK_IMAGE_LAYOUT_UNDEFINED)
+                poisonOne(indirectTile[prevH], prevTileExt, poisonRGBA16F.handle, true);
         }
     }
 
@@ -1077,8 +1153,8 @@ struct HairRenderer::Impl {
 };
 
 HairRenderer::HairRenderer(Gpu& gpu, Programs& programs, HairSimGpu& sim, bool cookedShaders,
-                           glm::vec3 localBoundsMin, glm::vec3 localBoundsMax)
-    : impl_(std::make_unique<Impl>(gpu, programs, sim, cookedShaders, localBoundsMin, localBoundsMax)) {
+                           glm::vec3 localBoundsMin, glm::vec3 localBoundsMax, bool allowMarginPoison)
+    : impl_(std::make_unique<Impl>(gpu, programs, sim, cookedShaders, localBoundsMin, localBoundsMax, allowMarginPoison)) {
     impl_->sim.setSuspended(!impl_->cfg.visible);
 }
 
@@ -1358,6 +1434,8 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
         d.proxyBoundsValid = true;
     }
 
+    d.recordPoisonMargins(cmd, d.histSlot, prevH, crop, d.prevCropRect);
+
     d.forceResetHistory = false;
     d.prevCropRect = d.frameActive ? crop : glm::uvec4{0u, 0u, 0u, 0u};
     d.prevRenderSize = d.renderSize;
@@ -1435,10 +1513,12 @@ void HairRenderer::recordOpticalDepth(VkCommandBuffer cmd, VkImageView opaqueDep
     const uint32_t totalSegs = pts >= 2u ? d.activeLod.activeStrands * (pts - 1u) : 0u;
     const glm::uvec4 crop = d.currCropRect;
 
+    const bool discardOpt = d.optDepth.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     d.optDepth.transition(cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                          discardOpt ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                          discardOpt ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
                           VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, true);
+                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, discardOpt);
 
     auto colAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     colAtt.imageView = d.optDepth.view;
@@ -1591,10 +1671,12 @@ void HairRenderer::recordIndirectTiles(VkCommandBuffer cmd) {
     const uint32_t tilesX = (d.currCropRect.z + 7u) / 8u;
     const uint32_t tilesY = (d.currCropRect.w + 7u) / 8u;
 
+    const bool discardTile = d.indirectTile[currH].layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     d.indirectTile[currH].transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
-                                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                     discardTile ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                                     discardTile ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
                                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                                     true);
+                                     discardTile);
     d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.indirectTilePipe);
     vkCmdDispatch(cmd, (tilesX + 7u) / 8u, (tilesY + 7u) / 8u, 1u);
     d.indirectTile[currH].transition(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1618,12 +1700,16 @@ void HairRenderer::recordResolve(VkCommandBuffer cmd) {
         return;
     }
 
+    const bool discardRaw = d.hairRaw.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     d.hairRaw.transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
+                         discardRaw ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                         discardRaw ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, discardRaw);
+    const bool discardMot = d.hairMotion.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     d.hairMotion.transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
+                            discardMot ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                            discardMot ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, discardMot);
 
     d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.resolvePipe);
     vkCmdDispatch(cmd, (d.currCropRect.z + 7u) / 8u, (d.currCropRect.w + 7u) / 8u, 1u);
@@ -1653,12 +1739,18 @@ void HairRenderer::recordTaaAndComposite(VkCommandBuffer cmd) {
                                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, true);
         }
 
+        const bool discardHist = d.hairHistory[currH].layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         d.hairHistory[currH].transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
-                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
+                                        discardHist ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                                        discardHist ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                        discardHist);
+        const bool discardTag = d.hairTag[currH].layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         d.hairTag[currH].transition(cmd, VK_IMAGE_LAYOUT_GENERAL,
-                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, true);
+                                    discardTag ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                                    discardTag ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                    discardTag);
 
         d.bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, d.taaPipe);
         vkCmdDispatch(cmd, (d.currCropRect.z + 7u) / 8u, (d.currCropRect.w + 7u) / 8u, 1u);
@@ -1685,6 +1777,16 @@ uint32_t HairRenderer::proxyRebuildCount() const { return impl_->rebuildCount; }
 uint32_t HairRenderer::proxyRefitCount() const { return impl_->refitCount; }
 glm::uvec4 HairRenderer::lastCropRect() const { return impl_->currCropRect; }
 glm::uvec2 HairRenderer::allocatedCropExtent() const { return {impl_->cropAlloc.width, impl_->cropAlloc.height}; }
+uint32_t HairRenderer::targetAllocationCount() const { return impl_->targetAllocations; }
+size_t HairRenderer::targetVramBytes() const {
+    const auto& d = *impl_;
+    return static_cast<size_t>(
+        d.optDepth.allocBytes + d.msaaId.allocBytes + d.msaaDepth.allocBytes +
+        d.hairRaw.allocBytes + d.hairMotion.allocBytes +
+        d.indirectTile[0].allocBytes + d.indirectTile[1].allocBytes +
+        d.hairHistory[0].allocBytes + d.hairHistory[1].allocBytes +
+        d.hairTag[0].allocBytes + d.hairTag[1].allocBytes);
+}
 float HairRenderer::lastDomTexelSizeMeters() const { return impl_->lastDomTexelSizeM; }
 float HairRenderer::lastDomRadiusMeters() const { return impl_->quantizedDomRadius; }
 

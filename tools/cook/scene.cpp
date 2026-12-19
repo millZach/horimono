@@ -93,7 +93,7 @@ std::vector<RigCamera> loadRigCameras(const fs::path& file, const Skeleton& skel
             for (const auto& [field, _] : item.items()) {
                 require(field == "name" || field == "position" || field == "rotation" ||
                         field == "vertical_fov_degrees" || field == "pose" || field == "hour" ||
-                        field == "light_azimuth_degrees",
+                        field == "light_azimuth_degrees" || field == "exposure_stops",
                         "Unknown camera field " + field);
             }
             RigCamera cam;
@@ -120,6 +120,15 @@ std::vector<RigCamera> loadRigCameras(const fs::path& file, const Skeleton& skel
                         "Invalid light_azimuth_degrees on " + cam.view.pose.name);
                 cam.alignLight = true;
                 cam.lightAzimuth = glm::radians(deg);
+            }
+            if (item.contains("exposure_stops") && !item.at("exposure_stops").is_null()) {
+                require(item.at("exposure_stops").is_number(),
+                        "Invalid exposure_stops on " + cam.view.pose.name);
+                float stops = item.at("exposure_stops").get<float>();
+                require(std::isfinite(std::exp2(stops)) && std::exp2(stops) > 0,
+                        "Invalid exposure_stops on " + cam.view.pose.name);
+                cam.hasExposure = true;
+                cam.exposureStops = stops;
             }
             result.push_back(std::move(cam));
         }
@@ -200,9 +209,34 @@ void Cache::scene(const fs::path& path) {
         data.sun.angleDegrees = sun.at("angle_degrees").get<float>();
         require(data.sun.angleDegrees >= 0 && data.sun.angleDegrees < 180, "Invalid sun angle_degrees");
     }
+    auto validExposureStops = [](float stops) {
+        const float gain = std::exp2(stops);
+        return std::isfinite(stops) && std::isfinite(gain) && gain > 0.f;
+    };
     data.exposureStops = source.value("exposure_stops", data.exposureStops);
-    require(std::isfinite(std::exp2(data.exposureStops)) && std::exp2(data.exposureStops) > 0,
-            "Invalid exposure_stops");
+    require(validExposureStops(data.exposureStops), "Invalid exposure_stops");
+    if (source.contains("eye_adaptation")) {
+        require(source.at("eye_adaptation").is_boolean(), "Invalid eye_adaptation, expected boolean");
+        data.eyeAdaptation = source.at("eye_adaptation").get<bool>();
+    }
+    if (source.contains("eye_anchor_log2")) {
+        require(source.at("eye_anchor_log2").is_number(), "Invalid eye_anchor_log2");
+        data.eyeAnchorLog2 = source.at("eye_anchor_log2").get<float>();
+        require(validExposureStops(data.eyeAnchorLog2), "Invalid eye_anchor_log2");
+        data.hasEyeAnchor = true;
+    }
+    if (source.contains("exposure_range_stops")) {
+        const auto& range = source.at("exposure_range_stops");
+        require(range.is_array() && range.size() == 2 && range.at(0).is_number() && range.at(1).is_number(),
+                "Invalid exposure_range_stops, expected [min, max]");
+        const float lo = range.at(0).get<float>(), hi = range.at(1).get<float>();
+        require(std::isfinite(lo) && std::isfinite(hi) && lo <= hi,
+                "Invalid exposure_range_stops, expected finite min <= max");
+        data.exposureRangeStops = {lo, hi};
+    }
+    require(validExposureStops(data.exposureStops + data.exposureRangeStops.x) &&
+            validExposureStops(data.exposureStops + data.exposureRangeStops.y),
+            "Invalid exposure_range_stops, combined exposure must stay finite and positive");
     if (source.contains("air")) {
         const auto& air = source.at("air");
         data.air.color = color(air.at("color"));

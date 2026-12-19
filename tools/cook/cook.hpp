@@ -126,7 +126,7 @@ struct Cache {
     std::mutex logLock;
 
     Key hash(Bytes input, uint32_t kind, uint32_t revision = version) const;
-    Key assetKey(Bytes source) const { return hash(source, 10u + static_cast<uint32_t>(quality)); }
+    Key assetKey(Bytes source) const { return hash(source, 13u + static_cast<uint32_t>(quality)); }
     void save(const fs::path& path, Bytes bytes) const;
     TextureRef texture(Bytes png, TextureFormat format, glm::vec3* mean = nullptr,
                        MipPolicy mipPolicy = MipPolicy::standard, float alphaRef = .5f);

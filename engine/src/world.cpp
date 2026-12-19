@@ -384,7 +384,52 @@ void World::load(Scene& scene) {
         }
         part.firstVertex = pointCount;
         part.indexCount = static_cast<uint32_t>(mesh.indices.size());
+        part.maskedIndexCount = part.indexCount;
+        part.shortHairIndexCount = 0;
         part.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
+        if (mesh.masked && !mesh.indices.empty()) {
+            std::vector<uint32_t> regular, shortHair;
+            regular.reserve(mesh.indices.size());
+            std::map<uint32_t, std::pair<glm::vec3, glm::vec3>> boxes;
+            for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+                const uint32_t i0 = mesh.indices[t], i1 = mesh.indices[t + 1], i2 = mesh.indices[t + 2];
+                const uint32_t kind = scene.materials[mesh.vertices[i0].material].flags & MaterialFlag::kindMask;
+                if (kind == SurfaceKind::hairShort) {
+                    shortHair.push_back(i0);
+                    shortHair.push_back(i1);
+                    shortHair.push_back(i2);
+                    for (uint32_t vi : {i0, i1, i2}) {
+                        const uint32_t j = mesh.influences.empty()
+                                         ? UINT32_MAX
+                                         : (mesh.firstJoint + (mesh.influences[vi].joints & 255u));
+                        const auto p = mesh.vertices[vi].position;
+                        auto [it, added] = boxes.emplace(j, std::pair{p, p});
+                        if (!added) {
+                            it->second.first = glm::min(it->second.first, p);
+                            it->second.second = glm::max(it->second.second, p);
+                        }
+                    }
+                } else {
+                    regular.push_back(i0);
+                    regular.push_back(i1);
+                    regular.push_back(i2);
+                }
+            }
+            if (!shortHair.empty()) {
+                hasClear = true;
+                hasShortHair = true;
+                part.maskedIndexCount = static_cast<uint32_t>(regular.size());
+                part.shortHairIndexCount = static_cast<uint32_t>(shortHair.size());
+                auto& mutableIndices = scene.meshes[mi].indices;
+                mutableIndices = std::move(regular);
+                mutableIndices.insert(mutableIndices.end(), shortHair.begin(), shortHair.end());
+                for (const auto& [joint, box] : boxes) {
+                    const glm::vec3 center = 0.5f * (box.first + box.second);
+                    const float radius = 0.5f * glm::length(box.second - box.first) + 0.015f;
+                    part.clearBounds.push_back({joint, center, radius});
+                }
+            }
+        }
         glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
         for (const auto& v : mesh.vertices) {
             if (std::isfinite(v.position.x) && std::isfinite(v.position.y) && std::isfinite(v.position.z)) {
@@ -403,12 +448,21 @@ void World::load(Scene& scene) {
             if (mesh.influences.size() != mesh.vertices.size() || scene.joints.empty())
                 throw std::logic_error("Incomplete vertex skin");
             part.skinned = true;
+            part.firstJoint = mesh.firstJoint;
+            uint32_t maxJoint = 0;
             part.staticBefore = part.firstVertex - static_cast<uint32_t>(skin.size());
             for (uint32_t i = 0; i < part.vertexCount; ++i) {
                 const auto& influence = mesh.influences[i];
+                for (int k = 0; k < 4; ++k) {
+                    if (influence.weights[k] > 0.f)
+                        maxJoint = std::max(maxJoint, (influence.joints >> (k * 8)) & 255u);
+                }
                 skin.push_back({mesh.vertices[i], influence.weights, influence.joints, mesh.firstJoint,
                                 part.firstVertex + i});
             }
+            if (part.firstJoint < scene.joints.size())
+                part.jointCount = std::min<uint32_t>(maxJoint + 1u,
+                                                     static_cast<uint32_t>(scene.joints.size() - part.firstJoint));
         } else if (auto it = windBindings.find(mi); it != windBindings.end()) {
             part.wind = true;
             const uint32_t prevBase = totalSkinVerts + windVertTotal;
@@ -500,13 +554,16 @@ void World::updateWind(const Scene& scene, glm::vec3 focus, float dt) {
 uint32_t World::update(const Scene& scene) {
     if (scene.objects.size() > 0xffffffu) throw std::runtime_error("Too many acceleration structure instances");
     draws.clear();
+    drawSeeds.clear();
     objects = triangles = 0;
-    for (const auto& object : scene.objects) {
+    for (uint32_t oi = 0; oi < static_cast<uint32_t>(scene.objects.size()); ++oi) {
+        const auto& object = scene.objects[oi];
         if (object.hidden) continue;
         const uint32_t meshIdx = windPool.resolvedMesh(object);
         const auto& part = ranges.at(meshIdx);
         const uint32_t taggedMesh = meshIdx | (part.skinned ? 0x80000000u : 0u);
         draws.push_back({object.transform, object.previous, part.firstIndex, part.indexCount, taggedMesh, part.staticBefore});
+        drawSeeds.push_back(oi);
         objects += scene.meshes[meshIdx].objectCount;
         triangles += part.indexCount / 3;
     }

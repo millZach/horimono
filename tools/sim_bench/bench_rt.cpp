@@ -63,7 +63,7 @@ RtMesh makeStaticYardStub() {
 // Generate dynamic hair geometry for RT BLAS comparison:
 //  - "proxy_8k":   6,144 opaque lock tris + 2,048 MASK wisp ribbon tris (8,192 total; C4 recommendation D)
 //  - "ribbons_32k": 2,048 guide ribbons x 8 segs x 2 tris = 32,768 MASK tris (C4 alternative A)
-//  - "cards_35k":   35,000 MASK card tris (existing card fallback)
+//  - "cards_35k":   35,000 MASK card tris (synthetic comparison mesh)
 RtMesh makeHairRtGeometry(const std::string& mode) {
     RtMesh m;
     std::mt19937 rng(20261217u);

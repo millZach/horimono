@@ -156,11 +156,11 @@ tatara::SyncCheckPlan hairSyncPlan(float hz) {
     // Measure from frame 0 through walking, fast turns, a 0.5 s hitch, a far-limit round-trip out
     // into cards and back into strands, and a follow-up walk.
     plan.windows = {
-        {"walk", 0.0f, 1.95f, 10u, true, false, -1, 0.5, 0.5, 0.5, -1.0, 1.0, 0.0},
-        {"turn", 1.95f, 2.95f, 10u, true, false, -1, 1.0, 1.0, 1.0, 1.5, 0.0, 60.0},
+        {"walk", 0.0f, 1.95f, 10u, true, false, 1, 0.5, 0.5, 0.5, 1.5, 1.0, 0.0},
+        {"turn", 1.95f, 2.95f, 10u, true, false, 0, 1.0, 1.0, 1.0, 1.5, 0.0, 60.0},
         {"hitch", 2.95f, 3.65f, 2u, true, false, 0, 1.0, 1.0, 1.0, 1.5, 0.0, 0.0},
         {"distance", 3.65f, 7.20f, 10u, false, true, 1, 1.0, 1.0, 1.0, 1.5, 0.0, 0.0},
-        {"post-walk", 7.20f, 7.75f, 5u, true, false, -1, 0.5, 0.5, 0.5, -1.0, 0.25, 0.0},
+        {"post-walk", 7.20f, 7.75f, 5u, true, false, 0, 0.5, 0.5, 0.5, 1.5, 0.25, 0.0},
     };
     plan.captures = {
         {"_walk_", 1.00f, 1.90f, 0.10f, 8u},

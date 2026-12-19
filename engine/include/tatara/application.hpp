@@ -43,6 +43,7 @@ struct Options {
 };
 
 // Generic measurement window and plan for headless strand-hair sync verification (caller supplies names & limits).
+// Error/motion limits <= 0.0 and expectedResets < 0 mean "not checked".
 struct SyncCheckWindow {
     std::string name;
     float startSeconds = 0.f;

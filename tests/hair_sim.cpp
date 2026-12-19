@@ -1034,3 +1034,128 @@ TEST_CASE("unclocked hair window path simulates 1.0 s across 144 frames at 144 H
         CHECK(solver.steps == 10u);
     }
 }
+
+TEST_CASE("stepClockedHair resets once when returning to visible while moving, with or without a tick") {
+    TestRig rig;
+    const std::vector<glm::mat4> bindMatrices = rig.modelJoints;
+
+    struct WaitingSolver final : SimSolver {
+        bool suspended = false;
+        bool waitingForResetPose = false;
+        uint32_t resets = 0u;
+        uint32_t steps = 0u;
+        glm::mat4 prevTickHead{1.f};
+        glm::mat4 currTickHead{1.f};
+
+        void setSuspended(bool s) {
+            if (suspended == s) return;
+            suspended = s;
+            if (!s) waitingForResetPose = true;
+        }
+        static glm::mat4 headOf(const SimPose& p) { return p.root * p.modelJoints[TestRig::kHeadJoint]; }
+        void reset(const SimPose& p) override {
+            ++resets;
+            waitingForResetPose = false;
+            prevTickHead = currTickHead = headOf(p);
+        }
+        void step(float, const SimPose& a, const SimPose& b, const WindField&) override {
+            if (suspended) return;
+            if (waitingForResetPose) {
+                reset(b);
+                return;
+            }
+            ++steps;
+            prevTickHead = headOf(a);
+            currTickHead = headOf(b);
+        }
+        glm::mat4 headAt(float alpha) const {
+            return interpolateTransform(prevTickHead, currTickHead, std::clamp(alpha, 0.f, 1.f));
+        }
+    };
+
+    auto makeTick = [&](float z) {
+        SimulationTickPose tp{};
+        tp.root = glm::translate(glm::mat4(1.f), {0.f, 0.f, z});
+        tp.skinJoints = rig.skinJoints;
+        return tp;
+    };
+    ScriptWind wind;
+    std::vector<glm::mat4> scratch;
+
+    // Case A: strands hidden then re-shown while moving, and the return frame HAS a physics tick.
+    // Must reset once to the tick (not a second time to displayPose), so the next tick blends cleanly
+    // from the return tick with zero lag.
+    {
+        FixedStepDriver driver;
+        WaitingSolver solver;
+        SimulationStepStream s0{};
+        s0.active = true;
+        s0.displayAlpha = 1.f;
+        s0.ticks = {makeTick(0.00f), makeTick(0.024f)};
+        stepClockedHair(driver, s0, bindMatrices, rig.pose(glm::translate(glm::mat4(1.f), {0.f, 0.f, 0.024f}), 1.f / 60.f),
+                        true, solver.waitingForResetPose, wind, solver, scratch);
+        REQUIRE(solver.resets == 1u);
+
+        // Hide then re-show before a return frame carrying tick z=0.048 m (display pose mid-tick at z=0.036 m).
+        solver.setSuspended(true);
+        solver.setSuspended(false);
+        REQUIRE(solver.waitingForResetPose);
+
+        SimulationStepStream sRet{};
+        sRet.active = true;
+        sRet.displayAlpha = 0.5f;
+        sRet.ticks = {makeTick(0.048f)};
+        const SimPose dispRet = rig.pose(glm::translate(glm::mat4(1.f), {0.f, 0.f, 0.036f}), 2.f / 60.f);
+        const uint32_t resetsBefore = solver.resets;
+        const auto clkRet = stepClockedHair(driver, sRet, bindMatrices, dispRet, true,
+                                            solver.waitingForResetPose, wind, solver, scratch);
+        CHECK(clkRet.displayAlpha == doctest::Approx(0.5f));
+        CHECK_FALSE(solver.waitingForResetPose);
+        // Exactly one reset (on the tick), NOT a second reset overwriting currTickHead with dispRet.
+        CHECK(solver.resets - resetsBefore == 1u);
+        const float tickHeadZ = solver.currTickHead[3].z;
+        CHECK(tickHeadZ == doctest::Approx(0.048f).epsilon(1e-5f));
+
+        // Next tick (z=0.072 m) with alpha=0.5 must blend midway between 0.048 m and 0.072 m (0.060 m),
+        // not from the overwritten 0.036 m display pose (which would lag by 6 mm).
+        SimulationStepStream sNext{};
+        sNext.active = true;
+        sNext.displayAlpha = 0.5f;
+        sNext.ticks = {makeTick(0.072f)};
+        const SimPose dispNext = rig.pose(glm::translate(glm::mat4(1.f), {0.f, 0.f, 0.060f}), 3.f / 60.f);
+        stepClockedHair(driver, sNext, bindMatrices, dispNext, true,
+                        solver.waitingForResetPose, wind, solver, scratch);
+        const float errMm = std::abs(solver.headAt(0.5f)[3].z - 0.060f) * 1000.f;
+        CHECK(errMm < 0.01f);
+    }
+
+    // Case B: strands hidden then re-shown while moving on a zero-tick frame.
+    // Must reset immediately to displayPose so strands do not skip a frame while waiting.
+    {
+        FixedStepDriver driver;
+        WaitingSolver solver;
+        SimulationStepStream s0{};
+        s0.active = true;
+        s0.displayAlpha = 1.f;
+        s0.ticks = {makeTick(0.00f), makeTick(0.024f)};
+        stepClockedHair(driver, s0, bindMatrices, rig.pose(glm::translate(glm::mat4(1.f), {0.f, 0.f, 0.024f}), 1.f / 60.f),
+                        true, solver.waitingForResetPose, wind, solver, scratch);
+
+        solver.setSuspended(true);
+        solver.setSuspended(false);
+        REQUIRE(solver.waitingForResetPose);
+
+        SimulationStepStream sZero{};
+        sZero.active = true;
+        sZero.displayAlpha = 0.4f;
+        const SimPose dispZero = rig.pose(glm::translate(glm::mat4(1.f), {0.f, 0.f, 0.0336f}), 1.4f / 60.f);
+        const uint32_t resetsBefore = solver.resets;
+        const auto clkZero = stepClockedHair(driver, sZero, bindMatrices, dispZero, true,
+                                             solver.waitingForResetPose, wind, solver, scratch);
+        CHECK(clkZero.resetOccurred);
+        CHECK_FALSE(solver.waitingForResetPose);
+        CHECK(solver.resets - resetsBefore == 1u);
+        const float errMm = std::abs(solver.headAt(clkZero.displayAlpha)[3].z - 0.0336f) * 1000.f;
+        CHECK(errMm < 0.01f);
+    }
+}

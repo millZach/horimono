@@ -1900,8 +1900,8 @@ HairClockResult stepClockedHair(FixedStepDriver& driver, const SimulationStepStr
         const SimPose tickPose{tick.root, tick.skinJoints, tickModelJoints, 0u, displayPose.seconds};
         if (driver.stepTick(tickPose, wind, solver) && visible) resetHistory = true;
     }
-    if (visible && waitingForResetPose) {
-        // Returned to visible on a zero-tick frame with no pose cached while hidden:
+    if (visible && waitingForResetPose && stream.ticks.empty()) {
+        // Returned to visible on a zero-tick frame while waiting for a reset pose:
         // reset immediately to the current display pose so strands do not skip a frame.
         driver.requestReset();
         if (driver.stepTick(displayPose, wind, solver)) resetHistory = true;

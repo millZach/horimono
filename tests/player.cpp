@@ -465,14 +465,29 @@ TEST_CASE("player tick stream drives clocked hair controller and CPU solver in s
             const glm::vec3 bodyPos = glm::vec3(bodyHead[3]);
             const glm::quat bodyRot = rotationOf(bodyHead);
 
+            auto isFiniteMat4 = [](const glm::mat4& m) {
+                for (int c = 0; c < 4; ++c)
+                    for (int r = 0; r < 4; ++r)
+                        if (!std::isfinite(m[c][r])) return false;
+                return true;
+            };
+            REQUIRE(isFiniteMat4(bodyHead));
+            REQUIRE(isFiniteMat4(simHead));
             const double posErrMm = static_cast<double>(glm::length(glm::vec3(simHead[3]) - bodyPos)) * 1000.0;
-            const double dotQ = std::clamp(
-                std::abs(static_cast<double>(glm::dot(rotationOf(simHead), bodyRot))), 0.0, 1.0);
+            const double rawDot = static_cast<double>(glm::dot(rotationOf(simHead), bodyRot));
+            REQUIRE(std::isfinite(posErrMm));
+            REQUIRE(std::isfinite(rawDot));
+            const double dotQ = std::clamp(std::abs(rawDot), 0.0, 1.0);
             const double rotErrDeg = glm::degrees(2.0 * std::acos(dotQ));
+            REQUIRE(std::isfinite(rotErrDeg));
             const bool checkPrev = hasPrevFrame && !clk.resetOccurred;
-            const double prevPosErrMm = checkPrev
-                ? static_cast<double>(glm::length(glm::vec3(sim.previousHeadTransform()[3]) - glm::vec3(prevBodyHead[3]))) * 1000.0
-                : 0.0;
+            double prevPosErrMm = 0.0;
+            if (checkPrev) {
+                const glm::mat4 simPrevHead = sim.previousHeadTransform();
+                REQUIRE(isFiniteMat4(simPrevHead));
+                prevPosErrMm = static_cast<double>(glm::length(glm::vec3(simPrevHead[3]) - glm::vec3(prevBodyHead[3]))) * 1000.0;
+                REQUIRE(std::isfinite(prevPosErrMm));
+            }
 
             if (tStart < 1.40f) {
                 if (!hasWalkStart) { walkStartPos = bodyPos; hasWalkStart = true; }

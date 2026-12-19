@@ -353,6 +353,7 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
         uint32_t visibleFrames{};
         uint32_t hiddenFrames{};
         uint32_t resets{};
+        uint32_t nonFiniteFrames{};
         double maxPosMm{};
         double sumPosMm{};
         double maxPrevPosMm{};
@@ -373,12 +374,19 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
     std::vector<float> capNext(plan.captures.size(), 0.f);
     for (size_t i = 0; i < plan.captures.size(); ++i) capNext[i] = plan.captures[i].startSeconds;
 
-    uint32_t neitherFrames = 0u, bothFrames = 0u;
+    uint32_t neitherFrames = 0u, bothFrames = 0u, visDisagreeFrames = 0u, probeFailFrames = 0u, nonFiniteFrames = 0u;
     bool hitchInjected = false;
     bool prevFrameHadStrands = false;
     glm::mat4 prevBodyHead{1.f};
     float seconds = 0.f;
     uint32_t frameIndex = 0u;
+
+    auto isFiniteMat4 = [](const glm::mat4& m) {
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r)
+                if (!std::isfinite(m[c][r])) return false;
+        return true;
+    };
 
     while (seconds < plan.endSeconds) {
         float dt = baseDt;
@@ -409,7 +417,16 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
         renderer.draw(camera, nullptr, wantSave, dt);
         validation.check();
 
-        const bool strandsVisible = hair.visible();
+        bool rendererDrewHair = false;
+        for (const auto& p : renderer.timing.passes) {
+            if (p.name == "Hair TAA") {
+                rendererDrewHair = true;
+                break;
+            }
+        }
+        const bool controllerVisible = hair.visible();
+        if (controllerVisible != rendererDrewHair) ++visDisagreeFrames;
+        const bool strandsVisible = controllerVisible && rendererDrewHair;
         if (fallbackObj != UINT32_MAX) {
             const bool fallbackVisible = !scene.objects.at(fallbackObj).hidden;
             if (!strandsVisible && !fallbackVisible) ++neitherFrames;
@@ -421,21 +438,34 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
         const glm::quat bodyRot = extractRotationMatrix(bodyHead);
 
         double posErrMm = 0.0, prevPosErrMm = 0.0, rotErrDeg = 0.0, rootErrMm = 0.0;
+        bool frameNonFinite = !isFiniteMat4(bodyHead);
         const bool checkPrevHead = strandsVisible && prevFrameHadStrands && !hair.lastResetHistory();
         if (strandsVisible) {
             const glm::mat4 hairHead = hair.drawnHeadTransform();
+            if (!isFiniteMat4(hairHead)) frameNonFinite = true;
             posErrMm = static_cast<double>(glm::length(glm::vec3(hairHead[3]) - bodyPos)) * 1000.0;
             const glm::quat qHair = extractRotationMatrix(hairHead);
-            const double dotQ = std::clamp(std::abs(static_cast<double>(glm::dot(qHair, bodyRot))), 0.0, 1.0);
+            const double rawDot = static_cast<double>(glm::dot(qHair, bodyRot));
+            if (!std::isfinite(posErrMm) || !std::isfinite(rawDot)) frameNonFinite = true;
+            const double dotQ = std::clamp(std::abs(rawDot), 0.0, 1.0);
             rotErrDeg = glm::degrees(2.0 * std::acos(dotQ));
+            if (!std::isfinite(rotErrDeg)) frameNonFinite = true;
             if (checkPrevHead) {
                 const glm::mat4 hairPrevHead = hair.previousDrawnHeadTransform();
+                if (!isFiniteMat4(hairPrevHead)) frameNonFinite = true;
                 prevPosErrMm = static_cast<double>(glm::length(glm::vec3(hairPrevHead[3]) - glm::vec3(prevBodyHead[3]))) * 1000.0;
+                if (!std::isfinite(prevPosErrMm)) frameNonFinite = true;
             }
             if (hair.hasProbeStrand()) {
-                hair.readProbeStrandRootErrorMm(gpu, probeStaging, scene, rootErrMm);
+                if (!hair.readProbeStrandRootErrorMm(gpu, probeStaging, scene, rootErrMm)) {
+                    ++probeFailFrames;
+                    frameNonFinite = true;
+                } else if (!std::isfinite(rootErrMm)) {
+                    frameNonFinite = true;
+                }
             }
         }
+        if (frameNonFinite) ++nonFiniteFrames;
 
         for (size_t wi = 0; wi < plan.windows.size(); ++wi) {
             const auto& w = plan.windows[wi];
@@ -452,14 +482,19 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
                 st.lastRot = bodyRot;
             }
             if (hair.lastResetHistory()) ++st.resets;
+            if (frameNonFinite) ++st.nonFiniteFrames;
             if (strandsVisible) {
                 ++st.visibleFrames;
-                st.maxPosMm = std::max(st.maxPosMm, posErrMm);
-                st.sumPosMm += posErrMm;
-                if (checkPrevHead) st.maxPrevPosMm = std::max(st.maxPrevPosMm, prevPosErrMm);
-                st.maxRootProbeMm = std::max(st.maxRootProbeMm, rootErrMm);
-                st.maxRotDeg = std::max(st.maxRotDeg, rotErrDeg);
-                st.sumRotDeg += rotErrDeg;
+                if (std::isfinite(posErrMm)) {
+                    st.maxPosMm = std::max(st.maxPosMm, posErrMm);
+                    st.sumPosMm += posErrMm;
+                }
+                if (checkPrevHead && std::isfinite(prevPosErrMm)) st.maxPrevPosMm = std::max(st.maxPrevPosMm, prevPosErrMm);
+                if (std::isfinite(rootErrMm)) st.maxRootProbeMm = std::max(st.maxRootProbeMm, rootErrMm);
+                if (std::isfinite(rotErrDeg)) {
+                    st.maxRotDeg = std::max(st.maxRotDeg, rotErrDeg);
+                    st.sumRotDeg += rotErrDeg;
+                }
                 st.sawVisible = true;
                 if (st.sawHiddenAfterVisible) st.sawVisibleAfterHidden = true;
             } else {
@@ -489,6 +524,15 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
     if (neitherFrames > 0u || bothFrames > 0u) {
         addFail("exclusivity(neither=" + std::to_string(neitherFrames) + ", both=" + std::to_string(bothFrames) + ")");
     }
+    if (visDisagreeFrames > 0u) {
+        addFail("visibilityDisagree=" + std::to_string(visDisagreeFrames));
+    }
+    if (probeFailFrames > 0u) {
+        addFail("probeReadFail=" + std::to_string(probeFailFrames));
+    }
+    if (nonFiniteFrames > 0u) {
+        addFail("nonFiniteFrames=" + std::to_string(nonFiniteFrames));
+    }
     for (size_t wi = 0; wi < plan.windows.size(); ++wi) {
         const auto& w = plan.windows[wi];
         const auto& st = stats[wi];
@@ -501,9 +545,13 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
         if (w.requireHiddenAndReturn) {
             std::cout << ", hiddenReturn=" << st.sawHiddenAfterVisible << ", visReturn=" << st.sawVisibleAfterHidden;
         }
+        if (st.nonFiniteFrames > 0u) {
+            std::cout << ", nonFinite=" << st.nonFiniteFrames;
+        }
         std::cout << ")";
 
         const bool winFail =
+            st.nonFiniteFrames > 0u ||
             st.visibleFrames < w.minVisibleFrames ||
             (w.requireAllVisible && st.hiddenFrames > 0u) ||
             (w.requireHiddenAndReturn && (!st.sawHiddenAfterVisible || !st.sawVisibleAfterHidden)) ||
@@ -517,6 +565,7 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
         if (winFail) {
             addFail(w.name + "(vis=" + std::to_string(st.visibleFrames) +
                     ", hid=" + std::to_string(st.hiddenFrames) +
+                    ", nonFinite=" + std::to_string(st.nonFiniteFrames) +
                     ", maxPosMm=" + std::to_string(st.maxPosMm) +
                     ", maxPrevPosMm=" + std::to_string(st.maxPrevPosMm) +
                     ", maxRootProbeMm=" + std::to_string(st.maxRootProbeMm) +
@@ -528,7 +577,9 @@ void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& pla
                     ", visRet=" + std::to_string(st.sawVisibleAfterHidden) + ")");
         }
     }
-    std::cout << " [exclusivity: neither=" << neitherFrames << ", both=" << bothFrames << "]\n";
+    std::cout << " [exclusivity: neither=" << neitherFrames << ", both=" << bothFrames
+              << ", disagree=" << visDisagreeFrames << ", probeFail=" << probeFailFrames
+              << ", nonFinite=" << nonFiniteFrames << "]\n";
 
     if (!failure.empty()) {
         throw std::runtime_error("Hair sync selftest failed at " + std::to_string(hz) + " Hz: " + failure);

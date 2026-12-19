@@ -572,21 +572,8 @@ struct Importer {
             }
             const std::string& meshName = name.empty() ? std::string("mesh") : name;
             if (!hull && hairFilter != HairCardFilter::all && source.mesh->primitives_count > 0) {
-                std::string firstCard, firstOther;
-                for (const auto& prim : std::span(source.mesh->primitives, source.mesh->primitives_count)) {
-                    const std::string_view mn = (prim.material && prim.material->name)
-                        ? std::string_view(prim.material->name) : std::string_view{};
-                    if (isHairCardMaterial(mn, hairPrefix)) {
-                        if (firstCard.empty()) firstCard = std::string(mn);
-                    } else {
-                        if (firstOther.empty()) firstOther = mn.empty() ? std::string("<unnamed>") : std::string(mn);
-                    }
-                }
-                require(firstCard.empty() || firstOther.empty(),
-                        "glTF mesh '" + meshName + "' mixes hair-card material '" + firstCard +
-                        "' with non-hair-card material '" + firstOther +
-                        "' (split hair cards into their own glTF mesh)");
-                const bool isCardsMesh = !firstCard.empty();
+                const bool isCardsMesh =
+                    classifyHairCardMesh(*source.mesh, hairPrefix).kind == HairCardMeshKind::cardsOnly;
                 if ((hairFilter == HairCardFilter::excludeCards && isCardsMesh) ||
                     (hairFilter == HairCardFilter::onlyCards && !isCardsMesh)) {
                     for (auto child : std::span(source.children, source.children_count)) node(*child);
@@ -632,23 +619,21 @@ HairCardMeshCounts Cache::inspectHairCardMeshes(Bytes glb, std::string_view hair
             std::string name = source.name ? source.name : "";
             if (!name.starts_with("col.") && source.mesh->name) name = source.mesh->name;
             if (!name.starts_with("col.")) {
-                const std::string& meshName = name.empty() ? std::string("mesh") : name;
-                std::string firstCard, firstOther;
-                for (const auto& prim : std::span(source.mesh->primitives, source.mesh->primitives_count)) {
-                    const std::string_view mn = (prim.material && prim.material->name)
-                        ? std::string_view(prim.material->name) : std::string_view{};
-                    if (isHairCardMaterial(mn, hairPrefix)) {
-                        if (firstCard.empty()) firstCard = std::string(mn);
-                    } else {
-                        if (firstOther.empty()) firstOther = mn.empty() ? std::string("<unnamed>") : std::string(mn);
+                const std::string meshName = name.empty() ? std::string("mesh") : name;
+                const auto cls = classifyHairCardMesh(*source.mesh, hairPrefix);
+                if (cls.kind == HairCardMeshKind::mixed) {
+                    if (counts.mixedMeshes == 0) {
+                        counts.firstMixedMesh = meshName;
+                        counts.firstMixedCardMat = cls.firstCard;
+                        counts.firstMixedOtherMat = cls.firstOther;
                     }
+                    ++counts.mixedMeshes;
+                } else if (cls.kind == HairCardMeshKind::cardsOnly) {
+                    if (counts.cardsMeshes == 0) counts.firstCardsMesh = meshName;
+                    ++counts.cardsMeshes;
+                } else {
+                    ++counts.otherMeshes;
                 }
-                require(firstCard.empty() || firstOther.empty(),
-                        "glTF mesh '" + meshName + "' mixes hair-card material '" + firstCard +
-                        "' with non-hair-card material '" + firstOther +
-                        "' (split hair cards into their own glTF mesh)");
-                if (!firstCard.empty()) ++counts.cardsMeshes;
-                else ++counts.otherMeshes;
             }
         }
         for (auto child : std::span(source.children, source.children_count)) self(self, *child);

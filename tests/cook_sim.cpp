@@ -918,23 +918,64 @@ TEST_CASE("assembled character splits cards-only glTF mesh apart from brows and 
         CHECK(scene.materialNames[v.material] == "m.hair-scalp");
     }
 
-    // 2. Brows stay in the main masked mesh (object 1) and solid tie stays in the main solid mesh (object 0).
+    // 2. Brows stay in the main masked mesh (object 1) and solid tie stays in the main solid mesh (object 0),
+    //    with exact vertex and index counts preserved against an unsplit no-groom cook of the same GLB.
     const Mesh& browsMesh = scene.meshes[scene.objects[rig.firstObject + 1u].mesh];
     CHECK(browsMesh.masked);
-    REQUIRE(!browsMesh.vertices.empty());
+    CHECK(browsMesh.vertices.size() == 4u);
+    CHECK(browsMesh.indices.size() == 6u);
     for (const auto& v : browsMesh.vertices) {
         REQUIRE(v.material < scene.materialNames.size());
         CHECK(scene.materialNames[v.material] == "m.hair-brow");
     }
+    CHECK(hairMesh.vertices.size() == 4u);
+    CHECK(hairMesh.indices.size() == 6u);
+
     const Mesh& solidMesh = scene.meshes[scene.objects[rig.firstObject + 0u].mesh];
     CHECK_FALSE(solidMesh.masked);
     CHECK_FALSE(solidMesh.clear);
-    bool hasTie = false;
+    size_t tieVerts = 0u;
+    size_t tieIndices = 0u;
     for (const auto& v : solidMesh.vertices) {
         REQUIRE(v.material < scene.materialNames.size());
-        if (scene.materialNames[v.material] == "m.hair-tie") hasTie = true;
+        if (scene.materialNames[v.material] == "m.hair-tie") ++tieVerts;
     }
-    CHECK(hasTie);
+    for (uint32_t idx : solidMesh.indices) {
+        REQUIRE(idx < solidMesh.vertices.size());
+        if (scene.materialNames[solidMesh.vertices[idx].material] == "m.hair-tie") ++tieIndices;
+    }
+    CHECK(tieVerts == 4u);
+    CHECK(tieIndices == 6u);
+
+    const Mesh& clearMesh = scene.meshes[scene.objects[rig.firstObject + 2u].mesh];
+    CHECK(clearMesh.clear);
+    CHECK(clearMesh.vertices.size() == 8u);
+    CHECK(clearMesh.indices.size() == 12u);
+
+    // Compare against cooking the exact same simtest.glb without a groom: totals must match exactly.
+    {
+        const fs::path noGroomSrc = tmp.path / "src_nogroom";
+        const fs::path noGroomOut = tmp.path / "cooked_nogroom";
+        fs::copy(srcDir, noGroomSrc, fs::copy_options::recursive);
+        const fs::path ngExp = noGroomSrc / "characters" / "simtest" / "export";
+        fs::remove(ngExp / "simtest-groom.json");
+        fs::remove(ngExp / "simtest-groom.bin");
+        auto ngCook = runCmd({cooker.string(), noGroomSrc.string(), noGroomOut.string()}, tmp.path);
+        INFO("stderr: " << ngCook.stderrText);
+        REQUIRE(ngCook.code == 0);
+        Scene ngScene;
+        Rig ngRig = loadRig(ngScene, noGroomOut / "simtest.rig");
+        REQUIRE(ngRig.objectCount == 3u);
+        const Mesh& ngSolid = ngScene.meshes[ngScene.objects[ngRig.firstObject + 0u].mesh];
+        const Mesh& ngMasked = ngScene.meshes[ngScene.objects[ngRig.firstObject + 1u].mesh];
+        const Mesh& ngClear = ngScene.meshes[ngScene.objects[ngRig.firstObject + 2u].mesh];
+        CHECK(solidMesh.vertices.size() == ngSolid.vertices.size());
+        CHECK(solidMesh.indices.size() == ngSolid.indices.size());
+        CHECK(browsMesh.vertices.size() + hairMesh.vertices.size() == ngMasked.vertices.size());
+        CHECK(browsMesh.indices.size() + hairMesh.indices.size() == ngMasked.indices.size());
+        CHECK(clearMesh.vertices.size() == ngClear.vertices.size());
+        CHECK(clearMesh.indices.size() == ngClear.indices.size());
+    }
 
     // 3. Cloth still binds to the exact solid vertices of the main mesh even with HairCards split out.
     std::vector<glm::vec3> restPos(c.particles.size());

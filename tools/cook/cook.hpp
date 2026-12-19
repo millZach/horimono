@@ -58,9 +58,46 @@ enum class HairCardFilter : uint8_t {
     onlyCards = 2,
 };
 
+enum class HairCardMeshKind : uint8_t {
+    other = 0,
+    cardsOnly = 1,
+    mixed = 2,
+};
+
+struct HairCardMeshClassification {
+    HairCardMeshKind kind = HairCardMeshKind::other;
+    std::string firstCard;
+    std::string firstOther;
+};
+
+// Shared glTF mesh hair-card classifier used by gltf.cpp (inspection + filtering) and cloth.cpp (L6).
+template <class GltfMesh>
+inline HairCardMeshClassification classifyHairCardMesh(const GltfMesh& mesh, std::string_view prefix) {
+    HairCardMeshClassification out{};
+    for (size_t i = 0; i < mesh.primitives_count; ++i) {
+        const auto& prim = mesh.primitives[i];
+        const std::string_view mn = (prim.material && prim.material->name)
+            ? std::string_view(prim.material->name) : std::string_view{};
+        if (isHairCardMaterial(mn, prefix)) {
+            if (out.firstCard.empty()) out.firstCard = std::string(mn);
+        } else {
+            if (out.firstOther.empty()) out.firstOther = mn.empty() ? std::string("<unnamed>") : std::string(mn);
+        }
+    }
+    if (!out.firstCard.empty() && !out.firstOther.empty()) out.kind = HairCardMeshKind::mixed;
+    else if (!out.firstCard.empty()) out.kind = HairCardMeshKind::cardsOnly;
+    else out.kind = HairCardMeshKind::other;
+    return out;
+}
+
 struct HairCardMeshCounts {
     size_t cardsMeshes{};
     size_t otherMeshes{};
+    size_t mixedMeshes{};
+    std::string firstCardsMesh;
+    std::string firstMixedMesh;
+    std::string firstMixedCardMat;
+    std::string firstMixedOtherMat;
 };
 
 enum class MipPolicy : uint32_t {
@@ -102,8 +139,6 @@ struct Cache {
                       HairCardFilter filter = HairCardFilter::all, std::string_view hairPrefix = {});
     HairCardMeshCounts inspectHairCardMeshes(Bytes glb, std::string_view hairPrefix) const;
     Key asset(const fs::path& path, Model& data);
-    Key assetFiltered(const fs::path& path, Model& data, HairCardFilter filter, std::string_view hairPrefix,
-                      std::vector<std::pair<fs::path, std::vector<uint8_t>>>* pending = nullptr);
     void character(const fs::path& path, const std::vector<fs::path>& clips);
     void scene(const fs::path& path);
     void folderTree(const fs::path& path);

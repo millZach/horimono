@@ -90,44 +90,6 @@ Key Cache::asset(const fs::path& path, Model& data) {
     return key;
 }
 
-Key Cache::assetFiltered(const fs::path& path, Model& data, HairCardFilter filter, std::string_view hairPrefix,
-                         std::vector<std::pair<fs::path, std::vector<uint8_t>>>* pending) {
-    if (filter == HairCardFilter::all) return asset(path, data);
-    auto source = read(path);
-    std::vector<uint8_t> keyInput;
-    keyInput.reserve(source.size() + 1 + hairPrefix.size());
-    keyInput.insert(keyInput.end(), source.begin(), source.end());
-    keyInput.push_back(0);
-    keyInput.insert(keyInput.end(), hairPrefix.begin(), hairPrefix.end());
-    const uint32_t baseKind = (filter == HairCardFilter::excludeCards) ? 20u : 30u;
-    Key key = hash(keyInput, baseKind + static_cast<uint32_t>(quality));
-    std::lock_guard lock(modelLocks[key.low % modelLocks.size()]);
-    auto file = folder / (key.hex() + ".mesh");
-    if (fs::exists(file)) {
-        try {
-            Reader input(file);
-            model(input, data);
-            input.finish();
-            if (std::ranges::all_of(data.textures, [&](const TextureRef& ref) {
-                auto blocks = folder / (ref.key.hex() + ".bc");
-                return fs::exists(blocks) && fs::file_size(blocks) == textureBytes(ref.size);
-            })) return key;
-        } catch (const std::runtime_error&) {
-            // An incomplete cache can be regenerated from the original GLB.
-        }
-    }
-    data = importModel(source, path.filename().string(), filter, hairPrefix);
-    Writer output;
-    model(output, data);
-    if (pending) {
-        pending->emplace_back(std::move(file), std::move(output.bytes));
-    } else {
-        save(file, output.bytes);
-        ++newModels;
-    }
-    return key;
-}
-
 static void saveChanged(const Cache& cache, const fs::path& path, const Writer& output) {
     if (fs::exists(path) && fs::file_size(path) == output.bytes.size() && read(path) == output.bytes) return;
     cache.save(path, output.bytes);
@@ -200,9 +162,10 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     if (parts.empty()) return;
     std::ranges::sort(parts);
 
-    // Record previously referenced rig meshes so switching between unsplit and split
-    // hair-card cooks removes unreferenced stale .mesh files after saving the new rig.
     const fs::path rigPath = folder / (name + ".rig");
+    const fs::path cookedGroomPath = folder / (name + ".groom");
+    const fs::path cookedClothPath = folder / (name + ".cloth");
+    const bool hadCookedGroom = fs::exists(cookedGroomPath);
     std::vector<Key> prevRigModels;
     if (fs::is_regular_file(rigPath)) {
         try {
@@ -218,6 +181,45 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
 
     const auto autoSplitPrefix = hasAssembled ? groomAutoSplitPrefix(path, name) : std::optional<std::string>{};
     std::vector<std::pair<fs::path, std::vector<uint8_t>>> pendingMeshes;
+    auto deriveSplitKey = [&](const Key& baseKey, HairCardFilter filter, std::string_view hairPrefix) {
+        // Hash the 16-byte source digest with the prefix instead of copying the whole GLB (L7).
+        std::vector<uint8_t> keyInput;
+        keyInput.reserve(sizeof(uint64_t) * 2 + 1 + hairPrefix.size());
+        auto appendU64 = [&](uint64_t v) {
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&v);
+            keyInput.insert(keyInput.end(), bytes, bytes + sizeof(v));
+        };
+        appendU64(baseKey.high);
+        appendU64(baseKey.low);
+        keyInput.push_back(0);
+        keyInput.insert(keyInput.end(), hairPrefix.begin(), hairPrefix.end());
+        const uint32_t baseKind = (filter == HairCardFilter::excludeCards) ? 20u : 30u;
+        return hash(keyInput, baseKind + static_cast<uint32_t>(quality));
+    };
+    auto loadOrBuildModel = [&](Bytes source, std::string_view label, const Key& key,
+                                HairCardFilter filter, std::string_view hairPrefix, Model& data) {
+        std::lock_guard lock(modelLocks[key.low % modelLocks.size()]);
+        auto file = folder / (key.hex() + ".mesh");
+        if (fs::exists(file)) {
+            try {
+                Reader input(file);
+                model(input, data);
+                input.finish();
+                if (std::ranges::all_of(data.textures, [&](const TextureRef& ref) {
+                    auto blocks = folder / (ref.key.hex() + ".bc");
+                    return fs::exists(blocks) && fs::file_size(blocks) == textureBytes(ref.size);
+                })) return key;
+            } catch (const std::runtime_error&) {
+                // An incomplete cache can be regenerated from the original GLB.
+            }
+        }
+        data = importModel(source, label, filter, hairPrefix);
+        Writer output;
+        model(output, data);
+        pendingMeshes.emplace_back(std::move(file), std::move(output.bytes));
+        return key;
+    };
+
     std::vector<CharacterPartInfo> partInfos;
     uint32_t nextMeshIndex = 0;
     auto pushPartInfo = [&](const fs::path& partPath, std::string filename, bool isAssembledPart,
@@ -256,23 +258,34 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
         try {
             const std::string filename = part.filename().string();
             const bool isAssembledPart = hasAssembled && filename == assembledName;
+            const auto source = read(part);
+            const Key baseKey = hash(source, 10u + static_cast<uint32_t>(quality));
             if (isAssembledPart && autoSplitPrefix) {
-                const auto counts = inspectHairCardMeshes(read(part), *autoSplitPrefix);
-                if (counts.cardsMeshes > 0 && counts.otherMeshes > 0) {
+                const auto counts = inspectHairCardMeshes(source, *autoSplitPrefix);
+                require(counts.mixedMeshes == 0 || counts.cardsMeshes == 0,
+                        "glTF mesh '" + counts.firstMixedMesh + "' mixes hair-card material '" +
+                        counts.firstMixedCardMat + "' with non-hair-card material '" +
+                        counts.firstMixedOtherMat + "' (prefix '" + *autoSplitPrefix + "' from " +
+                        name + "-groom.json) while separate cards-only glTF mesh '" +
+                        counts.firstCardsMesh + "' also exists; split hair cards out of '" +
+                        counts.firstMixedMesh + "' into their own glTF mesh or check fallback_material_prefix");
+                if (counts.mixedMeshes == 0 && counts.cardsMeshes > 0 && counts.otherMeshes > 0) {
                     Model mainData;
-                    files.models.push_back(assetFiltered(part, mainData, HairCardFilter::excludeCards,
-                                                         *autoSplitPrefix, &pendingMeshes));
+                    const Key mainKey = deriveSplitKey(baseKey, HairCardFilter::excludeCards, *autoSplitPrefix);
+                    files.models.push_back(loadOrBuildModel(source, filename, mainKey,
+                                                            HairCardFilter::excludeCards, *autoSplitPrefix, mainData));
                     pushPartInfo(part, filename, true, *autoSplitPrefix, mainData);
 
                     Model hairData;
-                    files.models.push_back(assetFiltered(part, hairData, HairCardFilter::onlyCards,
-                                                         *autoSplitPrefix, &pendingMeshes));
-                    pushPartInfo(part, filename + " (hair cards)", false, {}, hairData);
+                    const Key hairKey = deriveSplitKey(baseKey, HairCardFilter::onlyCards, *autoSplitPrefix);
+                    files.models.push_back(loadOrBuildModel(source, filename, hairKey,
+                                                            HairCardFilter::onlyCards, *autoSplitPrefix, hairData));
+                    pushPartInfo(part, "the hair-card meshes of " + filename, false, {}, hairData);
                     continue;
                 }
             }
             Model data;
-            files.models.push_back(asset(part, data));
+            files.models.push_back(loadOrBuildModel(source, filename, baseKey, HairCardFilter::all, {}, data));
             pushPartInfo(part, filename, isAssembledPart, {}, data);
         } catch (const std::exception& error) {
             throw std::runtime_error(part.string() + ": " + error.what());
@@ -355,59 +368,84 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     }
     Writer output;
     rig(output, files);
+    const bool rigWillChange = !fs::exists(rigPath) ||
+                               fs::file_size(rigPath) != output.bytes.size() ||
+                               read(rigPath) != output.bytes;
+    if (rigWillChange) {
+        // Remove previous .groom/.cloth before updating the rig so a write failure
+        // between saving the rig and saving the sim assets never leaves a stale
+        // fallbackMeshIndex or cloth meshIndex beside the new rig (L1).
+        if (fs::exists(cookedGroomPath)) {
+            std::error_code ec;
+            fs::remove(cookedGroomPath, ec);
+            require(!ec, "Cannot remove old " + cookedGroomPath.string() + ": " + ec.message());
+            if (!outGroom) std::cout << "Removed stale " << cookedGroomPath.string() << '\n';
+        }
+        if (fs::exists(cookedClothPath)) {
+            std::error_code ec;
+            fs::remove(cookedClothPath, ec);
+            require(!ec, "Cannot remove old " + cookedClothPath.string() + ": " + ec.message());
+            if (!outCloth) std::cout << "Removed stale " << cookedClothPath.string() << '\n';
+        }
+    }
     saveChanged(*this, rigPath, output);
-    const fs::path cookedGroomPath = folder / (name + ".groom");
+    auto removeStaleBestEffort = [](const fs::path& stalePath) {
+        std::error_code ec;
+        const bool removed = fs::remove(stalePath, ec);
+        if (ec) {
+            std::cerr << "Warning: could not remove stale " << stalePath.string() << ": " << ec.message() << '\n';
+        } else if (removed) {
+            std::cout << "Removed stale " << stalePath.string() << '\n';
+        }
+    };
     if (outGroom) {
         saveChanged(*this, cookedGroomPath, *outGroom);
     } else if (fs::exists(cookedGroomPath)) {
-        fs::remove(cookedGroomPath);
-        std::cout << "Removed stale " << cookedGroomPath.string() << '\n';
+        removeStaleBestEffort(cookedGroomPath);
     }
-    const fs::path cookedClothPath = folder / (name + ".cloth");
     if (outCloth) {
         saveChanged(*this, cookedClothPath, *outCloth);
     } else if (fs::exists(cookedClothPath)) {
-        fs::remove(cookedClothPath);
-        std::cout << "Removed stale " << cookedClothPath.string() << '\n';
+        removeStaleBestEffort(cookedClothPath);
     }
 
     // Remove meshes from this character's previous rig that are no longer referenced
-    // by any .rig or .scene manifest in the output folder.
-    std::set<Key> orphanedModels;
-    for (const Key& prevKey : prevRigModels) {
-        if (std::ranges::find(files.models, prevKey) == files.models.end()) {
-            orphanedModels.insert(prevKey);
-        }
-    }
-    if (!orphanedModels.empty()) {
-        std::set<Key> referenced(files.models.begin(), files.models.end());
-        for (const auto& entry : fs::directory_iterator(folder)) {
-            if (!entry.is_regular_file()) continue;
-            const auto ext = entry.path().extension();
-            try {
-                if (ext == ".rig") {
-                    Reader r(entry.path());
-                    RigFiles rf;
-                    rig(r, rf);
-                    r.finish();
-                    referenced.insert(rf.models.begin(), rf.models.end());
-                } else if (ext == ".scene") {
-                    Reader r(entry.path());
-                    Manifest m;
-                    manifest(r, m);
-                    r.finish();
-                    referenced.insert(m.assets.begin(), m.assets.end());
-                }
-            } catch (const std::runtime_error&) {
-                // Ignore unreadable manifests while scanning references.
+    // by any .rig or .scene manifest only when a groom was written or existed before
+    // this cook (M2), so characters without a groom preserve meshes across quality/art switches.
+    if (outGroom.has_value() || hadCookedGroom) {
+        std::set<Key> orphanedModels;
+        for (const Key& prevKey : prevRigModels) {
+            if (std::ranges::find(files.models, prevKey) == files.models.end()) {
+                orphanedModels.insert(prevKey);
             }
         }
-        for (const Key& staleKey : orphanedModels) {
-            if (referenced.contains(staleKey)) continue;
-            const fs::path staleMesh = folder / (staleKey.hex() + ".mesh");
-            if (fs::exists(staleMesh)) {
-                fs::remove(staleMesh);
-                std::cout << "Removed stale " << staleMesh.string() << '\n';
+        if (!orphanedModels.empty()) {
+            std::set<Key> referenced(files.models.begin(), files.models.end());
+            for (const auto& entry : fs::directory_iterator(folder)) {
+                if (!entry.is_regular_file()) continue;
+                const auto ext = entry.path().extension();
+                try {
+                    if (ext == ".rig") {
+                        Reader r(entry.path());
+                        RigFiles rf;
+                        rig(r, rf);
+                        r.finish();
+                        referenced.insert(rf.models.begin(), rf.models.end());
+                    } else if (ext == ".scene") {
+                        Reader r(entry.path());
+                        Manifest m;
+                        manifest(r, m);
+                        r.finish();
+                        referenced.insert(m.assets.begin(), m.assets.end());
+                    }
+                } catch (const std::runtime_error&) {
+                    // Ignore unreadable manifests while scanning references.
+                }
+            }
+            for (const Key& staleKey : orphanedModels) {
+                if (referenced.contains(staleKey)) continue;
+                const fs::path staleMesh = folder / (staleKey.hex() + ".mesh");
+                if (fs::exists(staleMesh)) removeStaleBestEffort(staleMesh);
             }
         }
     }

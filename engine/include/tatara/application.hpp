@@ -3,6 +3,7 @@
 #include <tatara/scene.hpp>
 #include <array>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -40,6 +41,7 @@ struct Options {
     uint32_t width = 1920, height = 1080, frames = 64, maxWindowFrames = 0, warmup = 0, poisonFrame = 0;
     MarginPoison poisonMargin = MarginPoison::none;
     bool eyeAdapt = false;
+    std::optional<float> exposureStops{};
     uint32_t referenceShadowSamples = 0, referenceShadowSeed = 0;
     Settings settings{};
     RenderScale renderScale{};

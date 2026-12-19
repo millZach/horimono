@@ -93,7 +93,7 @@ std::vector<RigCamera> loadRigCameras(const fs::path& file, const Skeleton& skel
             for (const auto& [field, _] : item.items()) {
                 require(field == "name" || field == "position" || field == "rotation" ||
                         field == "vertical_fov_degrees" || field == "pose" || field == "hour" ||
-                        field == "light_azimuth_degrees",
+                        field == "light_azimuth_degrees" || field == "exposure_stops",
                         "Unknown camera field " + field);
             }
             RigCamera cam;
@@ -120,6 +120,15 @@ std::vector<RigCamera> loadRigCameras(const fs::path& file, const Skeleton& skel
                         "Invalid light_azimuth_degrees on " + cam.view.pose.name);
                 cam.alignLight = true;
                 cam.lightAzimuth = glm::radians(deg);
+            }
+            if (item.contains("exposure_stops") && !item.at("exposure_stops").is_null()) {
+                require(item.at("exposure_stops").is_number(),
+                        "Invalid exposure_stops on " + cam.view.pose.name);
+                float stops = item.at("exposure_stops").get<float>();
+                require(std::isfinite(std::exp2(stops)) && std::exp2(stops) > 0,
+                        "Invalid exposure_stops on " + cam.view.pose.name);
+                cam.hasExposure = true;
+                cam.exposureStops = stops;
             }
             result.push_back(std::move(cam));
         }

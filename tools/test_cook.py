@@ -523,6 +523,7 @@ class Cooker(unittest.TestCase):
                     "pose": "portrait",
                     "hour": 10.5,
                     "light_azimuth_degrees": 38.0,
+                    "exposure_stops": 1.9,
                 },
                 {
                     "name": "ref-front",
@@ -545,6 +546,7 @@ class Cooker(unittest.TestCase):
             ({**valid, "cameras": [valid["cameras"][0], valid["cameras"][0]]}, "Duplicate camera"),
             ({**valid, "cameras": [{**valid["cameras"][0], "vertical_fov_degrees": 0.0}]}, "field of view"),
             ({**valid, "cameras": [{**valid["cameras"][0], "hour": 25.0}]}, "hour"),
+            ({**valid, "cameras": [{**valid["cameras"][0], "exposure_stops": "bright"}]}, "exposure_stops"),
         ):
             cam_path.write_text(json.dumps(bad_doc))
             self.cook("figure.cameras.json", needle)

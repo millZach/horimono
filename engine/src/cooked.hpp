@@ -161,10 +161,12 @@ template<class IO> void rig(IO& io, RigFiles& files) {
         io.scalar(camera.view.verticalFov);
         io.array(camera.pose);
         io.scalar(camera.hour);
-        uint8_t align = camera.alignLight ? 1 : 0;
-        io.scalar(align);
-        camera.alignLight = align != 0;
+        uint8_t flags = (camera.alignLight ? 1u : 0u) | (camera.hasExposure ? 2u : 0u);
+        io.scalar(flags);
+        camera.alignLight = (flags & 1u) != 0u;
+        camera.hasExposure = (flags & 2u) != 0u;
         io.scalar(camera.lightAzimuth);
+        io.scalar(camera.exposureStops);
     });
 }
 

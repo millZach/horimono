@@ -34,7 +34,7 @@ int main(int argc, char** argv) try {
             std::cout << "Horimono [--validate] [--selftest window] [--dump-graph FILE]\n"
                       << "  [--capture PNG --size WIDTHxHEIGHT --timings JSON --warmup N] [--script FILE --frames N]\n"
                       << "  [--reference-shadows N --reference-seed S]\n"
-                      << "  [--render-scale auto|0.5..1] [--frame-budget MS] [--eye-adapt]\n"
+                      << "  [--render-scale auto|0.5..1] [--frame-budget MS] [--eye-adapt] [--exposure-stops STOPS]\n"
                       << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME] [--light-azimuth DEG]\n"
                       << "  --scene yard: follow or authored camera (ref-yard, ref-face, ref-front, ref-side, ref-back).\n"
                       << "  --scene playground: follow|stride|side. --scene fixture: wide|cutout.\n"
@@ -56,6 +56,7 @@ int main(int argc, char** argv) try {
         }
         if (arg == "--validate") options.validate = true;
         else if (arg == "--eye-adapt") options.eyeAdapt = true;
+        else if (arg == "--exposure-stops") options.exposureStops = number(value(), -10.f, 10.f);
         else if (arg == "--art") art = value();
         else if (arg == "--scene") scene = value();
         else if (arg == "--dump-graph") options.dumpGraph = value();

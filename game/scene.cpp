@@ -79,6 +79,7 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
                 activeCam.lightAzimuth = glm::radians(*lightAzimuthDeg);
             }
             if (!timeSet && activeCam.hour >= 0.f) options.settings.hours = activeCam.hour;
+            if (activeCam.hasExposure) scene.exposureStops = activeCam.exposureStops;
             glm::quat rigRot = rigCameraRotation(scene, activeCam, *start, options.settings.hours);
             glm::mat4 rigTransform = glm::mat4_cast(rigRot);
             rigTransform[3] = glm::vec4(start->position, 1.f);
@@ -115,6 +116,7 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
             }
         }
     }
+    if (options.exposureStops) scene.exposureStops = *options.exposureStops;
     if (!scene.camera) scene.camera = [view = camera(scene, options.camera)](float) { return view; };
     if (name != "fixture" && name != "playground") {
         auto start = std::ranges::find(scene.markers, "player-start", &tatara::Pose::name);

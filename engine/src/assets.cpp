@@ -211,6 +211,7 @@ Rig loadRig(Scene& scene, const std::filesystem::path& path) {
             require(!cam.view.pose.name.empty() && cam.view.verticalFov > 0 && cam.view.verticalFov < 180 &&
                     std::isfinite(cam.view.verticalFov) &&
                     std::isfinite(cam.hour) && cam.hour <= 24.f && std::isfinite(cam.lightAzimuth) &&
+                    (!cam.hasExposure || (std::isfinite(std::exp2(cam.exposureStops)) && std::exp2(cam.exposureStops) > 0)) &&
                     (cam.pose.empty() || cam.pose.size() == rig.skeleton.size()),
                     "Invalid cooked rig camera");
         }

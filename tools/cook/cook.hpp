@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <string_view>
 
 namespace cook {
 using namespace tatara;
@@ -11,6 +12,23 @@ using Bytes = std::span<const uint8_t>;
 
 inline void require(bool condition, const std::string& rule) {
     if (!condition) throw std::runtime_error(rule);
+}
+
+enum class MeshStream : uint8_t {
+    solid = 0,
+    masked = 1,
+    clear = 2,
+};
+
+// Shared clear-layer classification used by both the mesh cooker (gltf.cpp)
+// and the cloth render-slice mapper (cloth.cpp) so vertex indices stay aligned.
+inline bool isClearLayerMaterial(std::string_view name) {
+    return name == "m.eye-cornea" || name == "m.eye-wet";
+}
+
+inline MeshStream materialMeshStream(std::string_view name, bool masked) {
+    if (isClearLayerMaterial(name)) return MeshStream::clear;
+    return masked ? MeshStream::masked : MeshStream::solid;
 }
 
 enum class MipPolicy : uint32_t {

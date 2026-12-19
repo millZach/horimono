@@ -288,19 +288,18 @@ def unpack_joints(packed):
     return (packed & 0xFF, (packed >> 8) & 0xFF, (packed >> 16) & 0xFF, (packed >> 24) & 0xFF)
 
 
-def write_skeleton_and_body(export_dir: Path, character: str):
-    # 1. Standalone skeleton.glb
-    skel_b = GlbBuilder()
-    skel_b.add_skeleton()
-    skel_b.write(export_dir / "skeleton.glb")
+def make_head_quad(z_off: float = -0.08):
+    pos = [(-0.08, 1.72, z_off), (0.08, 1.72, z_off), (0.08, 1.56, z_off - 0.01), (-0.08, 1.56, z_off - 0.01)]
+    nrm = [(0.0, 0.0, -1.0)] * 4
+    tan = [make_tangent((0.0, 0.0, -1.0))] * 4
+    uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    j = [(5, 0, 0, 0)] * 4
+    w = [(1.0, 0.0, 0.0, 0.0)] * 4
+    idx = [0, 1, 2, 0, 2, 3]
+    return pos, idx, nrm, tan, uv, j, w
 
-    # 2. Drawable skinned body + fallback hair card mesh (<character>-body.glb).
-    b = GlbBuilder()
-    skin_idx = b.add_skeleton()
-    body_mat = b.add_pbr_material("m.body-skin", (215, 185, 160), masked=False)
-    hair_mat = b.add_pbr_material("m.hair-cards", (25, 25, 30), masked=True)
 
-    # Small torso prism bound to chest (joint 3).
+def add_torso_prism(b: GlbBuilder, skin_idx: int, mat_idx: int, node_name: str = "Body"):
     pos = [
         (-0.10, 1.10, -0.06), (0.10, 1.10, -0.06), (0.10, 1.45, -0.06), (-0.10, 1.45, -0.06),
         (-0.10, 1.10,  0.06), (0.10, 1.10,  0.06), (0.10, 1.45,  0.06), (-0.10, 1.45,  0.06),
@@ -324,19 +323,64 @@ def write_skeleton_and_body(export_dir: Path, character: str):
             b_j.append((3, 0, 0, 0))
             b_w.append((1.0, 0.0, 0.0, 0.0))
         b_idx.extend([base, base + 1, base + 2])
-    b.add_mesh_node("Body", b_pos, b_idx, skin_idx=skin_idx, material_idx=body_mat,
+    b.add_mesh_node(node_name, b_pos, b_idx, skin_idx=skin_idx, material_idx=mat_idx,
                     normals=b_nrm, tangents=b_tan, uvs=b_uv, joints=b_j, weights=b_w)
 
-    # Small hair-card fallback quad bound to head (joint 5) so fallbackMeshIndex resolves cleanly.
-    hc_pos = [(-0.08, 1.72, -0.08), (0.08, 1.72, -0.08), (0.08, 1.56, -0.09), (-0.08, 1.56, -0.09)]
-    hc_nrm = [(0.0, 0.0, -1.0)] * 4
-    hc_tan = [make_tangent((0.0, 0.0, -1.0))] * 4
-    hc_uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-    hc_j = [(5, 0, 0, 0)] * 4
-    hc_w = [(1.0, 0.0, 0.0, 0.0)] * 4
-    b.add_mesh_node("HairCards", hc_pos, [0, 1, 2, 0, 2, 3], skin_idx=skin_idx, material_idx=hair_mat,
-                    normals=hc_nrm, tangents=hc_tan, uvs=hc_uv, joints=hc_j, weights=hc_w)
-    b.write(export_dir / f"{character}-body.glb")
+
+def write_skeleton_and_body(export_dir: Path, character: str, layout: str = "default"):
+    # 1. Standalone skeleton.glb
+    skel_b = GlbBuilder()
+    skel_b.add_skeleton()
+    skel_b.write(export_dir / "skeleton.glb")
+
+    if layout == "default":
+        # 2. Drawable skinned body + fallback hair card mesh (<character>-body.glb).
+        b = GlbBuilder()
+        skin_idx = b.add_skeleton()
+        body_mat = b.add_pbr_material("m.body-skin", (215, 185, 160), masked=False)
+        hair_mat = b.add_pbr_material("m.hair-cards", (25, 25, 30), masked=True)
+        add_torso_prism(b, skin_idx, body_mat, "Body")
+        hc_pos, hc_idx, hc_nrm, hc_tan, hc_uv, hc_j, hc_w = make_head_quad(-0.08)
+        b.add_mesh_node("HairCards", hc_pos, hc_idx, skin_idx=skin_idx, material_idx=hair_mat,
+                        normals=hc_nrm, tangents=hc_tan, uvs=hc_uv, joints=hc_j, weights=hc_w)
+        b.write(export_dir / f"{character}-body.glb")
+    elif layout == "assembled":
+        # Separate hair-card fallback GLB sorting AFTER <character>.glb ('_' > '.').
+        hb = GlbBuilder()
+        h_skin = hb.add_skeleton()
+        hair_mat = hb.add_pbr_material("m.hair-scalp", (25, 25, 30), masked=True)
+        hc_pos, hc_idx, hc_nrm, hc_tan, hc_uv, hc_j, hc_w = make_head_quad(-0.08)
+        hb.add_mesh_node("HairCards", hc_pos, hc_idx, skin_idx=h_skin, material_idx=hair_mat,
+                         normals=hc_nrm, tangents=hc_tan, uvs=hc_uv, joints=hc_j, weights=hc_w)
+        hb.write(export_dir / f"{character}_hair.glb")
+    elif layout == "separate":
+        # Separate face GLB (solid skin + masked brows + clear cornea) sorting before hair GLB.
+        fb = GlbBuilder()
+        f_skin = fb.add_skeleton()
+        skin_mat = fb.add_pbr_material("m.skin-head", (215, 185, 160), masked=False)
+        brow_mat = fb.add_pbr_material("m.hair-brow", (25, 25, 30), masked=True)
+        eye_mat = fb.add_pbr_material("m.eye-cornea", (220, 230, 240), masked=False)
+        add_torso_prism(fb, f_skin, skin_mat, "Face")
+        q_pos, q_idx, q_nrm, q_tan, q_uv, q_j, q_w = make_head_quad(-0.07)
+        fb.add_mesh_node("Brows", q_pos, q_idx, skin_idx=f_skin, material_idx=brow_mat,
+                         normals=q_nrm, tangents=q_tan, uvs=q_uv, joints=q_j, weights=q_w)
+        e_pos, e_idx, e_nrm, e_tan, e_uv, e_j, e_w = make_head_quad(-0.06)
+        fb.add_mesh_node("EyeCornea", e_pos, e_idx, skin_idx=f_skin, material_idx=eye_mat,
+                         normals=e_nrm, tangents=e_tan, uvs=e_uv, joints=e_j, weights=e_w)
+        fb.write(export_dir / f"{character}-face.glb")
+
+        # Separate hair GLB (opaque tie cord + masked scalp hair cards).
+        hb = GlbBuilder()
+        h_skin = hb.add_skeleton()
+        tie_mat = hb.add_pbr_material("m.hair-tie", (45, 35, 30), masked=False)
+        hair_mat = hb.add_pbr_material("m.hair-scalp", (25, 25, 30), masked=True)
+        t_pos, t_idx, t_nrm, t_tan, t_uv, t_j, t_w = make_head_quad(0.08)
+        hb.add_mesh_node("HairTie", t_pos, t_idx, skin_idx=h_skin, material_idx=tie_mat,
+                         normals=t_nrm, tangents=t_tan, uvs=t_uv, joints=t_j, weights=t_w)
+        hc_pos, hc_idx, hc_nrm, hc_tan, hc_uv, hc_j, hc_w = make_head_quad(-0.08)
+        hb.add_mesh_node("HairCards", hc_pos, hc_idx, skin_idx=h_skin, material_idx=hair_mat,
+                         normals=hc_nrm, tangents=hc_tan, uvs=hc_uv, joints=hc_j, weights=hc_w)
+        hb.write(export_dir / f"{character}-hair.glb")
 
 
 def write_colliders(export_dir: Path, character: str, break_mode: str):
@@ -378,7 +422,7 @@ def translate_fixture_groom_flags(raw_flags: int) -> int:
 
 def write_groom_sources(export_dir: Path, character: str, num_guides: int, guide_pts: int,
                         num_strands: int, strand_pts: int, auto_bind: bool, with_proxy: bool,
-                        break_mode: str):
+                        break_mode: str, layout: str = "default"):
     fg = fixtures.generate_groom(num_guides, guide_pts, num_strands, strand_pts)
 
     # Convert guide records and point lists.
@@ -516,13 +560,20 @@ def write_groom_sources(export_dir: Path, character: str, num_guides: int, guide
     if break_mode == "groom_bad_skeleton":
         joints_manifest[3] = "wrong_chest_joint"
 
+    if layout == "assembled":
+        fallback_part = f"{character}_hair.glb"
+    elif layout == "separate":
+        fallback_part = None
+    else:
+        fallback_part = f"{character}-body.glb"
+
     groom_doc = dict(
         version=1,
         buffer=bin_name,
         root_joint="head",
         tie_joint="neck" if break_mode == "groom_moving_tie" else "head",
         joints=joints_manifest,
-        fallback_part=f"{character}-body.glb",
+        fallback_part=fallback_part,
         proxy=proxy_name,
         bind_gravity=[0.0, -9.81, 0.0],
         frequency_tip_falloff=0.55,
@@ -664,7 +715,8 @@ def grain_uv_for_tri(layer: int, particles, tri):
     return [(p[0] + 0.048, 1.01 - p[1]) for p in pts]
 
 
-def write_cloth_sources(export_dir: Path, character: str, preset: str, break_mode: str):
+def write_cloth_sources(export_dir: Path, character: str, preset: str, break_mode: str,
+                        layout: str = "default"):
     fc = fixtures.generate_cloth(preset)
     particles = fc["particles"]
     all_tris = [(t[0], t[1], t[2]) for _, t in fc["colored_tris"]]
@@ -749,9 +801,29 @@ def write_cloth_sources(export_dir: Path, character: str, preset: str, break_mod
         sim_joints_spec[3] = ("chest", "spine_mismatched", (0.0, 1.240, 0.0))
     sim_skin = sim_b.add_skeleton(sim_joints_spec)
 
-    # 2. Build <character>-clothes.glb (thickened watertight render meshes).
+    # 2. Build render GLB: <character>.glb (assembled, with clear eyes before clothes) or <character>-clothes.glb.
     ren_b = GlbBuilder()
     ren_skin = ren_b.add_skeleton()
+    render_glb_name = f"{character}.glb" if layout == "assembled" else f"{character}-clothes.glb"
+    if layout == "assembled":
+        skin_mat = ren_b.add_pbr_material("m.skin-head", (215, 185, 160), masked=False)
+        brow_mat = ren_b.add_pbr_material("m.hair-brow", (25, 25, 30), masked=True)
+        cornea_mat = ren_b.add_pbr_material("m.eye-cornea", (220, 230, 240), masked=False)
+        wet_mat = ren_b.add_pbr_material("m.eye-wet", (210, 225, 235), masked=False)
+        tie_mat = ren_b.add_pbr_material("m.hair-tie", (45, 35, 30), masked=False)
+        add_torso_prism(ren_b, ren_skin, skin_mat, "Body")
+        q_pos, q_idx, q_nrm, q_tan, q_uv, q_j, q_w = make_head_quad(-0.07)
+        ren_b.add_mesh_node("Brows", q_pos, q_idx, skin_idx=ren_skin, material_idx=brow_mat,
+                            normals=q_nrm, tangents=q_tan, uvs=q_uv, joints=q_j, weights=q_w)
+        c_pos, c_idx, c_nrm, c_tan, c_uv, c_j, c_w = make_head_quad(-0.06)
+        ren_b.add_mesh_node("EyeCornea", c_pos, c_idx, skin_idx=ren_skin, material_idx=cornea_mat,
+                            normals=c_nrm, tangents=c_tan, uvs=c_uv, joints=c_j, weights=c_w)
+        w_pos, w_idx, w_nrm, w_tan, w_uv, w_j, w_w = make_head_quad(-0.055)
+        ren_b.add_mesh_node("EyeWet", w_pos, w_idx, skin_idx=ren_skin, material_idx=wet_mat,
+                            normals=w_nrm, tangents=w_tan, uvs=w_uv, joints=w_j, weights=w_w)
+        t_pos, t_idx, t_nrm, t_tan, t_uv, t_j, t_w = make_head_quad(0.08)
+        ren_b.add_mesh_node("HairTie", t_pos, t_idx, skin_idx=ren_skin, material_idx=tie_mat,
+                            normals=t_nrm, tangents=t_tan, uvs=t_uv, joints=t_j, weights=t_w)
     cloth_mat = ren_b.add_pbr_material("m.cloth-linen", (50, 72, 115), masked=False)
 
     expected_render_positions = []
@@ -842,7 +914,7 @@ def write_cloth_sources(export_dir: Path, character: str, preset: str, break_mod
         garment_json.append(dict(
             name=g_name,
             sim_mesh=sim_name,
-            render_glb=f"{character}-clothes.glb",
+            render_glb=render_glb_name,
             render_meshes=[ren_name],
             layer=layer,
             particle_mass=p_mass,
@@ -858,7 +930,7 @@ def write_cloth_sources(export_dir: Path, character: str, preset: str, break_mod
         ))
 
     sim_b.write(export_dir / f"{character}-cloth.glb")
-    ren_b.write(export_dir / f"{character}-clothes.glb")
+    ren_b.write(export_dir / render_glb_name)
 
     cloth_doc = dict(
         version=1,
@@ -893,6 +965,7 @@ def main():
     p.add_argument("--cloth-preset", choices=("small", "standard", "large"), default="small")
     p.add_argument("--with-proxy", action="store_true")
     p.add_argument("--auto-bind", action="store_true")
+    p.add_argument("--layout", choices=("default", "assembled", "separate"), default="default")
     p.add_argument("--break", dest="break_mode", default="", choices=(
         "",
         "guide_zero_seg", "guide_nan",
@@ -910,12 +983,12 @@ def main():
     export_dir = args.out / "characters" / args.character / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    write_skeleton_and_body(export_dir, args.character)
+    write_skeleton_and_body(export_dir, args.character, args.layout)
     write_colliders(export_dir, args.character, args.break_mode)
     g_info = write_groom_sources(export_dir, args.character, args.guides, args.guide_points,
                                  args.strands, args.strand_points, args.auto_bind, args.with_proxy,
-                                 args.break_mode)
-    c_info = write_cloth_sources(export_dir, args.character, args.cloth_preset, args.break_mode)
+                                 args.break_mode, args.layout)
+    c_info = write_cloth_sources(export_dir, args.character, args.cloth_preset, args.break_mode, args.layout)
 
     # Write flat key=value summary and raw float32 render positions outside export/ for C++ unit tests.
     lines = [

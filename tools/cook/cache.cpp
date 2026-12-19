@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <map>
+#include <optional>
 #include <set>
 
 namespace cook {
@@ -106,54 +108,54 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     Skeleton skeleton;
     largest = 4096;
     const auto excludedGlbs = simExcludedGlbs(path, name);
+    // Scan directory entries once so all filename checks use the exact,
+    // case-sensitive on-disk names on both Linux and Windows (L4).
+    std::map<std::string, fs::path> glbEntries;
+    for (const auto& entry : fs::directory_iterator(path)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
+        glbEntries.emplace(entry.path().filename().string(), entry.path());
+    }
+
     std::vector<fs::path> parts;
-    const auto skeletonFile = path / "skeleton.glb";
-    if (fs::is_regular_file(skeletonFile)) {
+    if (const auto skelIt = glbEntries.find("skeleton.glb"); skelIt != glbEntries.end()) {
         try {
-            auto source = read(skeletonFile);
+            auto source = read(skelIt->second);
             skeleton = bindPose(*parseGlb(source)).skeleton;
         } catch (const std::exception& error) {
-            throw std::runtime_error(skeletonFile.string() + ": " + error.what());
+            throw std::runtime_error(skelIt->second.string() + ": " + error.what());
         }
     }
     // Mirror scene cooking: an assembled <character>.glb takes precedence over
     // partial exports left in the same folder, while keeping a groom's named
     // fallback_part beside it and silently excluding simulation inputs.
-    const auto assembled = path / (name + ".glb");
-    const bool hasAssembled = fs::is_regular_file(assembled);
+    const std::string assembledName = name + ".glb";
+    const auto assembledIt = glbEntries.find(assembledName);
+    const bool hasAssembled = assembledIt != glbEntries.end();
     if (hasAssembled) {
-        require(!excludedGlbs.contains(assembled.filename().string()),
-                assembled.string() + ": Assembled character GLB cannot also be a simulation input");
-        parts.push_back(assembled);
+        require(!excludedGlbs.contains(assembledName),
+                assembledIt->second.string() + ": Assembled character GLB cannot also be a simulation input");
+        parts.push_back(assembledIt->second);
         std::string keptFallback;
         if (const auto fb = groomFallbackPart(path, name);
-            fb && *fb != "skeleton.glb" && *fb != assembled.filename().string() && !excludedGlbs.contains(*fb)) {
-            const fs::path fbPath = path / *fb;
-            if (fs::is_regular_file(fbPath)) {
-                parts.push_back(fbPath);
-                keptFallback = *fb;
+            fb && *fb != "skeleton.glb" && *fb != assembledName && !excludedGlbs.contains(*fb)) {
+            if (const auto fbIt = glbEntries.find(*fb); fbIt != glbEntries.end()) {
+                parts.push_back(fbIt->second);
+                keptFallback = fbIt->first;
             }
         }
-        std::vector<fs::path> ignored;
-        for (const auto& entry : fs::directory_iterator(path)) {
-            if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
-            const auto filename = entry.path().filename().string();
-            if (filename == "skeleton.glb" || filename == assembled.filename().string() ||
+        for (const auto& [filename, entryPath] : glbEntries) {
+            (void)entryPath;
+            if (filename == "skeleton.glb" || filename == assembledName ||
                 filename == keptFallback || excludedGlbs.contains(filename)) {
                 continue;
             }
-            ignored.push_back(entry.path());
+            std::cout << name << ": ignoring " << filename
+                      << " because " << assembledName << " exists\n";
         }
-        std::ranges::sort(ignored);
-        for (const auto& extra : ignored)
-            std::cout << name << ": ignoring " << extra.filename().string()
-                      << " because " << assembled.filename().string() << " exists\n";
     } else {
-        for (const auto& entry : fs::directory_iterator(path)) {
-            if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
-            const auto filename = entry.path().filename().string();
+        for (const auto& [filename, entryPath] : glbEntries) {
             if (filename != "skeleton.glb" && !excludedGlbs.contains(filename)) {
-                parts.push_back(entry.path());
+                parts.push_back(entryPath);
             }
         }
     }
@@ -171,10 +173,13 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
             CharacterPartInfo info{};
             info.filename = part.filename().string();
             info.path = part;
-            info.isAssembled = hasAssembled && part.filename() == assembled.filename();
+            info.isAssembled = hasAssembled && info.filename == assembledName;
             if (!data.solid.indices.empty()) info.solidMeshIndex = nextMeshIndex++;
             if (!data.masked.indices.empty()) info.maskedMeshIndex = nextMeshIndex++;
             if (!data.clear.indices.empty()) info.clearMeshIndex = nextMeshIndex++;
+            info.solidVertexCount = static_cast<uint32_t>(data.solid.vertices.size());
+            info.maskedVertexCount = static_cast<uint32_t>(data.masked.vertices.size());
+            info.clearVertexCount = static_cast<uint32_t>(data.clear.vertices.size());
             auto collectMeshMaterials = [&](const Mesh& mesh) {
                 std::set<uint32_t> used;
                 for (const auto& v : mesh.vertices) used.insert(v.material);
@@ -187,7 +192,6 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
             };
             info.solidMaterialNames = collectMeshMaterials(data.solid);
             info.maskedMaterialNames = collectMeshMaterials(data.masked);
-            info.materialNames = std::move(data.names);
             partInfos.push_back(std::move(info));
         } catch (const std::exception& error) {
             throw std::runtime_error(part.string() + ": " + error.what());
@@ -198,8 +202,35 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     if (fs::is_regular_file(camerasFile))
         files.cameras = loadRigCameras(camerasFile, skeleton);
 
+    // Cook groom and cloth before saving any named output so a refusal leaves no half-new rig/groom/cloth (L5).
+    const fs::path collidersPath = path / (name + ".colliders.json");
+    const fs::path groomPath = path / (name + "-groom.json");
+    const fs::path clothPath = path / (name + "-cloth.json");
+    const fs::path defaultSimCloth = path / (name + "-cloth.glb");
+    require(!glbEntries.contains(name + "-cloth.glb") || fs::is_regular_file(clothPath),
+            defaultSimCloth.string() + ": Missing " + clothPath.filename().string() + " beside simulation cloth GLB");
+
+    std::vector<BodyCapsule> colliders;
+    if (fs::is_regular_file(collidersPath)) {
+        colliders = loadCharacterColliders(collidersPath, skeleton);
+    }
+    std::optional<Writer> outGroom;
+    if (fs::is_regular_file(groomPath)) {
+        auto cookedGroom = cookGroom(groomPath, name, skeleton, partInfos, colliders);
+        Writer w;
+        groom(w, cookedGroom);
+        outGroom = std::move(w);
+    }
+    std::optional<Writer> outCloth;
+    if (fs::is_regular_file(clothPath)) {
+        auto cookedCloth = cookCloth(clothPath, skeleton, partInfos, colliders);
+        Writer w;
+        cloth(w, cookedCloth);
+        outCloth = std::move(w);
+    }
+
     std::set<std::string> names;
-    fs::create_directories(folder / name);
+    std::vector<std::pair<fs::path, Writer>> pendingClips;
     for (const auto& pathToClip : clips) {
         try {
             auto id = pathToClip.stem().string();
@@ -226,39 +257,22 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
             auto data = importClip(source, skeleton);
             Writer output;
             clip(output, key, data);
-            save(file, output.bytes);
-            ++newClips;
+            pendingClips.emplace_back(std::move(file), std::move(output));
         } catch (const std::exception& error) {
             throw std::runtime_error(pathToClip.string() + ": " + error.what());
         }
     }
+
+    fs::create_directories(folder / name);
+    for (auto& [file, clipOut] : pendingClips) {
+        save(file, clipOut.bytes);
+        ++newClips;
+    }
     Writer output;
     rig(output, files);
     saveChanged(*this, folder / (name + ".rig"), output);
-
-    const fs::path collidersPath = path / (name + ".colliders.json");
-    const fs::path groomPath = path / (name + "-groom.json");
-    const fs::path clothPath = path / (name + "-cloth.json");
-    const fs::path defaultSimCloth = path / (name + "-cloth.glb");
-    require(!fs::is_regular_file(defaultSimCloth) || fs::is_regular_file(clothPath),
-            defaultSimCloth.string() + ": Missing " + clothPath.filename().string() + " beside simulation cloth GLB");
-
-    std::vector<BodyCapsule> colliders;
-    if (fs::is_regular_file(collidersPath)) {
-        colliders = loadCharacterColliders(collidersPath, skeleton);
-    }
-    if (fs::is_regular_file(groomPath)) {
-        auto cookedGroom = cookGroom(groomPath, name, skeleton, partInfos, colliders);
-        Writer outGroom;
-        groom(outGroom, cookedGroom);
-        saveChanged(*this, folder / (name + ".groom"), outGroom);
-    }
-    if (fs::is_regular_file(clothPath)) {
-        auto cookedCloth = cookCloth(clothPath, skeleton, partInfos, colliders);
-        Writer outCloth;
-        cloth(outCloth, cookedCloth);
-        saveChanged(*this, folder / (name + ".cloth"), outCloth);
-    }
+    if (outGroom) saveChanged(*this, folder / (name + ".groom"), *outGroom);
+    if (outCloth) saveChanged(*this, folder / (name + ".cloth"), *outCloth);
 
     std::cout << name << ": " << skeleton.size() << " joints, " << parts.size() << " meshes, "
               << clips.size() << " clips";

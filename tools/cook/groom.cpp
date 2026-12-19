@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -622,15 +623,15 @@ std::optional<std::string> groomFallbackPart(const fs::path& exportDir, const st
 }
 
 namespace {
-bool isHairCardMaterial(std::string_view matName, bool inMaskedMesh, std::string_view prefix) {
+bool isNonCardHairMaterial(std::string_view matName) {
+    return matName.starts_with("m.hair-brow") ||
+           matName.starts_with("m.hair-lash") ||
+           matName.starts_with("m.hair-tie");
+}
+
+bool isHairCardMaterial(std::string_view matName, std::string_view prefix) {
     if (prefix.empty() || !matName.starts_with(prefix)) return false;
-    if (prefix == "m.hair-") {
-        // Under the material contract (docs/art-export.md), m.hair-brow is short facial hair
-        // (brows/lashes) and opaque m.hair-tie is a cloth tie cord, not scalp hair cards.
-        if (matName == "m.hair-brow") return false;
-        if (!inMaskedMesh && matName == "m.hair-tie") return false;
-    }
-    return true;
+    return !isNonCardHairMaterial(matName);
 }
 
 std::string joinNames(const std::vector<std::string>& names) {
@@ -688,12 +689,20 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
     }
 
     // Resolve optional hair-card fallback mesh index.
+    // Empty strings for fallback_part or fallback_material_prefix are treated as null (L3).
     std::string prefix = "m.hair-";
     if (doc.contains("fallback_material_prefix") && !doc.at("fallback_material_prefix").is_null()) {
         require(doc.at("fallback_material_prefix").is_string(),
                 jsonCtx + ": fallback_material_prefix must be a string or null");
-        prefix = doc.at("fallback_material_prefix").get<std::string>();
+        const std::string configured = doc.at("fallback_material_prefix").get<std::string>();
+        if (!configured.empty()) prefix = configured;
     }
+    std::string partName;
+    if (doc.contains("fallback_part") && !doc.at("fallback_part").is_null()) {
+        require(doc.at("fallback_part").is_string(), jsonCtx + ": fallback_part must be a string or null");
+        partName = doc.at("fallback_part").get<std::string>();
+    }
+
     const CharacterPartInfo* assembledPart = nullptr;
     for (const auto& p : parts) {
         if (p.isAssembled) {
@@ -706,7 +715,7 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
         const auto& mats = picksMasked ? p.maskedMaterialNames : p.solidMaterialNames;
         std::vector<std::string> otherMats;
         for (const auto& m : mats) {
-            if (!isHairCardMaterial(m, picksMasked, prefix)) otherMats.push_back(m);
+            if (!isHairCardMaterial(m, prefix)) otherMats.push_back(m);
         }
         if (!otherMats.empty()) {
             require(false,
@@ -718,61 +727,114 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
     };
 
     uint32_t fallbackMeshIndex = UINT32_MAX;
-    if (doc.contains("fallback_part") && !doc.at("fallback_part").is_null()) {
-        require(doc.at("fallback_part").is_string(), jsonCtx + ": fallback_part must be a string or null");
-        const std::string partName = doc.at("fallback_part").get<std::string>();
-        if (!partName.empty()) {
-            const CharacterPartInfo* fallbackPart = nullptr;
-            for (const auto& p : parts) {
-                if (p.filename == partName) {
-                    fallbackPart = &p;
-                    break;
-                }
+    if (!partName.empty()) {
+        const fs::path fbRel(partName);
+        require(!fbRel.has_root_path() && fbRel.filename().string() == partName &&
+                partName != "." && partName != "..",
+                jsonCtx + ": fallback_part '" + partName +
+                "' must be a plain filename in the export folder, not a path with folders");
+        require(partName != "skeleton.glb",
+                jsonCtx + ": fallback_part 'skeleton.glb' cannot name the skeleton file "
+                "(skeleton.glb has no drawable mesh)");
+        const auto excluded = simExcludedGlbs(exportDir, characterName);
+        require(!excluded.contains(partName),
+                jsonCtx + ": fallback_part '" + partName +
+                "' is a simulation input and cannot be used as a drawable hair-card fallback");
+        bool existsExact = false;
+        for (const auto& entry : fs::directory_iterator(exportDir)) {
+            if (entry.is_regular_file() && entry.path().filename().string() == partName) {
+                existsExact = true;
+                break;
             }
-            require(fallbackPart != nullptr,
-                    jsonCtx + ": fallback_part '" + partName + "' not found among character meshes");
-            const bool picksMasked = fallbackPart->maskedMeshIndex != UINT32_MAX;
-            fallbackMeshIndex = picksMasked ? fallbackPart->maskedMeshIndex : fallbackPart->solidMeshIndex;
-            require(fallbackMeshIndex != UINT32_MAX,
-                    jsonCtx + ": fallback_part '" + partName + "' has no drawable mesh");
+        }
+        require(existsExact,
+                jsonCtx + ": fallback_part '" + partName +
+                "' is missing from the export folder (filenames must match case exactly)");
 
-            if (assembledPart && assembledPart != fallbackPart && !prefix.empty()) {
-                std::vector<std::string> dupMats;
+        const CharacterPartInfo* fallbackPart = nullptr;
+        for (const auto& p : parts) {
+            if (p.filename == partName) {
+                fallbackPart = &p;
+                break;
+            }
+        }
+        require(fallbackPart != nullptr,
+                jsonCtx + ": fallback_part '" + partName + "' is not a drawable .glb character mesh");
+
+        const bool hasMaskedHair = std::ranges::any_of(fallbackPart->maskedMaterialNames, [&](const std::string& m) {
+            return isHairCardMaterial(m, prefix);
+        });
+        const bool hasSolidHair = std::ranges::any_of(fallbackPart->solidMaterialNames, [&](const std::string& m) {
+            return isHairCardMaterial(m, prefix);
+        });
+        const bool picksMasked = (hasMaskedHair || hasSolidHair)
+            ? hasMaskedHair
+            : (fallbackPart->maskedMeshIndex != UINT32_MAX);
+        fallbackMeshIndex = picksMasked ? fallbackPart->maskedMeshIndex : fallbackPart->solidMeshIndex;
+        require(fallbackMeshIndex != UINT32_MAX,
+                jsonCtx + ": fallback_part '" + partName + "' has no drawable mesh");
+
+        if (assembledPart) {
+            if (assembledPart != fallbackPart) {
+                std::vector<std::string> dupCards;
                 for (const auto& m : assembledPart->maskedMaterialNames) {
-                    if (isHairCardMaterial(m, true, prefix)) dupMats.push_back(m);
+                    if (isHairCardMaterial(m, prefix)) dupCards.push_back(m);
                 }
                 for (const auto& m : assembledPart->solidMaterialNames) {
-                    if (isHairCardMaterial(m, false, prefix)) dupMats.push_back(m);
+                    if (isHairCardMaterial(m, prefix)) dupCards.push_back(m);
                 }
-                if (!dupMats.empty()) {
+                if (!dupCards.empty()) {
                     require(false,
                             jsonCtx + ": " + assembledPart->filename + " holds hair-card material(s) (" +
-                            joinNames(dupMats) + ") matching '" + prefix + "' while fallback_part '" +
+                            joinNames(dupCards) + ") matching '" + prefix + "' while fallback_part '" +
                             fallbackPart->filename + "' is also loaded; the hair cards would be drawn twice "
                             "(remove hair cards from " + assembledPart->filename + " or omit fallback_part)");
                 }
+
+                // M2: refuse any m.hair-* material duplicated across assembled file and fallback_part
+                // (cards, tie cord, brows/lashes alike).
+                auto collectHairMats = [](const CharacterPartInfo& p) {
+                    std::set<std::string> out;
+                    for (const auto& m : p.maskedMaterialNames) if (m.starts_with("m.hair-")) out.insert(m);
+                    for (const auto& m : p.solidMaterialNames)  if (m.starts_with("m.hair-")) out.insert(m);
+                    return out;
+                };
+                const auto assembledHair = collectHairMats(*assembledPart);
+                const auto fallbackHair = collectHairMats(*fallbackPart);
+                std::vector<std::string> sharedHair;
+                for (const auto& m : assembledHair) {
+                    if (fallbackHair.contains(m)) sharedHair.push_back(m);
+                }
+                if (!sharedHair.empty()) {
+                    require(false,
+                            jsonCtx + ": material(s) (" + joinNames(sharedHair) + ") appear in both " +
+                            assembledPart->filename + " and fallback_part '" + fallbackPart->filename +
+                            "'; duplicate geometry would be drawn twice (remove the duplicate from one file)");
+                }
             }
-            if (assembledPart && assembledPart == fallbackPart) {
-                requireExclusiveHairMesh(*fallbackPart, picksMasked);
-            }
+            // M2: require exclusive hair-card mesh on both the fallback part and assembled-as-fallback.
+            requireExclusiveHairMesh(*fallbackPart, picksMasked);
         }
-    } else if (!prefix.empty()) {
+    } else {
         for (const auto& p : parts) {
             const bool hasMaskedHair = std::ranges::any_of(p.maskedMaterialNames, [&](const std::string& m) {
-                return isHairCardMaterial(m, true, prefix);
+                return isHairCardMaterial(m, prefix);
             });
             const bool hasSolidHair = std::ranges::any_of(p.solidMaterialNames, [&](const std::string& m) {
-                return isHairCardMaterial(m, false, prefix);
+                return isHairCardMaterial(m, prefix);
             });
             if (!hasMaskedHair && !hasSolidHair) continue;
 
-            const bool picksMasked = p.maskedMeshIndex != UINT32_MAX;
+            const bool picksMasked = hasMaskedHair;
             fallbackMeshIndex = picksMasked ? p.maskedMeshIndex : p.solidMeshIndex;
             if (p.isAssembled) {
                 requireExclusiveHairMesh(p, picksMasked);
             }
             break;
         }
+    }
+    if (fallbackMeshIndex == UINT32_MAX) {
+        std::cout << characterName << ": no hair-card fallback mesh recorded\n";
     }
 
     const glm::vec3 bindGravity = doc.contains("bind_gravity")

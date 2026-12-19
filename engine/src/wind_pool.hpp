@@ -69,7 +69,11 @@ struct WindPool {
 
     // Ease the wind focus smoothly toward target so a camera-mode switch (e.g. F2
     // jumping ~3.5 m from feet to eye) never pops fade-band trees in a single frame,
-    // while keeping pace with fast flight (up to 14 m/s).
+    // while keeping pace with fast flight (up to 14 m/s). Snap immediately across
+    // long cuts (> 10 m, e.g. returning from far flight or teleporting) so trees
+    // near the new view begin swaying on the first frame after the cut.
+    static constexpr float focusSnapDistance = 10.f;
+
     glm::vec3 stepFocus(glm::vec3 target, float dt) {
         if (!focusInitialized || dt <= 0.f || !std::isfinite(dt)) {
             focusCurrent = target;
@@ -80,6 +84,10 @@ struct WindPool {
         const glm::vec3 delta = target - focusCurrent;
         const float dist = glm::length(delta);
         if (dist <= 1e-5f) return focusCurrent;
+        if (!(dist <= focusSnapDistance)) {
+            focusCurrent = target;
+            return focusCurrent;
+        }
         const float frac = 1.f - std::exp(-2.5f * stepDt);
         const float move = std::min(dist * frac, 14.f * stepDt);
         focusCurrent += delta * (move / dist);
@@ -98,9 +106,9 @@ struct WindPool {
     }
 
     // Updates slot assignments around focus without mutating scene.objects.
-    // Pass dt > 0 to ease the focus smoothly across sudden focus jumps (e.g. F2).
+    // Pass dt > 0 to ease the focus smoothly across sudden focus jumps (e.g. F2), or 0 to snap.
     // Returns true when placementsCpu changed and should be uploaded to the GPU.
-    bool update(const Scene& scene, glm::vec3 targetFocus, float dt = 0.f) {
+    bool update(const Scene& scene, glm::vec3 targetFocus, float dt) {
         if (slots.empty()) return false;
         const glm::vec3 focus = stepFocus(targetFocus, dt);
         std::fill(slotActive.begin(), slotActive.end(), 0u);
@@ -210,7 +218,6 @@ struct WindPool {
                 placementsCpu[si].anchorFade.w = 0.f;
                 placementsCpu[si].layout.w = slot.prevBase;
                 slotActive[si] = 1u;
-                slot.fadeStep = slot.lastFade;
                 slot.lastFade = 0.f;
                 anyWrite = true;
             } else {
@@ -249,18 +256,12 @@ struct WindPool {
                 }
             }
             if (chosen < 0) {
-                // Rapid focus jump: steal a leaving/settling slot first, else a strictly farther owner.
-                float bestScore = -1.f;
+                // No free slot (long focus snap, or template full in ordinary flight): reclaim a leaving/settling slot immediately.
                 for (uint32_t s = tmpl.firstSlot; s < tmpl.firstSlot + tmpl.slotCount; ++s) {
                     const int32_t owner = slots[s].candidate;
-                    if (owner < 0) continue;
-                    const bool leaving = desiredFade[static_cast<size_t>(owner)] <= 0.f;
-                    const float dOwner = candDist[static_cast<size_t>(owner)];
-                    if (!leaving && dOwner <= candDist[ci] + 0.5f) continue;
-                    const float score = (leaving ? 1e6f : 0.f) + dOwner;
-                    if (score > bestScore) {
-                        bestScore = score;
+                    if (owner >= 0 && desiredFade[static_cast<size_t>(owner)] <= 0.f) {
                         chosen = static_cast<int32_t>(s);
+                        break;
                     }
                 }
                 if (chosen >= 0) {

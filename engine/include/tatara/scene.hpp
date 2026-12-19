@@ -85,7 +85,12 @@ struct Object {
     glm::mat4 transform{1};
     glm::mat4 previous = transform;
     // Engine-assigned tag tying a loaded placement to its dynamic wind candidate
-    // across list reorders and erasures; UINT32_MAX for non-wind placements.
+    // across list reorders and erasures without writing out of bounds or touching
+    // other objects' meshes. Limits: erasing a tree object removes only that mesh
+    // part (wood and needles can be separate objects, and any load-split static
+    // trunk object remains behind), a tree added after World::load never sways,
+    // and a copied tree shares the original's slot and distance rather than
+    // tracking its own. UINT32_MAX for non-wind objects.
     uint32_t windTag = UINT32_MAX;
 };
 

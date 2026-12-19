@@ -19,7 +19,9 @@ struct CharacterPartInfo {
     uint32_t solidMeshIndex = UINT32_MAX;
     uint32_t maskedMeshIndex = UINT32_MAX;
     uint32_t clearMeshIndex = UINT32_MAX;
-    std::vector<std::string> materialNames;
+    uint32_t solidVertexCount = 0u;
+    uint32_t maskedVertexCount = 0u;
+    uint32_t clearVertexCount = 0u;
     std::vector<std::string> solidMaterialNames;
     std::vector<std::string> maskedMaterialNames;
 };

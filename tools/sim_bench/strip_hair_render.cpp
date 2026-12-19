@@ -2554,6 +2554,7 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
     //     and margin-poison invariance on hair targets (still + right/bottom edge turn).
     uint64_t shadowsOffDomDiffPx = 0u, hairPoisonNanDiffPx = 0u, hairPoisonMagDiffPx = 0u;
     uint64_t hairPoisonEdgeNanDiffPx = 0u, hairPoisonEdgeMagDiffPx = 0u;
+    uint32_t edgeLastColCovered = 0u, edgeLastRowCovered = 0u;
     double shadowsOffDomMs = 0.0;
     glm::uvec2 singleAllocExt{};
     uint32_t singleAllocCount = 0u;
@@ -2690,11 +2691,15 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
                                      std::to_string(hairPoisonMagDiffPx));
         }
 
-        // Edge-crossing turning view at scale 0.75 (active corner 480x270 inside 640x360):
-        // sweeps the hair across both the right and bottom active-corner edges so covered strands
-        // sit directly against the poisoned margin during non-zero camera motion.
+        // Edge-crossing out-and-back turn ending at scale 0.75 (active corner 480x270 inside 640x360):
+        // sweeps hair out past the right/bottom edges (12 frames) then back in (8 frames) with a
+        // 0.9 -> 0.75 scale drop on the last two frames so both current-frame and previous-frame
+        // hair targets (history, tags, indirect tiles, and scale-down shrink) sit directly against
+        // the poisoned right/bottom margin. Reads past the left and top edges are not covered here
+        // because single-allocation images have no margin on those sides (the history sampler wraps).
         glm::uvec4 edgeTurnCrop{};
-        auto renderEdgeTurnPoison = [&](MarginPoison pm, std::vector<uint8_t>& outRgba, glm::uvec4& outCrop) {
+        auto renderEdgeTurnPoison = [&](MarginPoison pm, std::vector<uint8_t>& outRgba, glm::uvec4& outCrop,
+                                        uint32_t* outLastCol, uint32_t* outLastRow) {
             Scene scE = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
             Options optE = makeCaptureOptions(640u, 360u);
             optE.renderScale.automatic = false;
@@ -2709,9 +2714,11 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
             cfgE.activeStrandCount = 10000u;
             cfgE.domSize = 256u;
             rE.setHairConfig(cfgE);
-            constexpr uint32_t kTurnFrames = 12u;
+            constexpr uint32_t kTurnFrames = 20u;
             for (uint32_t f = 0; f < kTurnFrames; ++f) {
-                const float t = static_cast<float>(f) / static_cast<float>(kTurnFrames - 1u);
+                const float t = f < 12u ? static_cast<float>(f) / 11.0f
+                                        : 1.0f - static_cast<float>(f - 11u) / 11.0f;
+                rE.setScaleMode(false, f < 18u ? 0.9f : 0.75f);
                 Camera turnCam;
                 turnCam.eye = {0.0f, kHeadBindY, 0.85f};
                 turnCam.verticalFov = 42.0f;
@@ -2723,14 +2730,16 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
             if (rE.countNonFiniteHdr() != 0u || eNf.rawPixels != 0u || eNf.historyPixels != 0u) {
                 throw std::runtime_error("Hair edge-turn margin-poison check produced non-finite HDR/hair pixels");
             }
+            if (outLastCol) *outLastCol = eNf.rawLastColCovered;
+            if (outLastRow) *outLastRow = eNf.rawLastRowCovered;
             outCrop = rE.hairRenderer()->lastCropRect();
             rE.copyCapturedRgba(outRgba);
         };
         std::vector<uint8_t> edgeClean, edgeNan, edgeMag;
         glm::uvec4 edgeCropNan{}, edgeCropMag{};
-        renderEdgeTurnPoison(MarginPoison::none, edgeClean, edgeTurnCrop);
-        renderEdgeTurnPoison(MarginPoison::nan, edgeNan, edgeCropNan);
-        renderEdgeTurnPoison(MarginPoison::magenta, edgeMag, edgeCropMag);
+        renderEdgeTurnPoison(MarginPoison::none, edgeClean, edgeTurnCrop, &edgeLastColCovered, &edgeLastRowCovered);
+        renderEdgeTurnPoison(MarginPoison::nan, edgeNan, edgeCropNan, nullptr, nullptr);
+        renderEdgeTurnPoison(MarginPoison::magenta, edgeMag, edgeCropMag, nullptr, nullptr);
         for (size_t i = 0; i < edgeClean.size(); i += 4u) {
             if (edgeClean[i] != edgeNan[i] || edgeClean[i + 1] != edgeNan[i + 1] || edgeClean[i + 2] != edgeNan[i + 2])
                 ++hairPoisonEdgeNanDiffPx;
@@ -2739,13 +2748,19 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         }
         std::cout << "Hair margin-poison edge-turn invariance (0.75x, crop="
                   << edgeTurnCrop.x << "," << edgeTurnCrop.y << "+" << edgeTurnCrop.z << "x" << edgeTurnCrop.w
+                  << ", lastColCovered=" << edgeLastColCovered << ", lastRowCovered=" << edgeLastRowCovered
                   << "): nanDiffPx=" << hairPoisonEdgeNanDiffPx
                   << ", magentaDiffPx=" << hairPoisonEdgeMagDiffPx << "\n";
         if (edgeTurnCrop.x + edgeTurnCrop.z != 480u || edgeTurnCrop.y + edgeTurnCrop.w != 270u ||
+            edgeCropNan != edgeTurnCrop || edgeCropMag != edgeTurnCrop ||
+            edgeLastColCovered == 0u || edgeLastRowCovered == 0u ||
             hairPoisonEdgeNanDiffPx != 0u || hairPoisonEdgeMagDiffPx != 0u) {
             throw std::runtime_error("Hair edge-turn margin-poison check failed: crop=" +
                                      std::to_string(edgeTurnCrop.x) + "," + std::to_string(edgeTurnCrop.y) + "+" +
                                      std::to_string(edgeTurnCrop.z) + "x" + std::to_string(edgeTurnCrop.w) +
+                                     ", cropsMatch=" + std::to_string(edgeCropNan == edgeTurnCrop && edgeCropMag == edgeTurnCrop) +
+                                     ", lastColCovered=" + std::to_string(edgeLastColCovered) +
+                                     ", lastRowCovered=" + std::to_string(edgeLastRowCovered) +
                                      ", nanDiffPx=" + std::to_string(hairPoisonEdgeNanDiffPx) +
                                      ", magentaDiffPx=" + std::to_string(hairPoisonEdgeMagDiffPx));
         }
@@ -2943,6 +2958,8 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         {"hair_poison_magenta_diff_px", hairPoisonMagDiffPx},
         {"hair_poison_edge_nan_diff_px", hairPoisonEdgeNanDiffPx},
         {"hair_poison_edge_magenta_diff_px", hairPoisonEdgeMagDiffPx},
+        {"hair_poison_edge_last_col_covered", edgeLastColCovered},
+        {"hair_poison_edge_last_row_covered", edgeLastRowCovered},
         {"lamp_after_hidden_diff_px", lampAfterHiddenDiffPx},
         {"hidden_lamp_diff_px", hiddenLampDiffPx},
         {"lamp_visible_luma", lampVisibleLuma},

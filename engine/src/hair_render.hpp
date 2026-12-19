@@ -237,6 +237,8 @@ public:
         uint32_t rawPixels{};
         uint32_t historyPixels{};
         uint32_t indirectTilePixels{};
+        uint32_t rawLastColCovered{};
+        uint32_t rawLastRowCovered{};
     };
     TargetNonFiniteCounts countNonFiniteTargets();
     void poisonHistoryTargets();

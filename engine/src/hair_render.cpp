@@ -630,11 +630,13 @@ struct HairRenderer::Impl {
                 throw std::runtime_error(std::string("HairRenderer requires 4x MSAA support on ") + label);
             }
         };
+        const VkImageUsageFlags marginDst =
+            allowMarginPoison ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0u;
         require4xFormat(VK_FORMAT_R32_UINT,
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst,
                         "VK_FORMAT_R32_UINT");
         require4xFormat(VK_FORMAT_D32_SFLOAT,
-                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst,
                         "VK_FORMAT_D32_SFLOAT");
 
         renderPosBuf[0] = &sim.renderPositions();
@@ -937,7 +939,8 @@ struct HairRenderer::Impl {
         const VkExtent2D prevCropExt{prevCrop.z, prevCrop.w};
         const VkExtent2D prevTileExt{(prevCrop.z + 7u) / 8u, (prevCrop.w + 7u) / 8u};
 
-        VkDeviceSize needR16 = VkDeviceSize(optDepth.extent.width) * optDepth.extent.height * 2u;
+        VkDeviceSize needR16 = frameActive
+            ? VkDeviceSize(optDepth.extent.width) * optDepth.extent.height * 2u : VkDeviceSize{0u};
         VkDeviceSize needRGBA16 = std::max({
             marginNeed(currCropExt, hairRaw.extent, 8u),
             marginNeed(currCropExt, hairMotion.extent, 8u),
@@ -995,10 +998,10 @@ struct HairRenderer::Impl {
             }
         };
 
-        // Poison the full optDepth image before Hair OptDepth clears only currCropRect, so every
-        // texel outside currCropRect (all 4 crop borders plus render-scale margin) stays poisoned.
-        poisonOne(optDepth, {0u, 0u}, poisonR16F.handle, false);
         if (frameActive) {
+            // Poison the full optDepth image before Hair OptDepth clears only currCropRect, so every
+            // texel outside currCropRect (all 4 crop borders plus render-scale margin) stays poisoned.
+            poisonOne(optDepth, {0u, 0u}, poisonR16F.handle, false);
             poisonOne(hairRaw, currCropExt, poisonRGBA16F.handle, false);
             poisonOne(hairMotion, currCropExt, poisonRGBA16F.handle, false);
             poisonOne(indirectTile[currH], currTileExt, poisonRGBA16F.handle, false);
@@ -1823,7 +1826,7 @@ HairRenderer::TargetNonFiniteCounts HairRenderer::countNonFiniteTargets() {
     TargetNonFiniteCounts out{};
     const uint32_t currH = d.histSlot;
 
-    auto countImage = [&](HairImage& img, VkExtent2D roi) -> uint32_t {
+    auto countImage = [&](HairImage& img, VkExtent2D roi, uint32_t* lastCol = nullptr, uint32_t* lastRow = nullptr) -> uint32_t {
         if (!img.image || img.layout == VK_IMAGE_LAYOUT_UNDEFINED || roi.width == 0u || roi.height == 0u) return 0u;
         const uint32_t w = std::min(roi.width, img.extent.width);
         const uint32_t h = std::min(roi.height, img.extent.height);
@@ -1853,12 +1856,17 @@ HairRenderer::TargetNonFiniteCounts HairRenderer::countNonFiniteTargets() {
 
         const auto* px = static_cast<const uint16_t*>(rb.read());
         uint32_t bad = 0u;
-        const size_t n = size_t(w) * h;
-        for (size_t i = 0; i < n; ++i) {
-            const uint16_t r = px[i * 4 + 0], g = px[i * 4 + 1], b = px[i * 4 + 2], a = px[i * 4 + 3];
-            if ((r & 0x7c00u) == 0x7c00u || (g & 0x7c00u) == 0x7c00u ||
-                (b & 0x7c00u) == 0x7c00u || (a & 0x7c00u) == 0x7c00u) {
-                ++bad;
+        for (uint32_t y = 0u; y < h; ++y) {
+            for (uint32_t x = 0u; x < w; ++x) {
+                const size_t i = size_t(y) * w + x;
+                const uint16_t r = px[i * 4 + 0], g = px[i * 4 + 1], b = px[i * 4 + 2], a = px[i * 4 + 3];
+                if ((r & 0x7c00u) == 0x7c00u || (g & 0x7c00u) == 0x7c00u ||
+                    (b & 0x7c00u) == 0x7c00u || (a & 0x7c00u) == 0x7c00u) {
+                    ++bad;
+                } else if (lastCol && (a & 0x7fffu) != 0u) {
+                    if (x + 1u == w) ++(*lastCol);
+                    if (y + 1u == h) ++(*lastRow);
+                }
             }
         }
         return bad;
@@ -1866,7 +1874,7 @@ HairRenderer::TargetNonFiniteCounts HairRenderer::countNonFiniteTargets() {
 
     const VkExtent2D cropExt{d.currCropRect.z, d.currCropRect.w};
     const VkExtent2D tileExt{(cropExt.width + 7u) / 8u, (cropExt.height + 7u) / 8u};
-    out.rawPixels = countImage(d.hairRaw, cropExt);
+    out.rawPixels = countImage(d.hairRaw, cropExt, &out.rawLastColCovered, &out.rawLastRowCovered);
     out.historyPixels = countImage(d.hairHistory[currH], cropExt);
     out.indirectTilePixels = countImage(d.indirectTile[currH], tileExt);
     return out;

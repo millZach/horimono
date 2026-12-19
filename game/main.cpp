@@ -24,7 +24,7 @@ int main(int argc, char** argv) try {
     std::string scene;
     std::optional<float> lightAzimuthDeg, subjectYawDeg;
     std::optional<glm::vec3> subjectPosition;
-    bool requestedScale = false, timeSet = false, framesSet = false, strandHair = false, testHairSync = false;
+    bool requestedScale = false, timeSet = false, framesSet = false, stepHzSet = false, strandHair = false, testHairSync = false;
     float testHairSyncHz = 0.f;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
@@ -130,6 +130,7 @@ int main(int argc, char** argv) try {
                                             parseView(text.substr(sep + 1))});
         } else if (arg == "--step-hz") {
             options.stepHz = number(value(), 1.f, 10000.f);
+            stepHzSet = true;
         } else if (arg == "--frame-budget") {
             requestedScale = true;
             options.renderScale.budgetMs = number(value(), std::numeric_limits<float>::min(),
@@ -158,9 +159,23 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--selftest window and --selftest hair-sync are mutually exclusive");
     if (testHairSyncHz > 0.f && !testHairSync)
         throw std::runtime_error("--sync-hz needs --selftest hair-sync");
-    if (testHairSync &&
-        (!options.timings.empty() || options.warmup || !options.scaleSwitches.empty() || !options.viewSwitches.empty()))
-        throw std::runtime_error("--timings, --warmup, --switch-scale and --switch-view are not supported with --selftest hair-sync");
+    if (testHairSync) {
+        std::string ignored;
+        auto reject = [&](std::string_view name) {
+            if (!ignored.empty()) ignored += ", ";
+            ignored += name;
+        };
+        if (!options.timings.empty()) reject("--timings");
+        if (options.warmup) reject("--warmup");
+        if (!options.scaleSwitches.empty()) reject("--switch-scale");
+        if (!options.viewSwitches.empty()) reject("--switch-view");
+        if (!script.empty()) reject("--script");
+        if (framesSet) reject("--frames");
+        if (stepHzSet) reject("--step-hz");
+        if (!options.captureSequence.empty()) reject("--capture-sequence");
+        if (!ignored.empty())
+            throw std::runtime_error(ignored + " cannot be used with --selftest hair-sync");
+    }
     if (!headless && !testHairSync &&
         (!options.timings.empty() || options.warmup || options.referenceShadowSamples ||
          options.poisonFrame || options.poisonMargin != tatara::MarginPoison::none ||

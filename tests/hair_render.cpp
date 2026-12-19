@@ -1,18 +1,106 @@
 #include "hair_render.hpp"
+#include "cooked.hpp"
+#include <tatara/assets.hpp>
 #include <tatara/camera.hpp>
+#include <tatara/sim.hpp>
 #include <doctest/doctest.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace tatara;
+namespace fs = std::filesystem;
+
+namespace {
+struct HairTestTempDir {
+    fs::path path;
+    explicit HairTestTempDir(const std::string& name) : path(fs::current_path() / ("hair_render_tmp_" + name)) {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path);
+    }
+    ~HairTestTempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+std::string quoteShellArg(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\\\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
+}
+
+int runSubprocess(const std::vector<std::string>& args, const fs::path& workDir, std::string& errOut) {
+    const fs::path outPath = workDir / "stdout.txt";
+    const fs::path errPath = workDir / "stderr.txt";
+    std::string cmd;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i) cmd += ' ';
+        cmd += quoteShellArg(args[i]);
+    }
+    cmd += " > " + quoteShellArg(outPath.string()) + " 2> " + quoteShellArg(errPath.string());
+#ifdef _WIN32
+    cmd = "\"" + cmd + "\"";
+#endif
+    const int rc = std::system(cmd.c_str());
+    std::ifstream ef(errPath, std::ios::binary);
+    std::ostringstream ss;
+    if (ef) ss << ef.rdbuf();
+    errOut = ss.str();
+    return rc;
+}
+
+fs::path findRepoRootForHairTest() {
+    fs::path p = fs::path(__FILE__).parent_path().parent_path();
+    if (fs::is_regular_file(p / "tools" / "make_sim_sources.py")) return p;
+    fs::path cur = fs::current_path();
+    for (int i = 0; i < 6; ++i) {
+        if (fs::is_regular_file(cur / "tools" / "make_sim_sources.py")) return cur;
+        if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+        cur = cur.parent_path();
+    }
+    throw std::runtime_error("Cannot locate tools/make_sim_sources.py");
+}
+
+fs::path findCookerForHairTest() {
+#ifdef _WIN32
+    const char* exe = "tatara-cook.exe";
+#else
+    const char* exe = "tatara-cook";
+#endif
+    const fs::path p = fs::current_path() / exe;
+    REQUIRE(fs::is_regular_file(p));
+    return p;
+}
+
+std::string pythonCmdForHairTest() {
+#ifdef _WIN32
+    return "python";
+#else
+    return "python3";
+#endif
+}
+} // namespace
 
 // Unit tests for CPU policy helpers and CPU reference formulas in engine/src/hair_render.cpp.
-// Note: resolveHairCoverage / hairDomBinIndex / hairDomStrandOpticalDepth / hairDomTransmittance
-// are C++ reference implementations of the ADR 0014 math; live HLSL shader behavior is checked via
-// GPU readback tests in tools/sim_bench/strip_hair_render.cpp.
+// Note: resolveHairCoverage / hairDomBinIndex / hairDomStrandOpticalDepth /
+// hairDomSegmentStepOpticalDepth / hairDomTransmittance are C++ reference implementations
+// of the ADR 0014 / HLSL formulas, not the compiled shaders themselves. Live GPU checks in
+// tools/sim_bench/strip_hair_render.cpp validate layouts, non-finite recovery, crop bounds,
+// temporal age across scale steps, and odd-column wisp indirect hits, not numeric parity
+// against these C++ copies.
 
 TEST_CASE("hair_render: coverage weighting reference prevents thin bright wisp 40x over-weighting") {
     // ADR 0014 / C6: an 80 um wisp at 4.0 m covers 0.024 px in front of a dense dark lock (tau = 4.0).
@@ -112,6 +200,22 @@ TEST_CASE("hair_render: DOM interval choice and unbiased post-log weighting") {
     // Hero wisps stay at unit weight 1.0 regardless of dense strand stride.
     CHECK(wispTau == doctest::Approx(-std::log(1.0f - alphaOne)).epsilon(1e-5));
     CHECK(hairDomStrandOpticalDepth(std::numeric_limits<float>::quiet_NaN(), 8u, false) == 0.0f);
+
+    // Current hair_dom.hlsl half-open midpoint arc-length weighting reference:
+    // total integrated optical depth across a segment's projected footprint (steps * tauStep * texelArea)
+    // stays close across DOM 512 (texel 1.25 mm) vs DOM 256 (texel 2.50 mm) without double-counting joints.
+    const float diamM = 90e-6f;
+    const float segWorldM = 0.015f;
+    const float texel512 = 0.00125f;
+    const float texel256 = 0.00250f;
+    uint32_t steps512 = 0u, steps256 = 0u;
+    const float tauStep512 = hairDomSegmentStepOpticalDepth(diamM, segWorldM / texel512, texel512, 8u, false, &steps512);
+    const float tauStep256 = hairDomSegmentStepOpticalDepth(diamM, segWorldM / texel256, texel256, 8u, false, &steps256);
+    CHECK(steps512 == 12u);
+    CHECK(steps256 == 6u);
+    const float integrated512 = static_cast<float>(steps512) * tauStep512 * (texel512 * texel512);
+    const float integrated256 = static_cast<float>(steps256) * tauStep256 * (texel256 * texel256);
+    CHECK(integrated256 == doctest::Approx(integrated512).epsilon(0.05));
 
     // Piecewise-linear continuous transmittance across bin boundaries.
     const std::array<float, 4> bins{0.2f, 0.4f, 0.8f, 1.6f};
@@ -243,21 +347,57 @@ TEST_CASE("hair_render: DOM radius quantization steps cleanly with shrink hyster
     CHECK(std::isfinite(quantizeHairDomRadius(std::numeric_limits<float>::quiet_NaN(), r2)));
 }
 
-TEST_CASE("hair_render: stratified strand prefix preserves region mix across LOD counts") {
-    // Verify that when dense strands are interleaved across regions (as required by ADR 0014),
-    // any active prefix resolved by resolveHairLod preserves every region's share within 1%.
-    constexpr uint32_t kTotal = 50000u;
-    constexpr uint32_t kRegions = 5u;
-    std::vector<uint32_t> regionOf(kTotal);
-    for (uint32_t i = 0; i < kTotal; ++i) regionOf[i] = i % kRegions;
+TEST_CASE("hair_render: resolveHairLod prefix preserves cooked groom region mix across LOD counts") {
+    // Run resolveHairLod against a real cooked groom produced by tatara-cook so this test
+    // exercises the actual cooker stratification order rather than synthetic modulo indices.
+    HairTestTempDir tmp("prefix_lod");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+    const fs::path genScript = findRepoRootForHairTest() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCookerForHairTest();
 
-    for (uint32_t target : {35000u, 20000u, 10000u}) {
-        const auto lod = resolveHairLod({kTotal, target, 256u, 8u});
-        std::array<uint32_t, kRegions> counts{};
-        for (uint32_t i = 0; i < lod.activeStrands; ++i) ++counts[regionOf[i]];
-        const double expected = static_cast<double>(lod.activeStrands) / static_cast<double>(kRegions);
-        for (uint32_t c : counts) {
-            CHECK(std::abs(static_cast<double>(c) - expected) <= 1.0);
+    std::string errText;
+    const int genRc = runSubprocess({pythonCmdForHairTest(), genScript.string(), "--out", srcDir.string(),
+                                     "--guides", "300", "--guide-points", "16", "--strands", "10000",
+                                     "--strand-points", "16", "--cloth-preset", "small"}, tmp.path, errText);
+    INFO(errText);
+    REQUIRE(genRc == 0);
+
+    const int cookRc = runSubprocess({cooker.string(), srcDir.string(), outDir.string()}, tmp.path, errText);
+    INFO(errText);
+    REQUIRE(cookRc == 0);
+
+    const fs::path groomPath = outDir / "simtest.groom";
+    REQUIRE(fs::is_regular_file(groomPath));
+
+    GroomAsset g;
+    {
+        cooked::Reader r(groomPath);
+        cooked::groom(r, g);
+        r.finish();
+    }
+    const uint32_t total = static_cast<uint32_t>(g.strands.size());
+    REQUIRE(total == 10000u);
+
+    const std::array<uint32_t, 3> regions{groomPinnedAtTie, groomBrushTail, groomHeroWisp};
+    std::array<double, 3> fullShares{};
+    for (size_t r = 0; r < regions.size(); ++r) {
+        size_t cnt = 0;
+        for (const auto& s : g.strands) if (s.flags == regions[r]) ++cnt;
+        fullShares[r] = static_cast<double>(cnt) / static_cast<double>(total);
+        CHECK(fullShares[r] > 0.10);
+    }
+
+    for (uint32_t target : {7000u, 4000u, 2000u}) {
+        const auto lod = resolveHairLod({total, target, 256u, 8u});
+        REQUIRE(lod.activeStrands == target);
+        for (size_t r = 0; r < regions.size(); ++r) {
+            size_t cnt = 0;
+            for (uint32_t i = 0; i < lod.activeStrands; ++i) {
+                if (g.strands[i].flags == regions[r]) ++cnt;
+            }
+            const double share = static_cast<double>(cnt) / static_cast<double>(lod.activeStrands);
+            CHECK(std::abs(share - fullShares[r]) < 0.01);
         }
     }
 }

@@ -33,7 +33,7 @@ public:
     Settings settings;
     FrameTime timing;
 private:
-    void resize(VkExtent2D size, VkFormat format, bool windowed);
+    void resize(VkExtent2D size, VkFormat format, bool windowed, bool hairComposite);
     void parameters(const Camera& camera, float dt);
     void surfaces(VkCommandBuffer cmd);
     void clearEyes(VkCommandBuffer cmd);
@@ -87,6 +87,8 @@ private:
     VkExtent2D previousRenderSize{};
     glm::vec2 previousJitterPx{0};
     uint32_t frameNumber{};
-    bool copying = false, windowed_ = false, graphHasHair_ = false;
+    bool copying = false, windowed_ = false, graphHasHair_ = false, graphHasHairComposite_ = false;
+    bool hasLastHairShadowBox_ = false;
+    glm::vec3 lastHairShadowLo_{0}, lastHairShadowHi_{0};
 };
 } // namespace tatara

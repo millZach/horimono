@@ -485,6 +485,7 @@ struct HairRenderer::Impl {
     VkExtent2D renderSize{};
     VkExtent2D prevRenderSize{};
     VkExtent2D cropAlloc{};
+    uint32_t smallCropFrames = 0u;
     HairImage optDepth;
     HairImage msaaId;
     HairImage msaaDepth;
@@ -501,6 +502,9 @@ struct HairRenderer::Impl {
     float quantizedDomRadius = 0.0f;
     float lastDomTexelSizeM = 0.001f;
     bool forceResetHistory = true;
+    bool hasLastDrawnWorldBox = false;
+    glm::vec3 lastDrawnWorldMin{};
+    glm::vec3 lastDrawnWorldMax{};
     uint32_t activeRenderSlot = 0u;
     HairParamsGpu activeParams{};
     HairLodResolved activeLod{};
@@ -556,7 +560,7 @@ struct HairRenderer::Impl {
     Impl(Gpu& g, Programs& p, HairSimGpu& s, bool cooked, glm::vec3 bMin, glm::vec3 bMax)
         : gpu(g), programs(p), sim(s), cookedShaders(cooked),
           restLocalMin(bMin), restLocalMax(bMax), liveLocalMin(bMin), liveLocalMax(bMax) {
-        // Verify 4x MSAA support on integer visibility ID and depth formats up front (Finding 17).
+        // Verify 4x MSAA support on integer visibility ID and depth formats up front.
         auto require4xFormat = [&](VkFormat fmt, VkImageUsageFlags usage, const char* label) {
             VkImageFormatProperties fp{};
             const VkResult res = vkGetPhysicalDeviceImageFormatProperties(
@@ -800,23 +804,46 @@ struct HairRenderer::Impl {
         // Predict conservative crop size from live strand+proxy bounds + motion slack so cropAlloc stays tight.
         const glm::vec3 padMin = liveLocalMin - glm::vec3(0.08f);
         const glm::vec3 padMax = liveLocalMax + glm::vec3(0.08f);
-        const glm::uvec4 pred = computeHairScreenCrop(fv.vp, sim.headTransform(), padMin, padMax,
+        const glm::mat4 predHead = sim.nextHeadTransform(cfg.displayAlpha);
+        const glm::uvec4 pred = computeHairScreenCrop(fv.vp, predHead, padMin, padMax,
                                                       renderSize.width, renderSize.height);
         auto roundBucket = [](uint32_t v, uint32_t limit) -> uint32_t {
             if (limit == 0u) return 64u;
             const uint32_t b = std::max(256u, ((v + 128u + 255u) & ~255u));
             return std::min(b, limit);
         };
-        const uint32_t wantW = pred.z > 0u ? roundBucket(pred.z, renderSize.width) : std::max(256u, cropAlloc.width);
-        const uint32_t wantH = pred.w > 0u ? roundBucket(pred.w, renderSize.height) : std::max(256u, cropAlloc.height);
+        const uint32_t wantW = pred.z > 0u ? roundBucket(pred.z, renderSize.width) : std::min(256u, std::max(1u, renderSize.width));
+        const uint32_t wantH = pred.w > 0u ? roundBucket(pred.w, renderSize.height) : std::min(256u, std::max(1u, renderSize.height));
         const VkExtent2D targetAlloc{std::min(wantW, std::max(1u, renderSize.width)),
                                      std::min(wantH, std::max(1u, renderSize.height))};
 
-        const bool allocChanged = !msaaId.image || sizeChanged ||
-                                  targetAlloc.width > cropAlloc.width || targetAlloc.height > cropAlloc.height;
-        if (allocChanged) {
-            cropAlloc = {std::max(targetAlloc.width, sizeChanged ? 0u : cropAlloc.width),
-                         std::max(targetAlloc.height, sizeChanged ? 0u : cropAlloc.height)};
+        constexpr uint32_t kShrinkDelayFrames = 120u; // ~2 s at 60 Hz before releasing oversized crop targets
+        const bool needGrow = !msaaId.image || sizeChanged ||
+                              targetAlloc.width > cropAlloc.width || targetAlloc.height > cropAlloc.height;
+        bool needShrink = false;
+        if (needGrow) {
+            smallCropFrames = 0u;
+        } else {
+            const bool underHalf = (targetAlloc.width * 2u <= cropAlloc.width || targetAlloc.height * 2u <= cropAlloc.height) &&
+                                   (targetAlloc.width < cropAlloc.width || targetAlloc.height < cropAlloc.height);
+            if (underHalf) {
+                ++smallCropFrames;
+                if (smallCropFrames >= kShrinkDelayFrames) {
+                    needShrink = true;
+                    smallCropFrames = 0u;
+                }
+            } else {
+                smallCropFrames = 0u;
+            }
+        }
+
+        if (needGrow || needShrink) {
+            if (needShrink) {
+                cropAlloc = targetAlloc;
+            } else {
+                cropAlloc = {std::max(targetAlloc.width, sizeChanged ? 0u : cropAlloc.width),
+                             std::max(targetAlloc.height, sizeChanged ? 0u : cropAlloc.height)};
+            }
             cropAlloc.width = std::min(cropAlloc.width, std::max(1u, renderSize.width));
             cropAlloc.height = std::min(cropAlloc.height, std::max(1u, renderSize.height));
 
@@ -832,7 +859,7 @@ struct HairRenderer::Impl {
                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         }
 
-        // Preserve previous history slot across render-scale changes (Finding 6) so hairTaaCS and
+        // Preserve previous history slot across render-scale and crop-shrink changes so hairTaaCS and
         // hairIndirectTileCS reproject seamlessly in normalized UVs like temporal.hlsl. Only allocate
         // or resize the current write slot (and initialize prevH on frame 0).
         const uint32_t currH = histSlot;
@@ -863,6 +890,8 @@ struct HairRenderer::Impl {
                                VkImageView opticsGlintIn, VkImageView opticsGlintOut) {
         const uint32_t currH = histSlot;
         const uint32_t prevH = 1u - histSlot;
+        const VkImageView opaqueView = opaqueResolved ? opaqueResolved : dummyGlintRead.view;
+        const VkImageView compView = compositedTarget ? compositedTarget : dummyGlintWrite.view;
         const VkImageView glintInView = opticsGlintIn ? opticsGlintIn : dummyGlintRead.view;
         const VkImageView glintOutView = opticsGlintOut ? opticsGlintOut : dummyGlintWrite.view;
 
@@ -891,8 +920,8 @@ struct HairRenderer::Impl {
                 {{}, hairHistory[currH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},    // 17
                 {{}, hairTag[prevH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},        // 18
                 {{}, hairTag[currH].view, VK_IMAGE_LAYOUT_GENERAL},                         // 19
-                {{}, opaqueResolved, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},             // 20
-                {{}, compositedTarget, VK_IMAGE_LAYOUT_GENERAL},                            // 21
+                {{}, opaqueView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},                 // 20
+                {{}, compView, VK_IMAGE_LAYOUT_GENERAL},                                    // 21
                 {{}, indirectTile[prevH].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},   // 22
                 {{}, glintInView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},                // 23
                 {{}, glintOutView, VK_IMAGE_LAYOUT_GENERAL},                                // 24
@@ -934,8 +963,8 @@ struct HairRenderer::Impl {
             if (std::isfinite(sa) && sa > 0.0f) lastMeasuredSurfaceArea = sa;
         }
 
-        // Union with actual live active strand bounds (Finding 13) so loose flyaway wisps reaching
-        // further than 4 cm outside the proxy are never cropped straight off.
+        // Union with actual live active strand bounds so loose flyaway wisps reaching
+        // further than 4 cm outside the proxy are never cropped off.
         if (data[14] > 0u) {
             const glm::vec3 sLo{decodeCoord(data[8]), decodeCoord(data[9]), decodeCoord(data[10])};
             const glm::vec3 sHi{decodeCoord(data[11]), decodeCoord(data[12]), decodeCoord(data[13])};
@@ -966,7 +995,7 @@ struct HairRenderer::Impl {
         outWorldCenter = glm::vec3(headXform * glm::vec4(localCenter, 1.0f));
         const float halfDiag = 0.5f * glm::length(liveLocalMax - liveLocalMin);
         const float rawRadius = std::clamp(halfDiag + 0.06f, 0.26f, 0.85f);
-        // Quantize DOM radius to fixed steps with shrink hysteresis (Finding 7) so texel size
+        // Quantize DOM radius to fixed steps with shrink hysteresis so texel size
         // stays constant during wind and normal head motion.
         quantizedDomRadius = quantizeHairDomRadius(rawRadius, quantizedDomRadius);
         outRadius = quantizedDomRadius;
@@ -1001,13 +1030,16 @@ HairRenderer::HairRenderer(Gpu& gpu, Programs& programs, HairSimGpu& sim, bool c
     impl_->sim.setSuspended(!impl_->cfg.visible);
 }
 
-HairRenderer::~HairRenderer() {
+HairRenderer::~HairRenderer() = default;
+
+void HairRenderer::detach() {
     if (impl_) impl_->sim.setSuspended(false);
 }
 
 void HairRenderer::setConfig(const HairFrameConfig& config) {
     const bool visChanged = config.visible != impl_->cfg.visible;
     impl_->cfg = config;
+    if (!config.visible) impl_->hasLastDrawnWorldBox = false;
     if (visChanged) impl_->sim.setSuspended(!config.visible);
 }
 const HairFrameConfig& HairRenderer::config() const { return impl_->cfg; }
@@ -1031,6 +1063,18 @@ void HairRenderer::bindSceneDescriptors(Programs& programs) const {
     programs.buffer(Binding::hairProxyIndices, impl_->sim.proxyIndices());
 }
 
+bool HairRenderer::predictScreenCropActive(const glm::mat4& vp, uint32_t renderWidth, uint32_t renderHeight) {
+    auto& d = *impl_;
+    d.readBackLiveBounds();
+    if (!d.cfg.visible || d.sim.strandCount() == 0u || renderWidth == 0u || renderHeight == 0u) return false;
+    const auto lod = resolveHairLod({d.sim.strandCount(), d.cfg.activeStrandCount, d.cfg.domSize, d.cfg.domStride});
+    if (lod.activeStrands == 0u) return false;
+    const glm::mat4 nextHead = d.sim.nextHeadTransform(d.cfg.displayAlpha);
+    const glm::uvec4 crop = computeHairScreenCrop(vp, nextHead, d.liveLocalMin, d.liveLocalMax,
+                                                  renderWidth, renderHeight);
+    return crop.z > 0u && crop.w > 0u;
+}
+
 void HairRenderer::prepare(const FrameView& view) {
     impl_->view = view;
     impl_->readBackLiveBounds();
@@ -1040,29 +1084,59 @@ void HairRenderer::prepare(const FrameView& view) {
                                  view.opticsGlintSource, view.opticsGlintTarget);
 }
 
-bool HairRenderer::worldBounds(glm::vec3& outMin, glm::vec3& outMax) const {
+bool HairRenderer::currentWorldBox(glm::vec3& outMin, glm::vec3& outMax) const {
     if (!impl_->cfg.visible || impl_->sim.strandCount() == 0u) return false;
-    // Renderer::parameters() calls worldBounds() before recordDeform() advances displayHead,
-    // so sim.headTransform() is the previous displayed head and nextHeadTransform() is the
-    // upcoming head. Union both (matching draw.previous + draw.transform for mesh casters)
-    // so moving hair invalidates both its vacated shadow and its new shadow on the same frame.
-    const glm::mat4 prevHead = impl_->sim.headTransform();
     const glm::mat4 nextHead = impl_->sim.nextHeadTransform(impl_->cfg.displayAlpha);
     glm::vec3 lo(std::numeric_limits<float>::infinity());
     glm::vec3 hi(-std::numeric_limits<float>::infinity());
     const glm::vec3 bMin = impl_->liveLocalMin - glm::vec3(0.08f);
     const glm::vec3 bMax = impl_->liveLocalMax + glm::vec3(0.08f);
-    auto expand = [&](const glm::mat4& xform) {
-        for (int ci = 0; ci < 8; ++ci) {
-            const glm::vec3 p{ci & 1 ? bMax.x : bMin.x, ci & 2 ? bMax.y : bMin.y, ci & 4 ? bMax.z : bMin.z};
-            const glm::vec3 w = glm::vec3(xform * glm::vec4(p, 1.0f));
-            lo = glm::min(lo, w);
-            hi = glm::max(hi, w);
-        }
-    };
-    expand(prevHead);
-    expand(nextHead);
+    for (int ci = 0; ci < 8; ++ci) {
+        const glm::vec3 p{ci & 1 ? bMax.x : bMin.x, ci & 2 ? bMax.y : bMin.y, ci & 4 ? bMax.z : bMin.z};
+        const glm::vec3 w = glm::vec3(nextHead * glm::vec4(p, 1.0f));
+        lo = glm::min(lo, w);
+        hi = glm::max(hi, w);
+    }
     if (!isFiniteVec3(lo) || !isFiniteVec3(hi)) return false;
+    outMin = lo;
+    outMax = hi;
+    return true;
+}
+
+bool HairRenderer::worldShadowBoxes(std::vector<std::pair<glm::vec3, glm::vec3>>& outBoxes) const {
+    outBoxes.clear();
+    glm::vec3 curLo{}, curHi{};
+    const bool hasCur = currentWorldBox(curLo, curHi);
+    const bool hasPrev = impl_->hasLastDrawnWorldBox &&
+                         isFiniteVec3(impl_->lastDrawnWorldMin) && isFiniteVec3(impl_->lastDrawnWorldMax);
+    if (!hasCur && !hasPrev) return false;
+    if (hasCur && hasPrev) {
+        // Merge into one box when overlapping or close; emit two tight boxes across large teleport jumps.
+        const glm::vec3 gap = glm::max(glm::vec3(0.0f),
+                                       glm::max(curLo - impl_->lastDrawnWorldMax, impl_->lastDrawnWorldMin - curHi));
+        if (glm::length(gap) <= 0.25f) {
+            outBoxes.push_back({glm::min(curLo, impl_->lastDrawnWorldMin), glm::max(curHi, impl_->lastDrawnWorldMax)});
+        } else {
+            outBoxes.push_back({impl_->lastDrawnWorldMin, impl_->lastDrawnWorldMax});
+            outBoxes.push_back({curLo, curHi});
+        }
+    } else if (hasCur) {
+        outBoxes.push_back({curLo, curHi});
+    } else {
+        outBoxes.push_back({impl_->lastDrawnWorldMin, impl_->lastDrawnWorldMax});
+    }
+    return !outBoxes.empty();
+}
+
+bool HairRenderer::worldBounds(glm::vec3& outMin, glm::vec3& outMax) const {
+    std::vector<std::pair<glm::vec3, glm::vec3>> boxes;
+    if (!worldShadowBoxes(boxes)) return false;
+    glm::vec3 lo(std::numeric_limits<float>::infinity());
+    glm::vec3 hi(-std::numeric_limits<float>::infinity());
+    for (const auto& [bLo, bHi] : boxes) {
+        lo = glm::min(lo, bLo);
+        hi = glm::max(hi, bHi);
+    }
     outMin = lo;
     outMax = hi;
     return true;
@@ -1082,7 +1156,7 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
     if (d.cfg.visible && d.activeLod.activeStrands > 0u) {
         d.sim.recordDisplay(cmd, d.cfg.displayAlpha, d.activeLod.activeStrands);
     } else if (d.cfg.visible) {
-        // Still advance HairSimGpu::displayHead / prevDisplayHead when zero strands are drawn (Finding 15)
+        // Still advance HairSimGpu::displayHead / prevDisplayHead when zero strands are drawn
         // so the RT proxy instance transform tracks head motion without dispatching strand expansion.
         d.sim.recordExpand(cmd, d.cfg.displayAlpha, 0u);
         d.sim.recordProxyDeform(cmd, d.cfg.displayAlpha);
@@ -1093,9 +1167,29 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
     const glm::mat4 head = d.sim.headTransform();
     const glm::mat4 prevHead = d.sim.previousHeadTransform();
 
+    // Record the exact drawn world box so the next frame's shadow dirty list still covers the vacated
+    // shadow after a >1.5 m solver reset (teleport), hide, or detach.
+    if (d.cfg.visible && d.sim.strandCount() > 0u) {
+        glm::vec3 wLo(std::numeric_limits<float>::infinity());
+        glm::vec3 wHi(-std::numeric_limits<float>::infinity());
+        const glm::vec3 bMin = d.liveLocalMin - glm::vec3(0.08f);
+        const glm::vec3 bMax = d.liveLocalMax + glm::vec3(0.08f);
+        for (int ci = 0; ci < 8; ++ci) {
+            const glm::vec3 p{ci & 1 ? bMax.x : bMin.x, ci & 2 ? bMax.y : bMin.y, ci & 4 ? bMax.z : bMin.z};
+            const glm::vec3 w = glm::vec3(head * glm::vec4(p, 1.0f));
+            wLo = glm::min(wLo, w);
+            wHi = glm::max(wHi, w);
+        }
+        if (isFiniteVec3(wLo) && isFiniteVec3(wHi)) {
+            d.lastDrawnWorldMin = wLo;
+            d.lastDrawnWorldMax = wHi;
+            d.hasLastDrawnWorldBox = true;
+        }
+    }
+
     // 3. Compute exact screen crop clamped to cropAlloc, and sun-space DOM orthographic projection.
     glm::uvec4 crop{0u, 0u, 0u, 0u};
-    if (d.cfg.visible && d.activeLod.activeStrands > 0u) {
+    if (d.cfg.visible && d.activeLod.activeStrands > 0u && d.view.screenCompositeEnabled) {
         crop = computeHairScreenCrop(d.view.vp, head, d.liveLocalMin, d.liveLocalMax,
                                      d.renderSize.width, d.renderSize.height);
         crop.z = std::min(crop.z, d.cropAlloc.width);
@@ -1104,9 +1198,10 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
         if (crop.y + crop.w > d.renderSize.height) crop.y = d.renderSize.height - crop.w;
     }
     d.currCropRect = crop;
-    d.frameActive = d.cfg.visible && d.activeLod.activeStrands > 0u && crop.z > 0u && crop.w > 0u;
+    d.frameActive = d.cfg.visible && d.activeLod.activeStrands > 0u && d.view.screenCompositeEnabled &&
+                    crop.z > 0u && crop.w > 0u;
     d.frameDomActive = d.cfg.visible && d.activeLod.activeStrands > 0u &&
-                       d.activeLod.domSize > 0u && d.view.sunIrradiance > 0.0f;
+                       d.activeLod.domSize > 0u && d.view.sunIrradiance > 0.0f && d.view.shadowsEnabled;
 
     glm::mat4 lightVP{1.0f};
     float domDepthSpan = 0.90f;
@@ -1514,6 +1609,7 @@ void HairRenderer::recordTaaAndComposite(VkCommandBuffer cmd) {
 uint32_t HairRenderer::proxyRebuildCount() const { return impl_->rebuildCount; }
 uint32_t HairRenderer::proxyRefitCount() const { return impl_->refitCount; }
 glm::uvec4 HairRenderer::lastCropRect() const { return impl_->currCropRect; }
+glm::uvec2 HairRenderer::allocatedCropExtent() const { return {impl_->cropAlloc.width, impl_->cropAlloc.height}; }
 float HairRenderer::lastDomTexelSizeMeters() const { return impl_->lastDomTexelSizeM; }
 float HairRenderer::lastDomRadiusMeters() const { return impl_->quantizedDomRadius; }
 

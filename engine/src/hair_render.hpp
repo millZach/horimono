@@ -153,6 +153,8 @@ public:
 
     void setConfig(const HairFrameConfig& config);
     const HairFrameConfig& config() const;
+    // Release solver suspension while the solver is still guaranteed alive by contract.
+    void detach();
     // Invalidate temporal hair history and active proxy flag (called by Renderer when hiding hair).
     void resetTemporalState();
 
@@ -165,15 +167,22 @@ public:
         uint32_t renderWidth = 0u;
         uint32_t renderHeight = 0u;
         bool historyValid = false;
+        bool shadowsEnabled = true;
+        bool screenCompositeEnabled = true;
         VkImageView opaqueResolved{};
         VkImageView compositedTarget{};
         VkImageView opticsGlintSource{};
         VkImageView opticsGlintTarget{};
     };
+    // Predict whether any hair screen crop is visible for the upcoming frame (reads back live bounds).
+    bool predictScreenCropActive(const glm::mat4& vp, uint32_t renderWidth, uint32_t renderHeight);
     void prepare(const FrameView& view);
 
-    // Conservative world-space AABB of the active hair (for shadow dirty boxes).
+    // Conservative world-space AABB(s) for shadow dirty boxes: includes the previous drawn world box
+    // (even across a >1.5 m solver reset/teleport) and the upcoming frame's world box.
     bool worldBounds(glm::vec3& outMin, glm::vec3& outMax) const;
+    bool worldShadowBoxes(std::vector<std::pair<glm::vec3, glm::vec3>>& outBoxes) const;
+    bool currentWorldBox(glm::vec3& outMin, glm::vec3& outMax) const;
 
     // Bind read-only DOM/proxy descriptors into Programs (set 0).
     void bindSceneDescriptors(Programs& programs) const;
@@ -196,6 +205,7 @@ public:
     uint32_t proxyRebuildCount() const;
     uint32_t proxyRefitCount() const;
     glm::uvec4 lastCropRect() const;
+    glm::uvec2 allocatedCropExtent() const;
     float lastDomTexelSizeMeters() const;
     float lastDomRadiusMeters() const;
 

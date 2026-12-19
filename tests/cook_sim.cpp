@@ -624,3 +624,120 @@ TEST_CASE("cooker refuses every required bad simulation input naming file and el
         CHECK(cookRes.stderrText.find(tc.expectElement) != std::string::npos);
     }
 }
+
+TEST_CASE("assembled character binds cloth past clear eyes and loadRig matches fallbackMeshIndex") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("assembled_clear_cloth_and_fallback");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--with-proxy", "--layout", "assembled"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    auto cookRes = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookRes.stdoutText << "\nstderr: " << cookRes.stderrText);
+    REQUIRE(cookRes.code == 0);
+    // Simulation inputs beside assembled simtest.glb must never be reported as ignored.
+    CHECK(cookRes.stdoutText.find("simtest-hair-proxy.glb") == std::string::npos);
+    CHECK(cookRes.stdoutText.find("simtest-cloth.glb") == std::string::npos);
+
+    Scene scene;
+    Rig rig = loadRig(scene, outDir / "simtest.rig");
+    GroomAsset g;
+    {
+        cooked::Reader r(outDir / "simtest.groom");
+        cooked::groom(r, g);
+        r.finish();
+    }
+    ClothAsset c;
+    {
+        cooked::Reader r(outDir / "simtest.cloth");
+        cooked::cloth(r, c);
+        r.finish();
+    }
+
+    // 1. Engine loadRig object at fallbackMeshIndex must be the hair-card mesh, with a clear eye mesh sorting before it.
+    REQUIRE(g.fallbackMeshIndex < rig.objectCount);
+    bool clearBeforeFallback = false;
+    for (uint32_t i = 0; i < g.fallbackMeshIndex; ++i) {
+        const Mesh& m = scene.meshes[scene.objects[rig.firstObject + i].mesh];
+        if (m.clear) clearBeforeFallback = true;
+    }
+    CHECK(clearBeforeFallback);
+    const Mesh& fbMesh = scene.meshes[scene.objects[rig.firstObject + g.fallbackMeshIndex].mesh];
+    CHECK(fbMesh.masked);
+    REQUIRE(!fbMesh.vertices.empty());
+    for (const auto& v : fbMesh.vertices) {
+        REQUIRE(v.material < scene.materialNames.size());
+        CHECK(scene.materialNames[v.material] == "m.hair-scalp");
+    }
+
+    // 2. S1: Every cloth renderRange & renderBinding must point to the exact cooked solid vertex past the clear eye layer.
+    std::vector<glm::vec3> restPos(c.particles.size());
+    for (size_t i = 0; i < c.particles.size(); ++i) restPos[i] = c.particles[i].restPosition;
+    REQUIRE(!c.renderRanges.empty());
+    REQUIRE(!c.renderBindings.empty());
+    float maxMeshErr = 0.f;
+    size_t bindOffset = 0u;
+    for (const auto& rr : c.renderRanges) {
+        REQUIRE(rr.meshIndex < rig.objectCount);
+        const Mesh& clothMesh = scene.meshes[scene.objects[rig.firstObject + rr.meshIndex].mesh];
+        CHECK_FALSE(clothMesh.clear);
+        CHECK(rr.firstRenderVertex + rr.renderVertexCount <= clothMesh.vertices.size());
+        for (uint32_t k = 0; k < rr.renderVertexCount; ++k) {
+            REQUIRE(bindOffset < c.renderBindings.size());
+            const auto& rb = c.renderBindings[bindOffset++];
+            REQUIRE(rb.renderVertex == rr.firstRenderVertex + k);
+            REQUIRE(rb.renderVertex < clothMesh.vertices.size());
+            const auto& v = clothMesh.vertices[rb.renderVertex];
+            REQUIRE(v.material < scene.materialNames.size());
+            CHECK(scene.materialNames[v.material] == "m.cloth-linen");
+            const glm::vec3 rebuilt = evalClothTransfer(c, rb, restPos);
+            maxMeshErr = std::max(maxMeshErr, glm::distance(rebuilt, v.position));
+        }
+    }
+    CHECK(bindOffset == c.renderBindings.size());
+    CHECK(maxMeshErr < 1e-6f);
+}
+
+TEST_CASE("separate character parts resolve fallbackMeshIndex via loadRig skipping brows and clear eyes") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("separate_parts_loadrig_fallback");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--layout", "separate"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    auto cookRes = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookRes.stdoutText << "\nstderr: " << cookRes.stderrText);
+    REQUIRE(cookRes.code == 0);
+
+    Scene scene;
+    Rig rig = loadRig(scene, outDir / "simtest.rig");
+    GroomAsset g;
+    {
+        cooked::Reader r(outDir / "simtest.groom");
+        cooked::groom(r, g);
+        r.finish();
+    }
+
+    // clothes (solid=0), face (solid=1, masked brows=2, clear eye=3), hair (solid tie=4, masked scalp=5).
+    CHECK(g.fallbackMeshIndex == 5u);
+    REQUIRE(g.fallbackMeshIndex < rig.objectCount);
+    const Mesh& fbMesh = scene.meshes[scene.objects[rig.firstObject + g.fallbackMeshIndex].mesh];
+    CHECK(fbMesh.masked);
+    REQUIRE(!fbMesh.vertices.empty());
+    for (const auto& v : fbMesh.vertices) {
+        REQUIRE(v.material < scene.materialNames.size());
+        CHECK(scene.materialNames[v.material] == "m.hair-scalp");
+    }
+}

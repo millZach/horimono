@@ -328,6 +328,7 @@ std::vector<RenderSlice> extractRenderSlices(const fs::path& glbPath, const Char
 
     uint32_t solidCursor = 0u;
     uint32_t maskedCursor = 0u;
+    uint32_t clearCursor = 0u;
     std::vector<RenderSlice> slices;
 
     auto visit = [&](auto& self, const cgltf_node& node) -> void {
@@ -356,10 +357,16 @@ std::vector<RenderSlice> extractRenderSlices(const fs::path& glbPath, const Char
                             ctx + ": Render primitive missing normals");
                     require(prim.material != nullptr, ctx + ": Render primitive missing material");
 
+                    const std::string_view matName = prim.material->name ? std::string_view(prim.material->name) : std::string_view{};
                     const bool isMasked = prim.material->alpha_mode == cgltf_alpha_mode_mask;
-                    const uint32_t meshIdx = isMasked ? partInfo.maskedMeshIndex : partInfo.solidMeshIndex;
+                    const MeshStream stream = materialMeshStream(matName, isMasked);
+                    if (stream == MeshStream::clear) {
+                        clearCursor += static_cast<uint32_t>(posAcc->count);
+                        continue;
+                    }
+                    const uint32_t meshIdx = stream == MeshStream::masked ? partInfo.maskedMeshIndex : partInfo.solidMeshIndex;
                     require(meshIdx != UINT32_MAX, ctx + ": Render mesh index missing in cooked character");
-                    uint32_t& cursor = isMasked ? maskedCursor : solidCursor;
+                    uint32_t& cursor = stream == MeshStream::masked ? maskedCursor : solidCursor;
 
                     RenderSlice slice{};
                     slice.nodeName = nodeName;
@@ -388,6 +395,16 @@ std::vector<RenderSlice> extractRenderSlices(const fs::path& glbPath, const Char
     };
 
     for (const auto* root : std::span(scene->nodes, scene->nodes_count)) visit(visit, *root);
+    require(solidCursor == partInfo.solidVertexCount,
+            ctx + ": Cloth solid vertex count (" + std::to_string(solidCursor) +
+            ") disagrees with cooked mesh (" + std::to_string(partInfo.solidVertexCount) + ")");
+    require(maskedCursor == partInfo.maskedVertexCount,
+            ctx + ": Cloth masked vertex count (" + std::to_string(maskedCursor) +
+            ") disagrees with cooked mesh (" + std::to_string(partInfo.maskedVertexCount) + ")");
+    require(clearCursor == partInfo.clearVertexCount &&
+            ((clearCursor > 0u) == (partInfo.clearMeshIndex != UINT32_MAX)),
+            ctx + ": Cloth clear vertex count (" + std::to_string(clearCursor) +
+            ") disagrees with cooked mesh (" + std::to_string(partInfo.clearVertexCount) + ")");
     return slices;
 }
 

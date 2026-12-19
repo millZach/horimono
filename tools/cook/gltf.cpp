@@ -430,9 +430,11 @@ struct Importer {
         auto& mat = model.materials[row];
         if (wind && palette.empty() && (mat.flags & MaterialFlag::windCloth) == 0)
             mat.flags |= MaterialFlag::windTree;
-        const bool isClear = (mat.flags & MaterialFlag::clearLayer) != 0;
-        auto& mesh = isClear ? model.clear :
-                     (prim.material->alpha_mode == cgltf_alpha_mode_mask ? model.masked : model.solid);
+        const MeshStream stream = materialMeshStream(model.names[row], prim.material->alpha_mode == cgltf_alpha_mode_mask);
+        require(((mat.flags & MaterialFlag::clearLayer) != 0) == (stream == MeshStream::clear),
+                "Internal clear-layer classification mismatch for " + model.names[row]);
+        auto& mesh = stream == MeshStream::clear ? model.clear :
+                     (stream == MeshStream::masked ? model.masked : model.solid);
         influences(prim, pos->count, mesh);
         const auto firstIndex = mesh.indices.size();
         const auto firstVertex = mesh.vertices.size();

@@ -204,7 +204,7 @@ Simulated strand hair exports as a JSON descriptor plus a flat little-endian bin
 - **Tie sides:** Guide and render strand `flags` partition curves into three tie sides: `pinned_at_tie` (bit `0`, value `1`: gathered crown locks anchored to scalp and tie), `brush_tail` (bit `1`, value `2`: tail strands exiting behind the tie), and free/untied (`0` or `hero_wisp` bit `2`, value `4`). Bits `0` and `1` are mutually exclusive. Every render strand must bind exclusively to guides of its own `clump_id` and its own tie side.
 - **Doubly-pinned reach:** Any guide with `pinned_at_tie` must have total curve length `>=` the distance between its scalp root and its tie pin (explicit `tie_pin` when bit `3` is set, and `max(0, |tie.position - root| - tie.radius)` when `tie` is given in JSON).
 - **Stratified order:** Render strands may be exported in any order; the cooker reorders them into a deterministic nested stratified order so any LOD prefix (e.g. 20k, 35k, 50k) keeps each region within 1% of its share of the whole.
-- **Card fallback:** Keep the character's skinned hair-card mesh in a drawable `.glb` (`m.hair-*` cut-outs, excluding `m.hair-brow` brows/lashes and opaque `m.hair-tie`); the cooker records its rig-relative mesh index in `fallbackMeshIndex`. When an assembled `<character>.glb` exists, exporting hair cards in a separate `fallback_part` `.glb` loads that file beside `<character>.glb`, and the cooker refuses if `<character>.glb` also holds hair-card materials (which would draw cards twice); when `fallback_part` is omitted or `null`, the prefix search refuses if the assembled file's matched mesh mixes hair cards with other cut-out materials (such as brows or lashes), because `fallbackMeshIndex` must name a mesh holding only hair cards.
+- **Card fallback:** Keep the character's skinned hair-card mesh in a drawable `.glb` (`m.hair-*` cut-outs; regardless of prefix or whether an assembled file exists, any material starting with `m.hair-brow`, `m.hair-lash`, or `m.hair-tie` is never treated as hair cards). The cooker records the hair-card mesh's rig-relative index in `fallbackMeshIndex`, or prints a notice if no card mesh is found. When an assembled `<character>.glb` exists, exporting hair cards in a separate `fallback_part` `.glb` loads that file beside `<character>.glb`; the cooker checks that `fallback_part`'s chosen mesh holds only hair cards, refuses if `<character>.glb` also holds hair-card materials or if any `m.hair-*` material name appears in both files (cards, tie, or brows), and accepts `fallback_part` naming `<character>.glb` itself only if its chosen mesh holds only hair cards. When `fallback_part` is omitted, `null`, or `""`, the prefix search picks the first mesh holding hair-card materials and refuses if an assembled file's matched mesh also holds other cut-outs (such as brows or lashes), because `fallbackMeshIndex` must name a mesh holding only hair cards.
 
 ### JSON schema (`<character>-groom.json`)
 
@@ -215,8 +215,8 @@ Simulated strand hair exports as a JSON descriptor plus a flat little-endian bin
 | `root_joint` | string | yes | — | Attachment joint name (typically `"head"`). Must exist in the character's skeleton. |
 | `tie_joint` | string or `null` | no | `null` | Optional tie joint name. While the strand solver assumes the tie is rigid in `root_joint` (`docs/adr/0014-simulated-strand-hair.md`), `tie_joint` must be `null` or equal to `root_joint`; any other joint is refused. |
 | `joints` | array of strings | no | omitted | Optional skeleton joint-name manifest. When present, must match the character's skeleton joint names exactly (order-independent set equality, no duplicates). |
-| `fallback_part` | string or `null` | no | `null` | Optional drawable `.glb` filename in this export folder holding the hair-card fallback mesh (loaded alongside `<character>.glb` when assembled; selects its masked mesh if present, else solid). Refused if `<character>.glb` also holds hair-card materials matching `fallback_material_prefix`. When `null`, searches for the first mesh with hair-card materials matching `fallback_material_prefix` and refuses an assembled mesh that also holds other cut-out materials (lashes, brows). |
-| `fallback_material_prefix` | string | no | `"m.hair-"` | Material name prefix used to locate hair-card meshes and check assembled files for duplicate hair cards or mixed cut-outs (under the default `"m.hair-"` prefix, `m.hair-brow` brows/lashes and opaque `m.hair-tie` are not treated as hair cards). |
+| `fallback_part` | string or `null` | no | `null` | Optional exact, case-sensitive drawable `.glb` filename in this export folder holding the hair-card fallback mesh (empty string `""` is treated as `null`). Loaded alongside `<character>.glb` when assembled (not a folder path, `skeleton.glb`, or simulation input). When an assembled file exists: naming a separate `fallback_part` checks that its chosen mesh holds only hair cards and refuses if `<character>.glb` also holds hair-card materials or shares any `m.hair-*` material name with `fallback_part`; naming `<character>.glb` itself is accepted only if its chosen mesh holds only hair cards. When `null`, searches parts for the first mesh holding hair-card materials matching `fallback_material_prefix` and refuses an assembled mesh that mixes hair cards with other cut-outs. |
+| `fallback_material_prefix` | string or `null` | no | `"m.hair-"` | Material name prefix used to identify hair-card meshes (empty string `""` is treated as `null` and keeps `"m.hair-"`). Regardless of prefix and on both assembled and separate-part exports, materials starting with `m.hair-brow`, `m.hair-lash`, or `m.hair-tie` are never treated as hair cards. |
 | `proxy` | string or `null` | no | `null` | Optional local relative `.glb` filename for a custom ray-query proxy (`<= 8,192` tris, triangles only, opaque or `MASK`, head-local metres). When `null`, uses `<character>-hair-proxy.glb` if present, otherwise builds the proxy from guide clumps. |
 | `bind_gravity` | `[float, float, float]` | no | `[0.0, -9.81, 0.0]` | Head-local gravity vector at bind pose (m/s²); all components finite. |
 | `frequency_tip_falloff` | float | no | `0.55` | Linear tip reduction for guide global shape frequency: `omega(s) = 2*pi*frequency_hz * (1 - falloff * s)`. Finite, `[0.0, 0.99]`. |
@@ -286,7 +286,7 @@ All values are little-endian IEEE-754 `float32` (`<f`) or unsigned `uint32` (`<I
 
 ## Simulated cloth (Draft)
 
-Simulated garments export their single-sheet manifold simulation meshes in a dedicated `<character>-cloth.glb` plus a `<character>-cloth.json` descriptor inside `characters/<character>/export/`, referencing the thickened watertight render meshes in the character's drawable `.glb` files (such as `<character>-clothes.glb`) (`docs/adr/0015-simulated-cloth.md`). Keeping simulation meshes in `<character>-cloth.glb` leaves drawable `.glb` files untouched and requires no textures or tangents on simulation meshes. The cooker writes `<cooked>/<character>.cloth` (`TCLT` v1).
+Simulated garments export their single-sheet manifold simulation meshes in a dedicated `<character>-cloth.glb` plus a `<character>-cloth.json` descriptor inside `characters/<character>/export/`, referencing the thickened watertight render meshes in the character's drawable `.glb` (`<character>.glb` when an assembled character exists, or a part such as `<character>-clothes.glb` when exporting separate parts without `<character>.glb`) (`docs/adr/0015-simulated-cloth.md`). Keeping simulation meshes in `<character>-cloth.glb` leaves drawable `.glb` files untouched and requires no textures or tangents on simulation meshes. The cooker writes `<cooked>/<character>.cloth` (`TCLT` v1).
 
 ### Files
 
@@ -294,7 +294,7 @@ Simulated garments export their single-sheet manifold simulation meshes in a ded
 |---|---|---|
 | `<character>-cloth.json` | yes | Maps each `sim.<garment>` mesh to its render mesh(es), fabric stiffnesses, mass density, thickness and layer contact rules |
 | `<sim_glb>` (default `<character>-cloth.glb`) | yes | Single-sheet manifold `sim.<garment>` meshes with skeleton skin and `_CLOTH_*` custom attributes, exported from Blender with `export_attributes=True, export_skins=True, export_yup=True, export_materials='NONE'` |
-| `<render_glb>` (e.g. `<character>-clothes.glb`) | yes | Normal drawable character `.glb` holding the thickened watertight render meshes (outer shell, lining shell and rolled hems) |
+| `<render_glb>` (`<character>.glb` when assembled, else e.g. `<character>-clothes.glb`) | yes | Normal drawable character `.glb` holding the thickened watertight render meshes (outer shell, lining shell and rolled hems) |
 
 ### Simulation mesh contract (`<character>-cloth.glb`)
 
@@ -324,7 +324,7 @@ Simulated garments export their single-sheet manifold simulation meshes in a ded
 | `garments` | array of objects | yes | — | Non-empty list of simulated garments. |
 | `garments[].name` | string | no | `sim_mesh` | Unique garment name used by `layer_contacts` and diagnostics. |
 | `garments[].sim_mesh` | string | yes | — | Node or mesh name inside `sim_glb`; must start with `"sim."`. |
-| `garments[].render_glb` | string | yes | — | Drawable `.glb` filename in the same character export folder holding the render mesh(es). |
+| `garments[].render_glb` | string | yes | — | Drawable `.glb` filename in the same character export folder holding the render mesh(es) (must name `<character>.glb` when an assembled `<character>.glb` exists, because other partial `.glb`s are ignored). |
 | `garments[].render_meshes` | array of strings | yes | — | Non-empty list of node or mesh names in `render_glb` driven by this garment. No two garments may claim overlapping render vertices. |
 | `garments[].layer` | int | no | `0` | Default one-way contact layer `[0, 15]` (`0` inner, increasing outward). |
 | `garments[].area_density_kg_m2` | float | no | `0.24` | Fabric areal mass density in kg/m² used for barycentric vertex masses; finite, `> 0.0`. |
@@ -355,7 +355,7 @@ Simulated garments export their single-sheet manifold simulation meshes in a ded
     {
       "name": "trousers",
       "sim_mesh": "sim.trousers",
-      "render_glb": "arata-clothes.glb",
+      "render_glb": "arata.glb",
       "render_meshes": ["Trousers"],
       "layer": 0,
       "area_density_kg_m2": 0.24,
@@ -372,7 +372,7 @@ Simulated garments export their single-sheet manifold simulation meshes in a ded
     {
       "name": "sash-tail",
       "sim_mesh": "sim.sash-tail",
-      "render_glb": "arata-clothes.glb",
+      "render_glb": "arata.glb",
       "render_meshes": ["SashTail"],
       "layer": 2,
       "thickness": 0.0032

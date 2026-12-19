@@ -873,9 +873,10 @@ struct HairRenderer::Impl {
             optDepth.create(gpu, cropAlloc, VK_FORMAT_R16_SFLOAT,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst);
             msaaId.create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SAMPLE_COUNT_4_BIT);
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst,
+                          VK_SAMPLE_COUNT_4_BIT);
             msaaDepth.create(gpu, cropAlloc, VK_FORMAT_D32_SFLOAT,
-                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst,
                              VK_SAMPLE_COUNT_4_BIT);
             hairRaw.create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT,
                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -1003,6 +1004,26 @@ struct HairRenderer::Impl {
             poisonOne(indirectTile[currH], currTileExt, poisonRGBA16F.handle, false);
             poisonOne(hairHistory[currH], currCropExt, poisonRGBA16F.handle, false);
             poisonOne(hairTag[currH], currCropExt, poisonR32U.handle, false);
+            // vkCmdCopyBufferToImage requires 1x images; clear whole 4x MSAA visibility targets
+            // before Hair Visibility rewrites only the active crop renderArea.
+            const VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            const VkImageSubresourceRange depthRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 1u, 0u, 1u};
+            const uint32_t pts = sim.pointsPerStrand();
+            const uint32_t maxSeg = pts >= 2u ? activeLod.activeStrands * (pts - 1u) : 1u;
+            VkClearColorValue idClear{};
+            idClear.uint32[0] = isNan ? 1u : std::max(1u, maxSeg);
+            const VkClearDepthStencilValue depthClear{1.0f, 0u};
+            msaaId.transition(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                              VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdClearColorImage(cmd, msaaId.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &idClear, 1u, &colorRange);
+            msaaDepth.transition(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdClearDepthStencilImage(cmd, msaaDepth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        &depthClear, 1u, &depthRange);
         }
         if (prevCrop.z > 0u && prevCrop.w > 0u) {
             if (hairHistory[prevH].layout != VK_IMAGE_LAYOUT_UNDEFINED)
@@ -1575,11 +1596,13 @@ void HairRenderer::recordVisibility(VkCommandBuffer cmd) {
     const VkViewport vp{0.0f, 0.0f, static_cast<float>(crop.z), static_cast<float>(crop.w), 0.0f, 1.0f};
 
     // Pass 1: seed cropped 4x MSAA depth buffer from 1x opaque scene depth.
+    const bool discardDepth = d.msaaDepth.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     d.msaaDepth.transition(cmd, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                           discardDepth ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                           discardDepth ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                           true);
+                           discardDepth);
     {
         auto depAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         depAtt.imageView = d.msaaDepth.view;
@@ -1608,9 +1631,14 @@ void HairRenderer::recordVisibility(VkCommandBuffer cmd) {
                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
     // Pass 2: 4x MSAA strand segment ID + reversed-Z depth pass.
+    const bool discardId = d.msaaId.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     d.msaaId.transition(cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, true);
+                        discardId ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                        discardId ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        discardId ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                                  : (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
+                        discardId);
     {
         auto idAtt = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         idAtt.imageView = d.msaaId.view;

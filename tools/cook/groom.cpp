@@ -635,27 +635,25 @@ std::optional<std::string> groomFallbackPart(const fs::path& exportDir, const st
     return part;
 }
 
+std::optional<std::string> groomAutoSplitPrefix(const fs::path& exportDir, const std::string& characterName) {
+    const fs::path groomJson = exportDir / (characterName + "-groom.json");
+    if (!fs::is_regular_file(groomJson)) return std::nullopt;
+    const auto doc = readJsonFile(groomJson);
+    if (!doc.is_object()) return std::nullopt;
+    if (doc.contains("fallback_part") && !doc.at("fallback_part").is_null()) {
+        if (!doc.at("fallback_part").is_string()) return std::nullopt;
+        if (!doc.at("fallback_part").get<std::string>().empty()) return std::nullopt;
+    }
+    std::string prefix = "m.hair-";
+    if (doc.contains("fallback_material_prefix") && !doc.at("fallback_material_prefix").is_null()) {
+        if (!doc.at("fallback_material_prefix").is_string()) return std::nullopt;
+        const std::string p = doc.at("fallback_material_prefix").get<std::string>();
+        if (!p.empty()) prefix = p;
+    }
+    return prefix;
+}
+
 namespace {
-// Exclude only whole leading words after "m.hair-" so names such as m.hair-brow.001
-// and m.hair-lash-left are never hair cards, while m.hair-brown, m.hair-browncards,
-// and m.hair-tied-back still count as hair cards (M1).
-bool isNonCardHairMaterial(std::string_view matName) {
-    constexpr std::string_view kHairPrefix = "m.hair-";
-    if (!matName.starts_with(kHairPrefix)) return false;
-    const std::string_view tail = matName.substr(kHairPrefix.size());
-    size_t n = 0;
-    while (n < tail.size() && std::isalpha(static_cast<unsigned char>(tail[n]))) ++n;
-    const std::string_view word = tail.substr(0, n);
-    return word == "brow" || word == "brows" ||
-           word == "lash" || word == "lashes" ||
-           word == "tie"  || word == "ties";
-}
-
-bool isHairCardMaterial(std::string_view matName, std::string_view prefix) {
-    if (prefix.empty() || !matName.starts_with(prefix)) return false;
-    return !isNonCardHairMaterial(matName);
-}
-
 // Strip a trailing "." plus ASCII digits (Blender copy suffixes such as ".001").
 std::string_view stripNumericSuffix(std::string_view name) {
     const size_t dot = name.rfind('.');

@@ -90,6 +90,44 @@ Key Cache::asset(const fs::path& path, Model& data) {
     return key;
 }
 
+Key Cache::assetFiltered(const fs::path& path, Model& data, HairCardFilter filter, std::string_view hairPrefix,
+                         std::vector<std::pair<fs::path, std::vector<uint8_t>>>* pending) {
+    if (filter == HairCardFilter::all) return asset(path, data);
+    auto source = read(path);
+    std::vector<uint8_t> keyInput;
+    keyInput.reserve(source.size() + 1 + hairPrefix.size());
+    keyInput.insert(keyInput.end(), source.begin(), source.end());
+    keyInput.push_back(0);
+    keyInput.insert(keyInput.end(), hairPrefix.begin(), hairPrefix.end());
+    const uint32_t baseKind = (filter == HairCardFilter::excludeCards) ? 20u : 30u;
+    Key key = hash(keyInput, baseKind + static_cast<uint32_t>(quality));
+    std::lock_guard lock(modelLocks[key.low % modelLocks.size()]);
+    auto file = folder / (key.hex() + ".mesh");
+    if (fs::exists(file)) {
+        try {
+            Reader input(file);
+            model(input, data);
+            input.finish();
+            if (std::ranges::all_of(data.textures, [&](const TextureRef& ref) {
+                auto blocks = folder / (ref.key.hex() + ".bc");
+                return fs::exists(blocks) && fs::file_size(blocks) == textureBytes(ref.size);
+            })) return key;
+        } catch (const std::runtime_error&) {
+            // An incomplete cache can be regenerated from the original GLB.
+        }
+    }
+    data = importModel(source, path.filename().string(), filter, hairPrefix);
+    Writer output;
+    model(output, data);
+    if (pending) {
+        pending->emplace_back(std::move(file), std::move(output.bytes));
+    } else {
+        save(file, output.bytes);
+        ++newModels;
+    }
+    return key;
+}
+
 static void saveChanged(const Cache& cache, const fs::path& path, const Writer& output) {
     if (fs::exists(path) && fs::file_size(path) == output.bytes.size() && read(path) == output.bytes) return;
     cache.save(path, output.bytes);
@@ -161,39 +199,81 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     }
     if (parts.empty()) return;
     std::ranges::sort(parts);
+
+    // Record previously referenced rig meshes so switching between unsplit and split
+    // hair-card cooks removes unreferenced stale .mesh files after saving the new rig.
+    const fs::path rigPath = folder / (name + ".rig");
+    std::vector<Key> prevRigModels;
+    if (fs::is_regular_file(rigPath)) {
+        try {
+            Reader prevIn(rigPath);
+            RigFiles prevRig;
+            rig(prevIn, prevRig);
+            prevIn.finish();
+            prevRigModels = std::move(prevRig.models);
+        } catch (const std::runtime_error&) {
+            // Older or truncated rigs will be replaced cleanly.
+        }
+    }
+
+    const auto autoSplitPrefix = hasAssembled ? groomAutoSplitPrefix(path, name) : std::optional<std::string>{};
+    std::vector<std::pair<fs::path, std::vector<uint8_t>>> pendingMeshes;
     std::vector<CharacterPartInfo> partInfos;
     uint32_t nextMeshIndex = 0;
+    auto pushPartInfo = [&](const fs::path& partPath, std::string filename, bool isAssembledPart,
+                            std::string splitPrefix, Model& data) {
+        require(!data.skeleton.empty(), "Expected a skinned character with a root joint");
+        if (skeleton.empty()) skeleton = std::move(data.skeleton);
+        else match(skeleton, data.skeleton);
+        CharacterPartInfo info{};
+        info.filename = std::move(filename);
+        info.path = partPath;
+        info.isAssembled = isAssembledPart;
+        info.splitHairPrefix = std::move(splitPrefix);
+        if (!data.solid.indices.empty()) info.solidMeshIndex = nextMeshIndex++;
+        if (!data.masked.indices.empty()) info.maskedMeshIndex = nextMeshIndex++;
+        if (!data.clear.indices.empty()) info.clearMeshIndex = nextMeshIndex++;
+        info.solidVertexCount = static_cast<uint32_t>(data.solid.vertices.size());
+        info.maskedVertexCount = static_cast<uint32_t>(data.masked.vertices.size());
+        info.clearVertexCount = static_cast<uint32_t>(data.clear.vertices.size());
+        auto collectMeshMaterials = [&](const Mesh& mesh) {
+            std::set<uint32_t> used;
+            for (const auto& v : mesh.vertices) used.insert(v.material);
+            std::vector<std::string> mats;
+            mats.reserve(used.size());
+            for (uint32_t idx : used) {
+                if (idx < data.names.size()) mats.push_back(data.names[idx]);
+            }
+            return mats;
+        };
+        info.solidMaterialNames = collectMeshMaterials(data.solid);
+        info.maskedMaterialNames = collectMeshMaterials(data.masked);
+        info.clearMaterialNames = collectMeshMaterials(data.clear);
+        partInfos.push_back(std::move(info));
+    };
+
     for (const auto& part : parts) {
         try {
+            const std::string filename = part.filename().string();
+            const bool isAssembledPart = hasAssembled && filename == assembledName;
+            if (isAssembledPart && autoSplitPrefix) {
+                const auto counts = inspectHairCardMeshes(read(part), *autoSplitPrefix);
+                if (counts.cardsMeshes > 0 && counts.otherMeshes > 0) {
+                    Model mainData;
+                    files.models.push_back(assetFiltered(part, mainData, HairCardFilter::excludeCards,
+                                                         *autoSplitPrefix, &pendingMeshes));
+                    pushPartInfo(part, filename, true, *autoSplitPrefix, mainData);
+
+                    Model hairData;
+                    files.models.push_back(assetFiltered(part, hairData, HairCardFilter::onlyCards,
+                                                         *autoSplitPrefix, &pendingMeshes));
+                    pushPartInfo(part, filename + " (hair cards)", false, {}, hairData);
+                    continue;
+                }
+            }
             Model data;
             files.models.push_back(asset(part, data));
-            require(!data.skeleton.empty(), "Expected a skinned character with a root joint");
-            if (skeleton.empty()) skeleton = std::move(data.skeleton);
-            else match(skeleton, data.skeleton);
-            CharacterPartInfo info{};
-            info.filename = part.filename().string();
-            info.path = part;
-            info.isAssembled = hasAssembled && info.filename == assembledName;
-            if (!data.solid.indices.empty()) info.solidMeshIndex = nextMeshIndex++;
-            if (!data.masked.indices.empty()) info.maskedMeshIndex = nextMeshIndex++;
-            if (!data.clear.indices.empty()) info.clearMeshIndex = nextMeshIndex++;
-            info.solidVertexCount = static_cast<uint32_t>(data.solid.vertices.size());
-            info.maskedVertexCount = static_cast<uint32_t>(data.masked.vertices.size());
-            info.clearVertexCount = static_cast<uint32_t>(data.clear.vertices.size());
-            auto collectMeshMaterials = [&](const Mesh& mesh) {
-                std::set<uint32_t> used;
-                for (const auto& v : mesh.vertices) used.insert(v.material);
-                std::vector<std::string> mats;
-                mats.reserve(used.size());
-                for (uint32_t idx : used) {
-                    if (idx < data.names.size()) mats.push_back(data.names[idx]);
-                }
-                return mats;
-            };
-            info.solidMaterialNames = collectMeshMaterials(data.solid);
-            info.maskedMaterialNames = collectMeshMaterials(data.masked);
-            info.clearMaterialNames = collectMeshMaterials(data.clear);
-            partInfos.push_back(std::move(info));
+            pushPartInfo(part, filename, isAssembledPart, {}, data);
         } catch (const std::exception& error) {
             throw std::runtime_error(part.string() + ": " + error.what());
         }
@@ -265,13 +345,17 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     }
 
     fs::create_directories(folder / name);
+    for (auto& [file, meshBytes] : pendingMeshes) {
+        save(file, meshBytes);
+        ++newModels;
+    }
     for (auto& [file, clipOut] : pendingClips) {
         save(file, clipOut.bytes);
         ++newClips;
     }
     Writer output;
     rig(output, files);
-    saveChanged(*this, folder / (name + ".rig"), output);
+    saveChanged(*this, rigPath, output);
     const fs::path cookedGroomPath = folder / (name + ".groom");
     if (outGroom) {
         saveChanged(*this, cookedGroomPath, *outGroom);
@@ -287,7 +371,48 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
         std::cout << "Removed stale " << cookedClothPath.string() << '\n';
     }
 
-    std::cout << name << ": " << skeleton.size() << " joints, " << parts.size() << " meshes, "
+    // Remove meshes from this character's previous rig that are no longer referenced
+    // by any .rig or .scene manifest in the output folder.
+    std::set<Key> orphanedModels;
+    for (const Key& prevKey : prevRigModels) {
+        if (std::ranges::find(files.models, prevKey) == files.models.end()) {
+            orphanedModels.insert(prevKey);
+        }
+    }
+    if (!orphanedModels.empty()) {
+        std::set<Key> referenced(files.models.begin(), files.models.end());
+        for (const auto& entry : fs::directory_iterator(folder)) {
+            if (!entry.is_regular_file()) continue;
+            const auto ext = entry.path().extension();
+            try {
+                if (ext == ".rig") {
+                    Reader r(entry.path());
+                    RigFiles rf;
+                    rig(r, rf);
+                    r.finish();
+                    referenced.insert(rf.models.begin(), rf.models.end());
+                } else if (ext == ".scene") {
+                    Reader r(entry.path());
+                    Manifest m;
+                    manifest(r, m);
+                    r.finish();
+                    referenced.insert(m.assets.begin(), m.assets.end());
+                }
+            } catch (const std::runtime_error&) {
+                // Ignore unreadable manifests while scanning references.
+            }
+        }
+        for (const Key& staleKey : orphanedModels) {
+            if (referenced.contains(staleKey)) continue;
+            const fs::path staleMesh = folder / (staleKey.hex() + ".mesh");
+            if (fs::exists(staleMesh)) {
+                fs::remove(staleMesh);
+                std::cout << "Removed stale " << staleMesh.string() << '\n';
+            }
+        }
+    }
+
+    std::cout << name << ": " << skeleton.size() << " joints, " << files.models.size() << " meshes, "
               << clips.size() << " clips";
     if (!files.cameras.empty()) std::cout << ", " << files.cameras.size() << " cameras";
     std::cout << '\n';

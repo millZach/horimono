@@ -871,3 +871,87 @@ TEST_CASE("refused cloth preserves outputs, deleted cloth removes stale .cloth, 
     CHECK(cookRemoved.stdoutText.find("simtest.cloth") != std::string::npos);
     CHECK(readRawBytes(outDir / "simtest.rig") != rigBefore); // camera update saved cleanly
 }
+
+TEST_CASE("assembled character splits cards-only glTF mesh apart from brows and tie") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("assembled_split_cards");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--layout", "assembled_cards"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    auto cookRes = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookRes.stdoutText << "\nstderr: " << cookRes.stderrText);
+    REQUIRE(cookRes.code == 0);
+
+    Scene scene;
+    Rig rig = loadRig(scene, outDir / "simtest.rig");
+    GroomAsset g;
+    {
+        cooked::Reader r(outDir / "simtest.groom");
+        cooked::groom(r, g);
+        r.finish();
+    }
+    ClothAsset c;
+    {
+        cooked::Reader r(outDir / "simtest.cloth");
+        cooked::cloth(r, c);
+        r.finish();
+    }
+
+    // 1. Hair cards are split into their own cooked mesh named by fallbackMeshIndex (object 3:
+    //    main solid=0, main masked brows=1, main clear eyes=2, split hair cards=3).
+    CHECK(rig.objectCount == 4u);
+    CHECK(g.fallbackMeshIndex == 3u);
+    REQUIRE(g.fallbackMeshIndex < rig.objectCount);
+
+    const Mesh& hairMesh = scene.meshes[scene.objects[rig.firstObject + g.fallbackMeshIndex].mesh];
+    CHECK(hairMesh.masked);
+    REQUIRE(!hairMesh.vertices.empty());
+    for (const auto& v : hairMesh.vertices) {
+        REQUIRE(v.material < scene.materialNames.size());
+        CHECK(scene.materialNames[v.material] == "m.hair-scalp");
+    }
+
+    // 2. Brows stay in the main masked mesh (object 1) and solid tie stays in the main solid mesh (object 0).
+    const Mesh& browsMesh = scene.meshes[scene.objects[rig.firstObject + 1u].mesh];
+    CHECK(browsMesh.masked);
+    REQUIRE(!browsMesh.vertices.empty());
+    for (const auto& v : browsMesh.vertices) {
+        REQUIRE(v.material < scene.materialNames.size());
+        CHECK(scene.materialNames[v.material] == "m.hair-brow");
+    }
+    const Mesh& solidMesh = scene.meshes[scene.objects[rig.firstObject + 0u].mesh];
+    CHECK_FALSE(solidMesh.masked);
+    CHECK_FALSE(solidMesh.clear);
+    bool hasTie = false;
+    for (const auto& v : solidMesh.vertices) {
+        REQUIRE(v.material < scene.materialNames.size());
+        if (scene.materialNames[v.material] == "m.hair-tie") hasTie = true;
+    }
+    CHECK(hasTie);
+
+    // 3. Cloth still binds to the exact solid vertices of the main mesh even with HairCards split out.
+    std::vector<glm::vec3> restPos(c.particles.size());
+    for (size_t i = 0; i < c.particles.size(); ++i) restPos[i] = c.particles[i].restPosition;
+    REQUIRE(!c.renderRanges.empty());
+    float maxMeshErr = 0.f;
+    size_t bindOffset = 0u;
+    for (const auto& rr : c.renderRanges) {
+        REQUIRE(rr.meshIndex == 0u);
+        for (uint32_t k = 0; k < rr.renderVertexCount; ++k) {
+            const auto& rb = c.renderBindings[bindOffset++];
+            REQUIRE(rb.renderVertex < solidMesh.vertices.size());
+            const auto& v = solidMesh.vertices[rb.renderVertex];
+            CHECK(scene.materialNames[v.material] == "m.cloth-linen");
+            maxMeshErr = std::max(maxMeshErr, glm::distance(evalClothTransfer(c, rb, restPos), v.position));
+        }
+    }
+    CHECK(bindOffset == c.renderBindings.size());
+    CHECK(maxMeshErr < 1e-6f);
+}

@@ -2,6 +2,7 @@
 #include "cooked.hpp"
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <mutex>
 #include <string_view>
 
@@ -30,6 +31,37 @@ inline MeshStream materialMeshStream(std::string_view name, bool masked) {
     if (isClearLayerMaterial(name)) return MeshStream::clear;
     return masked ? MeshStream::masked : MeshStream::solid;
 }
+
+// Shared hair-card material classification used by gltf.cpp, groom.cpp, and cloth.cpp.
+// Excludes only whole leading words after "m.hair-" (brow/brows/lash/lashes/tie/ties)
+// so names such as m.hair-brown, m.hair-browncards, and m.hair-tied-back count as cards.
+inline bool isNonCardHairMaterial(std::string_view matName) {
+    constexpr std::string_view kHairPrefix = "m.hair-";
+    if (!matName.starts_with(kHairPrefix)) return false;
+    const std::string_view tail = matName.substr(kHairPrefix.size());
+    size_t n = 0;
+    while (n < tail.size() && std::isalpha(static_cast<unsigned char>(tail[n]))) ++n;
+    const std::string_view word = tail.substr(0, n);
+    return word == "brow" || word == "brows" ||
+           word == "lash" || word == "lashes" ||
+           word == "tie"  || word == "ties";
+}
+
+inline bool isHairCardMaterial(std::string_view matName, std::string_view prefix) {
+    if (prefix.empty() || !matName.starts_with(prefix)) return false;
+    return !isNonCardHairMaterial(matName);
+}
+
+enum class HairCardFilter : uint8_t {
+    all = 0,
+    excludeCards = 1,
+    onlyCards = 2,
+};
+
+struct HairCardMeshCounts {
+    size_t cardsMeshes{};
+    size_t otherMeshes{};
+};
 
 enum class MipPolicy : uint32_t {
     standard = 0,
@@ -66,8 +98,12 @@ struct Cache {
     void save(const fs::path& path, Bytes bytes) const;
     TextureRef texture(Bytes png, TextureFormat format, glm::vec3* mean = nullptr,
                        MipPolicy mipPolicy = MipPolicy::standard, float alphaRef = .5f);
-    Model importModel(Bytes glb, std::string_view label = {});
+    Model importModel(Bytes glb, std::string_view label = {},
+                      HairCardFilter filter = HairCardFilter::all, std::string_view hairPrefix = {});
+    HairCardMeshCounts inspectHairCardMeshes(Bytes glb, std::string_view hairPrefix) const;
     Key asset(const fs::path& path, Model& data);
+    Key assetFiltered(const fs::path& path, Model& data, HairCardFilter filter, std::string_view hairPrefix,
+                      std::vector<std::pair<fs::path, std::vector<uint8_t>>>* pending = nullptr);
     void character(const fs::path& path, const std::vector<fs::path>& clips);
     void scene(const fs::path& path);
     void folderTree(const fs::path& path);

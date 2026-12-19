@@ -25,6 +25,7 @@ struct CharacterPartInfo {
     std::vector<std::string> solidMaterialNames;
     std::vector<std::string> maskedMaterialNames;
     std::vector<std::string> clearMaterialNames;
+    std::string splitHairPrefix; // Non-empty when cards-only glTF meshes were split into their own Model.
 };
 
 inline bool isFinite(float v) {
@@ -176,6 +177,7 @@ inline void readPrimitiveInfluences(const cgltf_primitive& prim, size_t vertexCo
 std::vector<BodyCapsule> loadCharacterColliders(const fs::path& path, const Skeleton& skeleton);
 std::set<std::string> simExcludedGlbs(const fs::path& exportDir, const std::string& characterName);
 std::optional<std::string> groomFallbackPart(const fs::path& exportDir, const std::string& characterName);
+std::optional<std::string> groomAutoSplitPrefix(const fs::path& exportDir, const std::string& characterName);
 
 GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& characterName, const Skeleton& skeleton,
                      std::span<const CharacterPartInfo> parts, std::span<const BodyCapsule> allColliders);

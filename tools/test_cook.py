@@ -1,5 +1,6 @@
 # Usage: python tools/test_cook.py build/release/bin/tatara-cook tests/assets
 """Exercise the offline cooker against real, locally mutated Blender exports."""
+import hashlib
 import json
 import math
 import os
@@ -526,29 +527,55 @@ class Cooker(unittest.TestCase):
             self.cook("figure.cameras.json", needle)
 
     @staticmethod
-    def set_figure_materials(glb_path, specs):
-        """Clone figure.glb's skinned primitive once per (material_name, alpha_mode) entry."""
+    def set_figure_mesh_nodes(glb_path, mesh_specs):
+        """Replace figure.glb's drawable nodes with one skinned glTF mesh node per (mesh_name, [(mat_name, alpha_mode)])."""
         def edit(doc, _):
-            base_mat = dict(doc["materials"][0])
-            base_prim = dict(doc["meshes"][0]["primitives"][0])
+            base_mat = json.loads(json.dumps(doc["materials"][0]))
+            base_prim = json.loads(json.dumps(doc["meshes"][0]["primitives"][0]))
+            old_mesh_nodes = {i for i, n in enumerate(doc["nodes"]) if "mesh" in n}
+            skin_idx = next(doc["nodes"][i]["skin"] for i in old_mesh_nodes if "skin" in doc["nodes"][i])
+            parent_node = next(
+                n for n in doc["nodes"]
+                if any(c in old_mesh_nodes for c in n.get("children", ()))
+            )
+            parent_node["children"] = [c for c in parent_node["children"] if c not in old_mesh_nodes]
+            for i in old_mesh_nodes:
+                doc["nodes"][i].pop("mesh", None)
+                doc["nodes"][i].pop("skin", None)
             doc["materials"] = []
-            doc["meshes"][0]["primitives"] = []
-            for idx, (mat_name, alpha_mode) in enumerate(specs):
-                mat = json.loads(json.dumps(base_mat))
-                mat["name"] = mat_name
-                if alpha_mode == "MASK":
-                    mat["alphaMode"] = "MASK"
-                    mat["alphaCutoff"] = 0.5
-                    mat["doubleSided"] = True
-                else:
-                    mat.pop("alphaMode", None)
-                    mat.pop("alphaCutoff", None)
-                    mat.pop("doubleSided", None)
-                doc["materials"].append(mat)
-                prim = json.loads(json.dumps(base_prim))
-                prim["material"] = idx
-                doc["meshes"][0]["primitives"].append(prim)
+            doc["meshes"] = []
+            mat_ids = {}
+            for mesh_name, mat_specs in mesh_specs:
+                prims = []
+                for mat_name, alpha_mode in mat_specs:
+                    key = (mat_name, alpha_mode)
+                    if key not in mat_ids:
+                        mat = json.loads(json.dumps(base_mat))
+                        mat["name"] = mat_name
+                        if alpha_mode == "MASK":
+                            mat["alphaMode"] = "MASK"
+                            mat["alphaCutoff"] = 0.5
+                            mat["doubleSided"] = True
+                        else:
+                            mat.pop("alphaMode", None)
+                            mat.pop("alphaCutoff", None)
+                            mat.pop("doubleSided", None)
+                        mat_ids[key] = len(doc["materials"])
+                        doc["materials"].append(mat)
+                    prim = json.loads(json.dumps(base_prim))
+                    prim["material"] = mat_ids[key]
+                    prims.append(prim)
+                mesh_idx = len(doc["meshes"])
+                doc["meshes"].append(dict(name=mesh_name, primitives=prims))
+                node_idx = len(doc["nodes"])
+                doc["nodes"].append(dict(name=mesh_name, mesh=mesh_idx, skin=skin_idx))
+                parent_node["children"].append(node_idx)
         change_glb(glb_path, edit)
+
+    @staticmethod
+    def set_figure_materials(glb_path, specs):
+        """Clone figure.glb's skinned primitive into one glTF mesh with one primitive per (material_name, alpha_mode)."""
+        Cooker.set_figure_mesh_nodes(glb_path, [("Sphere", specs)])
 
     @staticmethod
     def write_minimal_groom(export_dir, character="figure", fallback_part=None, proxy=None,
@@ -584,8 +611,8 @@ class Cooker(unittest.TestCase):
         self.assertEqual(ver, 1)
         return fb_idx
 
-    def read_rig_mesh_slots(self, rig_path):
-        """Return ordered (stream_name, used_material_names) matching loadRig()."""
+    def read_rig_mesh_stats(self, rig_path):
+        """Return ordered (stream_name, used_material_names, vertex_count, index_count) matching loadRig()."""
         raw = rig_path.read_bytes()
         magic, ver, model_n = struct.unpack_from("<3I", raw, 0)
         self.assertEqual(magic, 0x47495254)
@@ -616,8 +643,12 @@ class Cooker(unittest.TestCase):
                 inf_n, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4 + inf_n * 20
                 em_n, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4 + em_n * 36
                 if in_n > 0:
-                    slots.append((stream, sorted(used)))
+                    slots.append((stream, sorted(used), vn, in_n))
         return slots
+
+    def read_rig_mesh_slots(self, rig_path):
+        """Return ordered (stream_name, used_material_names) matching loadRig()."""
+        return [(s, mats) for s, mats, _, _ in self.read_rig_mesh_stats(rig_path)]
 
     def test_assembled_character_with_fallback_part_and_clear_mesh(self):
         fig = self.character()
@@ -674,31 +705,35 @@ class Cooker(unittest.TestCase):
         export = fig.parent
         self.write_minimal_groom(export, fallback_part=None)
 
-        # Mixed cut-out mesh with m.hair-brow alongside m.hair-scalp must refuse.
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
-            ("m.hair-brow", "MASK"),
+        # Mixed glTF mesh with m.hair-brow alongside m.hair-scalp must refuse naming the mesh and both materials.
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("HairAndBrows", [("m.hair-scalp", "MASK"), ("m.hair-brow", "MASK")]),
         ])
-        self.cook("figure.glb", "m.hair-brow", "fallbackMeshIndex", "only hair cards")
+        self.cook("figure.glb", "HairAndBrows", "m.hair-scalp", "m.hair-brow")
 
-        # Mixed cut-out mesh with non-m.hair lash material alongside m.hair-scalp must also refuse.
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
-            ("m.lash", "MASK"),
+        # Mixed glTF mesh with non-m.hair lash material alongside m.hair-scalp must also refuse.
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("HairAndLash", [("m.hair-scalp", "MASK"), ("m.lash", "MASK")]),
         ])
-        self.cook("figure.glb", "m.lash", "fallbackMeshIndex", "only hair cards")
+        self.cook("figure.glb", "HairAndLash", "m.hair-scalp", "m.lash")
 
-        # Pure hair-card masked mesh inside assembled figure.glb cooks cleanly.
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
+        # Separate cards-only glTF mesh beside brows and body splits cleanly into its own hair-card mesh.
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Brows", [("m.hair-brow", "MASK")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
         ])
         self.cook()
         fb_idx = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
         slots = self.read_rig_mesh_slots(self.out / "figure.rig")
-        self.assertEqual(slots[fb_idx], ("masked", ["m.hair-scalp"]))
+        self.assertEqual(slots, [
+            ("solid", ["m.skin-head"]),
+            ("masked", ["m.hair-brow"]),
+            ("masked", ["m.hair-scalp"]),
+        ])
+        self.assertEqual(fb_idx, 2)
 
     def test_sim_inputs_beside_assembled_character_not_drawn_or_ignored(self):
         fig = self.character()
@@ -719,14 +754,13 @@ class Cooker(unittest.TestCase):
         fig = self.character()
         export = fig.parent
         # Non-default prefix ("m.hair" and "m.") must still exclude m.hair-brow and m.hair-tie.
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
-            ("m.hair-brow", "MASK"),
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("HairMix", [("m.hair-scalp", "MASK"), ("m.hair-brow", "MASK")]),
         ])
         for prefix in ("m.hair", "m."):
             self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix=prefix)
-            self.cook("figure.glb", "m.hair-brow", "fallbackMeshIndex", "only hair cards")
+            self.cook("figure.glb", "HairMix", "m.hair-scalp", "m.hair-brow")
 
         # Assembled file with only m.hair-brow + m.hair-tie alongside fallback_part must succeed under non-default prefix.
         hair = export / "figure-hair.glb"
@@ -744,20 +778,19 @@ class Cooker(unittest.TestCase):
         # Whole-word non-card exclusions (including Blender ".001" and "-left" suffixes) stay excluded.
         for non_card in ("m.hair-brow.001", "m.hair-brows", "m.hair-lash", "m.hair-lash-left",
                          "m.hair-lashes", "m.hair-tie.001", "m.hair-ties"):
-            self.set_figure_materials(fig, [
-                ("m.skin-head", "OPAQUE"),
-                ("m.hair-scalp", "MASK"),
-                (non_card, "MASK"),
+            self.set_figure_mesh_nodes(fig, [
+                ("Body", [("m.skin-head", "OPAQUE")]),
+                ("HairMix", [("m.hair-scalp", "MASK"), (non_card, "MASK")]),
             ])
             self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-")
-            self.cook("figure.glb", non_card, "fallbackMeshIndex", "only hair cards")
+            self.cook("figure.glb", "HairMix", "m.hair-scalp", non_card)
 
         # Whole-word check must NOT swallow real hair-card names starting with "brow" or "tie".
         for real_card in ("m.hair-brown", "m.hair-browncards", "m.hair-tied-back"):
-            # 1. Alone in assembled figure.glb -> recognized as hair cards (fallbackMeshIndex recorded).
-            self.set_figure_materials(fig, [
-                ("m.skin-head", "OPAQUE"),
-                (real_card, "MASK"),
+            # 1. Cards-only glTF mesh in assembled figure.glb -> split and recorded in fallbackMeshIndex.
+            self.set_figure_mesh_nodes(fig, [
+                ("Body", [("m.skin-head", "OPAQUE")]),
+                ("Hair", [(real_card, "MASK")]),
             ])
             self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-")
             out = self.cook()
@@ -815,17 +848,21 @@ class Cooker(unittest.TestCase):
         export = fig.parent
         self.write_minimal_groom(export, fallback_part=None)
 
-        # Assembled file: opaque m.hair-cards in solid + m.hair-brow in masked -> picks solid and refuses solid mesh.
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-cards", "OPAQUE"),
-            ("m.hair-brow", "MASK"),
+        # Assembled file: opaque m.hair-cards mixed with m.skin-head in one glTF mesh refuses (rule 2).
+        self.set_figure_mesh_nodes(fig, [
+            ("HeadWithHair", [("m.skin-head", "OPAQUE"), ("m.hair-cards", "OPAQUE")]),
+            ("Brows", [("m.hair-brow", "MASK")]),
         ])
-        self.cook("figure.glb", "solid mesh", "m.skin-head")
+        self.cook("figure.glb", "HeadWithHair", "m.hair-cards", "m.skin-head")
 
         # Separate part (no assembled file): opaque m.hair-cards sharing solid mesh with m.skin-head MUST refuse (L1).
         part = export / "figure-part.glb"
         fig.rename(part)
+        self.set_figure_materials(part, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-cards", "OPAQUE"),
+            ("m.hair-brow", "MASK"),
+        ])
         self.cook("figure-part.glb", "solid mesh", "m.skin-head", "only hair cards")
 
         # Separate part with opaque m.hair-cards alone in solid (plus m.hair-brow in masked) picks solid, not brows.
@@ -855,14 +892,13 @@ class Cooker(unittest.TestCase):
     def test_l3_empty_fallback_strings_keep_guards_and_log_no_fallback(self):
         fig = self.character()
         export = fig.parent
-        # Empty fallback_part must act as null (not bypass mixed-cutout refusal).
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
-            ("m.hair-brow", "MASK"),
+        # Empty fallback_part must act as null (not bypass mixed-mesh refusal).
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("HairMix", [("m.hair-scalp", "MASK"), ("m.hair-brow", "MASK")]),
         ])
         self.write_minimal_groom(export, fallback_part="", fallback_material_prefix="m.hair-")
-        self.cook("figure.glb", "m.hair-brow", "fallbackMeshIndex")
+        self.cook("figure.glb", "HairMix", "m.hair-scalp", "m.hair-brow")
 
         # Empty fallback_material_prefix must act as null (default "m.hair-", not bypass duplicate-card refusal).
         hair = export / "figure-hair.glb"
@@ -896,22 +932,21 @@ class Cooker(unittest.TestCase):
     def test_l5_refused_groom_preserves_previous_rig_and_groom(self):
         fig = self.character()
         export = fig.parent
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
         ])
         self.write_minimal_groom(export, fallback_part=None)
         self.cook()
         rig_before = (self.out / "figure.rig").read_bytes()
         groom_before = (self.out / "figure.groom").read_bytes()
 
-        # Mutate figure.glb so its mesh key changes AND breaks groom (mixed m.hair-brow in masked mesh).
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
-            ("m.hair-brow", "MASK"),
+        # Mutate figure.glb so its Hair mesh mixes m.hair-brow -> refuses and leaves previous rig/groom untouched.
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Hair", [("m.hair-scalp", "MASK"), ("m.hair-brow", "MASK")]),
         ])
-        self.cook("figure.glb", "m.hair-brow", "fallbackMeshIndex")
+        self.cook("figure.glb", "Hair", "m.hair-scalp", "m.hair-brow")
         self.assertEqual((self.out / "figure.rig").read_bytes(), rig_before)
         self.assertEqual((self.out / "figure.groom").read_bytes(), groom_before)
 
@@ -962,9 +997,9 @@ class Cooker(unittest.TestCase):
     def test_r5_l3_removes_stale_groom_when_source_deleted(self):
         fig = self.character()
         export = fig.parent
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
         ])
         self.write_minimal_groom(export, fallback_part=None)
         self.cook()
@@ -997,9 +1032,9 @@ class Cooker(unittest.TestCase):
     def test_r5_refused_clip_preserves_previous_outputs(self):
         fig = self.character()
         export = fig.parent
-        self.set_figure_materials(fig, [
-            ("m.skin-head", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
         ])
         self.write_minimal_groom(export, fallback_part=None)
         self.cook()
@@ -1010,9 +1045,9 @@ class Cooker(unittest.TestCase):
 
         # Change figure.glb so mesh key (and therefore every clip's bind-pose key and figure.rig) WOULD change,
         # while breaking walk.glb (which sorts late alphabetically) so earlier clips would be overwritten without L5.
-        self.set_figure_materials(fig, [
-            ("m.skin-body", "OPAQUE"),
-            ("m.hair-scalp", "MASK"),
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-body", "OPAQUE")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
         ])
         change_glb(self.source / "anim/figure/walk.glb",
                    lambda doc, _: next(n for n in doc["nodes"] if n["name"] == "hips").update(name="wrong"))
@@ -1021,6 +1056,110 @@ class Cooker(unittest.TestCase):
         self.assertEqual((self.out / "figure.groom").read_bytes(), groom_before)
         clips_after = {p.name: p.read_bytes() for p in sorted((self.out / "figure").glob("*.clip"))}
         self.assertEqual(clips_after, clips_before)
+
+    def test_r6_mixed_gltf_mesh_refuses_naming_mesh_and_both_materials(self):
+        fig = self.character()
+        export = fig.parent
+        self.write_minimal_groom(export, fallback_part=None)
+
+        # Mixing hair cards with any non-hair-card material in one glTF mesh must refuse naming the mesh and both materials.
+        for mesh_name, other_mat, other_alpha in (
+            ("MixedScalpSkin", "m.skin-head", "OPAQUE"),
+            ("MixedScalpBrow", "m.hair-brow", "MASK"),
+            ("MixedScalpTie", "m.hair-tie", "OPAQUE"),
+        ):
+            self.set_figure_mesh_nodes(fig, [
+                ("Body", [("m.skin-body", "OPAQUE")]),
+                (mesh_name, [("m.hair-scalp", "MASK"), (other_mat, other_alpha)]),
+            ])
+            self.cook("figure.glb", mesh_name, "m.hair-scalp", other_mat, "mixes hair-card material")
+
+    def test_r6_two_cards_only_gltf_meshes_join_into_one_hair_mesh(self):
+        fig = self.character()
+        export = fig.parent
+        self.write_minimal_groom(export, fallback_part=None)
+
+        # Measure single cards-only glTF mesh vertex and index counts first.
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Brows", [("m.hair-brow", "MASK")]),
+            ("Tie", [("m.hair-tie", "OPAQUE")]),
+            ("HairFront", [("m.hair-front", "MASK")]),
+        ])
+        self.cook()
+        fb_single = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
+        stats_single = self.read_rig_mesh_stats(self.out / "figure.rig")
+        _, _, one_verts, one_indices = stats_single[fb_single]
+        self.assertGreater(one_verts, 0)
+        self.assertGreater(one_indices, 0)
+
+        # Now add a second cards-only glTF mesh; both must join into ONE hair mesh with summed counts.
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Brows", [("m.hair-brow", "MASK")]),
+            ("Tie", [("m.hair-tie", "OPAQUE")]),
+            ("HairFront", [("m.hair-front", "MASK")]),
+            ("HairBack", [("m.hair-back", "MASK")]),
+        ])
+        out = self.cook()
+        self.assertIn("figure: 26 joints, 2 meshes", out)
+        fb_two = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
+        stats_two = self.read_rig_mesh_stats(self.out / "figure.rig")
+        self.assertEqual(len(stats_two), 3)
+        self.assertEqual(stats_two[0][:2], ("solid", ["m.hair-tie", "m.skin-head"]))
+        self.assertEqual(stats_two[1][:2], ("masked", ["m.hair-brow"]))
+        self.assertEqual(fb_two, 2)
+        self.assertEqual(stats_two[fb_two], ("masked", ["m.hair-back", "m.hair-front"], one_verts * 2, one_indices * 2))
+
+    def test_r6_add_change_remove_groom_cache_identity(self):
+        def snapshot_dir(root):
+            return {
+                str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(root.rglob("*"))
+                if p.is_file()
+            }
+
+        fig = self.character()
+        export = fig.parent
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Brows", [("m.hair-brow", "MASK")]),
+            ("Tie", [("m.hair-tie", "OPAQUE")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
+        ])
+
+        # 1. Baseline cook with no groom file.
+        self.cook()
+        baseline = snapshot_dir(self.out)
+        self.assertNotIn("figure.groom", baseline)
+
+        # 2. Add groom file -> splits hair cards into a second .mesh and prunes the unsplit .mesh.
+        self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-")
+        out_add = self.cook()
+        self.assertIn("figure: 26 joints, 2 meshes", out_add)
+        with_groom = snapshot_dir(self.out)
+        self.assertIn("figure.groom", with_groom)
+        self.assertEqual(self.read_groom_fallback_mesh_index(self.out / "figure.groom"), 2)
+        self.assertEqual(len([k for k in with_groom if k.endswith(".mesh")]),
+                         len([k for k in baseline if k.endswith(".mesh")]) + 1)
+
+        # 3. Change groom prefix -> re-cooks split meshes and prunes old split meshes.
+        self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-scalp")
+        out_chg = self.cook()
+        self.assertIn("figure: 26 joints, 2 meshes", out_chg)
+        changed_groom = snapshot_dir(self.out)
+        self.assertNotEqual(changed_groom["figure.rig"], with_groom["figure.rig"])
+        self.assertEqual(len([k for k in changed_groom if k.endswith(".mesh")]),
+                         len([k for k in with_groom if k.endswith(".mesh")]))
+
+        # 4. Remove groom file -> removes figure.groom and stale split meshes; matches baseline byte-for-byte.
+        (export / "figure-groom.json").unlink()
+        (export / "figure-groom.bin").unlink()
+        out_rm = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes", out_rm)
+        self.assertIn("Removed stale", out_rm)
+        after_remove = snapshot_dir(self.out)
+        self.assertEqual(after_remove, baseline)
 
 
 if __name__ == "__main__":

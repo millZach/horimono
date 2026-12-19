@@ -159,6 +159,7 @@ public:
     // while suspended, step() drops queued ticks and retains only the latest pose; on resume,
     // the solver resets cleanly to the latest pose (or next step's pose) with zero stale motion.
     void setSuspended(bool suspended);
+    bool waitingForResetPose() const;
     size_t pendingTickCount() const;
     uint32_t lastSubmittedSolveTicks() const;
 

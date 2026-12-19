@@ -368,6 +368,56 @@ HairLodResolved resolveHairLod(const HairLodInput& in) {
     return out;
 }
 
+HairLadderDecision resolveHairDistanceTier(float distanceMeters, float verticalFovDegrees,
+                                           HairDistanceTier previousTier, bool hasPreviousTier) {
+    const float safeDist = std::isfinite(distanceMeters) ? std::max(0.0f, distanceMeters) : 1e6f;
+    const float clampedFov = std::isfinite(verticalFovDegrees)
+        ? std::clamp(verticalFovDegrees, 1.0f, 170.0f) : 45.0f;
+    const float tanHalf = std::tan(0.5f * glm::radians(clampedFov));
+    const float refTanHalf = std::tan(0.5f * glm::radians(45.0f));
+    const float effDist = safeDist * (tanHalf / refTanHalf);
+
+    constexpr float kCloseLimit = 1.5f;
+    constexpr float kFollowLimit = 8.0f;
+    constexpr float kFarLimit = 12.0f;
+    constexpr float kHyst = 0.05f;
+
+    float closeBound = kCloseLimit;
+    float followBound = kFollowLimit;
+    float farBound = kFarLimit;
+    if (hasPreviousTier) {
+        const uint8_t prev = static_cast<uint8_t>(previousTier);
+        closeBound = kCloseLimit * (prev <= 0u ? (1.0f + kHyst) : (1.0f - kHyst));
+        followBound = kFollowLimit * (prev <= 1u ? (1.0f + kHyst) : (1.0f - kHyst));
+        farBound = kFarLimit * (prev <= 2u ? (1.0f + kHyst) : (1.0f - kHyst));
+    }
+
+    HairLadderDecision out{};
+    out.domStride = 8u;
+    if (effDist <= closeBound) {
+        out.tier = HairDistanceTier::close;
+        out.activeStrandCount = 35000u;
+        out.domSize = 512u;
+        out.visible = true;
+    } else if (effDist <= followBound) {
+        out.tier = HairDistanceTier::follow;
+        out.activeStrandCount = 20000u;
+        out.domSize = 256u;
+        out.visible = true;
+    } else if (effDist <= farBound) {
+        out.tier = HairDistanceTier::far;
+        out.activeStrandCount = 10000u;
+        out.domSize = 0u;
+        out.visible = true;
+    } else {
+        out.tier = HairDistanceTier::cards;
+        out.activeStrandCount = 0u;
+        out.domSize = 0u;
+        out.visible = false;
+    }
+    return out;
+}
+
 bool ProxyRebuildTracker::shouldRebuild(float currentSurfaceArea, uint32_t currentTopologyKey) {
     const bool areaOk = std::isfinite(currentSurfaceArea) && currentSurfaceArea > 1e-6f;
     if (!built || currentTopologyKey != topologyKey) {
@@ -1066,7 +1116,8 @@ void HairRenderer::bindSceneDescriptors(Programs& programs) const {
 bool HairRenderer::predictScreenCropActive(const glm::mat4& vp, uint32_t renderWidth, uint32_t renderHeight) {
     auto& d = *impl_;
     d.readBackLiveBounds();
-    if (!d.cfg.visible || d.sim.strandCount() == 0u || renderWidth == 0u || renderHeight == 0u) return false;
+    if (!d.cfg.visible || d.sim.waitingForResetPose() || d.sim.strandCount() == 0u ||
+        renderWidth == 0u || renderHeight == 0u) return false;
     const auto lod = resolveHairLod({d.sim.strandCount(), d.cfg.activeStrandCount, d.cfg.domSize, d.cfg.domStride});
     if (lod.activeStrands == 0u) return false;
     const glm::mat4 nextHead = d.sim.nextHeadTransform(d.cfg.displayAlpha);
@@ -1085,7 +1136,7 @@ void HairRenderer::prepare(const FrameView& view) {
 }
 
 bool HairRenderer::currentWorldBox(glm::vec3& outMin, glm::vec3& outMax) const {
-    if (!impl_->cfg.visible || impl_->sim.strandCount() == 0u) return false;
+    if (!impl_->cfg.visible || impl_->sim.waitingForResetPose() || impl_->sim.strandCount() == 0u) return false;
     const glm::mat4 nextHead = impl_->sim.nextHeadTransform(impl_->cfg.displayAlpha);
     glm::vec3 lo(std::numeric_limits<float>::infinity());
     glm::vec3 hi(-std::numeric_limits<float>::infinity());
@@ -1145,6 +1196,24 @@ bool HairRenderer::worldBounds(glm::vec3& outMin, glm::vec3& outMax) const {
 void HairRenderer::recordDeform(VkCommandBuffer cmd) {
     auto& d = *impl_;
     d.activeLod = resolveHairLod({d.sim.strandCount(), d.cfg.activeStrandCount, d.cfg.domSize, d.cfg.domStride});
+
+    // If the solver resumed from suspension without a pose yet, skip strand draw and proxy update
+    // until a step()/reset() supplies the current pose so strands never appear at an old head location.
+    if (d.sim.waitingForResetPose()) {
+        d.currCropRect = {0u, 0u, 0u, 0u};
+        d.frameActive = false;
+        d.frameDomActive = false;
+        d.proxyInstActive = false;
+        HairParamsGpu params{};
+        d.activeParams = params;
+        vkCmdUpdateBuffer(cmd, d.paramsBuf.handle, 0, sizeof(params), &params);
+        memoryBarrier(cmd,
+                      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_2_UNIFORM_READ_BIT);
+        return;
+    }
 
     // 1. Run queued hair solver ticks, optional pre-display hook (e.g. poison test), and display expand + proxy deform.
     d.sim.recordSolve(cmd);

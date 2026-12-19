@@ -98,18 +98,38 @@ int main(int argc, char** argv) try {
             auto found = std::ranges::find(names, name, &tatara::ViewName::argument);
             if (found == names.end()) throw std::runtime_error("Unknown view: " + std::string(name));
             options.settings.view = static_cast<tatara::View>(found - names.begin());
-        } else if (arg == "--selftest" && value() == "window") options.testWindow = true;
-        else throw std::runtime_error("Unknown argument: " + std::string(arg));
+        } else if (arg == "--selftest") {
+            auto mode = value();
+            if (mode == "window") options.testWindow = true;
+            else if (mode == "hair-sync") options.testHairSync = true;
+            else throw std::runtime_error("Unknown selftest: " + std::string(mode));
+        } else if (arg == "--sync-hz") {
+            options.testHairSyncHz = number(value(), 15.f, 240.f);
+        } else throw std::runtime_error("Unknown argument: " + std::string(arg));
     }
     if (!options.capture.empty() && options.testWindow)
         throw std::runtime_error("--capture and --selftest window are mutually exclusive");
-    if (options.capture.empty() && (!options.timings.empty() || options.warmup || options.referenceShadowSamples || options.poisonFrame))
+    if (options.testWindow && options.testHairSync)
+        throw std::runtime_error("--selftest window and --selftest hair-sync are mutually exclusive");
+    if (!options.testHairSync && options.capture.empty() &&
+        (!options.timings.empty() || options.warmup || options.referenceShadowSamples || options.poisonFrame))
         throw std::runtime_error("--timings, --warmup, --reference-shadows and --poison-history need --capture");
     if (options.referenceShadowSeed && !options.referenceShadowSamples)
         throw std::runtime_error("--reference-seed needs --reference-shadows");
     if (!script.empty()) options.script = yard::readScript(script);
-    if (options.capture.empty() && framesSet) options.maxWindowFrames = options.frames;
-    if (!options.capture.empty() && !requestedScale) options.renderScale.automatic = false;
+    if (options.capture.empty() && !options.testHairSync && framesSet) options.maxWindowFrames = options.frames;
+    if ((!options.capture.empty() || options.testHairSync) && !requestedScale) options.renderScale.automatic = false;
+    if (options.testHairSync && options.testHairSyncHz == 0.f) {
+        const std::string baseCapture = options.capture;
+        for (float hz : {45.f, 90.f, 144.f}) {
+            tatara::Options runOpt = options;
+            runOpt.testHairSyncHz = hz;
+            runOpt.capture = (hz == 90.f) ? baseCapture : std::string{};
+            auto world = yard::open(runOpt, art, scene, timeSet, lightAzimuthDeg, strandHair);
+            tatara::run(runOpt, std::move(world));
+        }
+        return 0;
+    }
     auto world = yard::open(options, art, scene, timeSet, lightAzimuthDeg, strandHair);
     tatara::run(options, std::move(world));
     return 0;

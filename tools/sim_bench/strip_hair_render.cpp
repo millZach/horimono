@@ -2018,6 +2018,26 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
                                                   static_cast<float>(k) / 7.0f});
             }
         }
+        // Include a small proxy triangle so State A (N draws + 0 proxy) and State B (N-1 draws + 1 proxy)
+        // hold the EXACT same TLAS instance count (N), exercising forced TLAS rebuild on topology swap.
+        {
+            const std::array<glm::vec3, 3> tri{{{0.0f, 0.27f, 0.12f}, {0.01f, 0.25f, 0.12f}, {-0.01f, 0.25f, 0.12f}}};
+            for (uint32_t vi = 0; vi < 3u; ++vi) {
+                Vertex v{};
+                v.position = tri[vi];
+                v.normal = {0.f, 0.f, 1.f};
+                v.tangent = {1.f, 0.f, 0.f, 1.f};
+                miniGroom.proxyOpaque.vertices.push_back(v);
+                miniGroom.proxyOpaque.indices.push_back(vi);
+                GroomProxyBinding b{};
+                b.guides[0] = 0u;
+                b.weights[0] = 1.f;
+                b.arcS = 0.2f;
+                b.restOffset = tri[vi] - miniGroom.guidePoints[0].restPosition;
+                miniGroom.proxyBindings.push_back(b);
+            }
+            miniGroom.proxyOpaque.objectCount = 1u;
+        }
 
         Camera fCam;
         fCam.eye = {0.08f, kHeadBindY, 1.38f};
@@ -2051,13 +2071,15 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
             r.copyCapturedRgba(outRgba);
         };
 
-        std::vector<uint8_t> imgDet, imgNoHide, imgShown, imgHidden, imgReDet;
+        std::vector<uint8_t> imgDet, imgNoHide, imgShown, imgShownSteady, imgHidden, imgHiddenSteady, imgReDet;
         // State A: detached (N draws + 0 proxy = N TLAS instances; cards visible everywhere)
         renderN(2u, false, imgDet);
+        const uint64_t tlasAfterDet = r.topLevelBuildCount();
 
         // State B: attach with fallbackObj & visible=true directly from detached -> exact same TLAS instance count
         // (N-1 draws + 1 proxy = N instances) with brow/lash/tie shifted down by 1 slot. Verify on the EXACT 1st
-        // switch frame that cards vanish everywhere while strands appear and brow/lash/tie mirror reflections hold!
+        // switch frame that cards vanish everywhere while strands appear, brow/lash/tie stay intact, and a single
+        // full TLAS rebuild occurs on the switch frame (followed by 0 rebuilds on the next steady frame).
         r.attachHair(&simFb, {-0.12f, 0.16f, 0.04f}, {0.12f, 0.34f, 0.16f}, fallbackObj);
         HairFrameConfig cfgFb{};
         cfgFb.activeStrandCount = kMiniStrands;
@@ -2065,12 +2087,19 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         cfgFb.visible = true;
         r.setHairConfig(cfgFb);
         renderN(1u, true, imgShown);
+        const uint64_t tlasAfterSwitchShown = r.topLevelBuildCount();
         const glm::uvec4 switchCrop = r.hairRenderer()->lastCropRect();
+        renderN(1u, true, imgShownSteady);
+        const uint64_t tlasAfterSteadyShown = r.topLevelBuildCount();
 
-        // State C: attached & hidden -> verify on the EXACT 1st switch frame that cards return everywhere.
+        // State C: attached & hidden -> verify on the EXACT 1st switch frame that cards return everywhere,
+        // with +1 full TLAS rebuild on the switch frame and 0 on the next steady frame.
         cfgFb.visible = false;
         r.setHairConfig(cfgFb);
         renderN(1u, false, imgHidden);
+        const uint64_t tlasAfterSwitchHidden = r.topLevelBuildCount();
+        renderN(1u, false, imgHiddenSteady);
+        const uint64_t tlasAfterSteadyHidden = r.topLevelBuildCount();
 
         // State D: detached -> Object::hidden cleared and cards stay visible everywhere.
         r.detachHair();
@@ -2219,7 +2248,21 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
                   << "kept(brow=" << browDet << "->" << browShown
                   << ", lash=" << lashDet << "->" << lashShown
                   << ", tie=" << tieDet << "->" << tieShown
-                  << ", keptMirror=" << keptMirDet << "->" << keptMirShown << "->" << keptMirHidden << ")\n";
+                  << ", keptMirror=" << keptMirDet << "->" << keptMirShown << "->" << keptMirHidden
+                  << "), tlasBuilds(det=" << tlasAfterDet << ", swShown=" << tlasAfterSwitchShown
+                  << ", steadyShown=" << tlasAfterSteadyShown << ", swHidden=" << tlasAfterSwitchHidden
+                  << ", steadyHidden=" << tlasAfterSteadyHidden << ")\n";
+
+        if (tlasAfterDet != 1u || tlasAfterSwitchShown != tlasAfterDet + 1u ||
+            tlasAfterSteadyShown != tlasAfterSwitchShown ||
+            tlasAfterSwitchHidden != tlasAfterSteadyShown + 1u ||
+            tlasAfterSteadyHidden != tlasAfterSwitchHidden) {
+            throw std::runtime_error("Fallback switch TLAS rebuild count mismatch: det=" + std::to_string(tlasAfterDet) +
+                                     ", swShown=" + std::to_string(tlasAfterSwitchShown) +
+                                     ", steadyShown=" + std::to_string(tlasAfterSteadyShown) +
+                                     ", swHidden=" + std::to_string(tlasAfterSwitchHidden) +
+                                     ", steadyHidden=" + std::to_string(tlasAfterSteadyHidden));
+        }
 
         if (fbRasterDet < 500u || fbMirrorDet < 100u || cardShadowPx < 300u || fbShadowDropDet < 25.0) {
             throw std::runtime_error("Fallback mesh test setup failed: detached card not visible in raster/mirror/shadow");
@@ -2239,10 +2282,10 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
                                      ", filteredSwitchDrop=" + std::to_string(filteredSwitchShadowDrop) +
                                      ", strandsSwitchPx=" + std::to_string(strandsOnSwitchFramePx));
         }
-        // Brows, lashes, and tie cord must never be hidden in raster OR in the mirror (verifies TLAS rebuild).
+        // Brows, lashes, and tie cord must never be hidden in raster OR in the mirror.
         if (browShown * 100u < browDet * 95u || lashShown * 100u < lashDet * 95u || tieShown * 100u < tieDet * 95u ||
             keptMirShown * 100u < keptMirDet * 90u) {
-            throw std::runtime_error("Fallback mesh suppression hid/corrupted non-card meshes (brow/lash/tie or mirror TLAS)");
+            throw std::runtime_error("Fallback mesh suppression hid/corrupted non-card meshes (brow/lash/tie or mirror)");
         }
         // Direction 2: on the EXACT switch frame when strands hide or detach, hair cards return everywhere.
         if (fbRasterHidden * 100u < fbRasterDet * 95u || fbMirrorHidden * 100u < fbMirrorDet * 95u ||
@@ -2320,7 +2363,8 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
             rH.draw(camH, nullptr, false, 1.0f / 60.0f);
         }
 
-        // Path A: hide hair and keep stepping 600 ticks under strong wind while moving to poseB (< 1.5 m).
+        // Path A: hide hair and keep stepping 600 ticks under strong wind while moving to poseB (< 1.5 m),
+        // interleaving a hidden draw every 10th tick to match the real game loop.
         cfgH.visible = false;
         rH.setHairConfig(cfgH);
         for (uint32_t t = 0; t < 600u; ++t) {
@@ -2328,6 +2372,7 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
             const glm::mat4 rt = glm::translate(glm::mat4(1.0f), {0.40f * u, 0.0f, 0.0f}) *
                                  glm::rotate(glm::mat4(1.0f), glm::radians(75.0f * u), glm::vec3(0.0f, 1.0f, 0.0f));
             drvH.stepTick(rig.pose(rt, static_cast<float>(6u + t) / 60.0f), gustWind, simH);
+            if (((t + 1u) % 10u) == 0u) rH.draw(camH, nullptr, false, 1.0f / 60.0f);
         }
         const size_t queuedWhileHidden = simH.pendingTickCount();
         if (queuedWhileHidden != 0u) {
@@ -2344,12 +2389,22 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         hiddenHeadMotionErrA = std::max(poseBHeadErr, maxMatDiff(simH.previousHeadTransform(), simH.headTransform()));
         hiddenResetErrMmA = maxRenderPosErrMm(simH, bundle.groom);
 
-        // Path B: hide hair, pause stepping for 10 frames, then re-show and step 1 tick directly at poseA (0.40 m away).
+        // Path B: hide hair, pause stepping for 10 frames, then re-show:
+        //   (b1) drawing before any step() arrives must skip strand draw (empty crop, waitingForResetPose == true),
+        //   (b2) stepping 1 tick at poseA (0.40 m away) must then reset cleanly to poseA with zero stale motion.
         cfgH.visible = false;
         rH.setHairConfig(cfgH);
         for (uint32_t f = 0; f < 10u; ++f) rH.draw(camH, nullptr, false, 1.0f / 60.0f);
         cfgH.visible = true;
         rH.setHairConfig(cfgH);
+        rH.draw(camH, nullptr, false, 1.0f / 60.0f);
+        const bool waitedBeforeTick = simH.waitingForResetPose();
+        const glm::uvec4 cropWhileWaiting = rH.hairRenderer()->lastCropRect();
+        if (!waitedBeforeTick || cropWhileWaiting.z != 0u || cropWhileWaiting.w != 0u) {
+            throw std::runtime_error("Re-shown paused hair drew at old pose before receiving a tick: waiting=" +
+                                     std::to_string(waitedBeforeTick) + ", crop=" +
+                                     std::to_string(cropWhileWaiting.z) + "x" + std::to_string(cropWhileWaiting.w));
+        }
         drvH.stepTick(rig.pose(poseA, 12.0f), gustWind, simH);
         rH.draw(camH, nullptr, false, 1.0f / 60.0f);
         hiddenSubmittedTicksB = simH.lastSubmittedSolveTicks();
@@ -2460,6 +2515,110 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         }
     }
 
+    // 11. Emissive object placed AFTER a hidden object + hidden lamp zero-light check:
+    //     Verifies LightPicker packs visible draw indices to match World::update (indirect.hlsli emissionWeight)
+    //     and suppresses all light from hidden emissive objects.
+    uint64_t lampAfterHiddenDiffPx = 0u, hiddenLampDiffPx = 0u;
+    double lampVisibleLuma = 0.0, lampHiddenLuma = 0.0;
+    {
+        constexpr uint32_t kLW = 320u, kLH = 180u;
+        auto makeLampScene = [&](bool includeHiddenDummy, bool hideLamp, bool includeLamp) {
+            Scene s = buildHairTestScene({0.0f, -1.0f, 0.0f}, false, nullptr, false);
+            s.sun = {22.0f, {0.0f, -1.0f, 0.0f}, {0.f, 0.f, 0.f}, 0.0f, 0.5f};
+            s.environment.sun.irradiance = 0.0f;
+            s.environment.moon.irradiance = 0.0f;
+            s.environment.skyNight = s.environment.skyDay = {0.f, 0.f, 0.f};
+            s.environment.groundNight = s.environment.groundDay = {0.f, 0.f, 0.f};
+            s.lights.clear();
+            // Closed matte diffuse dark box so the strip lamp is the sole light source.
+            Mesh room{};
+            room.objectCount = 1u;
+            appendBox(room, {0.0f, 1.4f, -1.2f}, {3.0f, 2.0f, 0.05f}, 1u); // back wall
+            appendBox(room, {0.0f, 1.4f,  2.4f}, {3.0f, 2.0f, 0.05f}, 1u); // behind camera
+            appendBox(room, {0.0f, 0.0f,  0.6f}, {3.0f, 0.05f, 2.4f}, 1u); // floor
+            appendBox(room, {0.0f, 2.6f,  0.6f}, {3.0f, 0.05f, 2.4f}, 1u); // ceiling
+            appendBox(room, {-2.4f, 1.4f, 0.6f}, {0.05f, 2.0f, 2.4f}, 1u); // left wall
+            appendBox(room, { 2.4f, 1.4f, 0.6f}, {0.05f, 2.0f, 2.4f}, 1u); // right wall
+            s.meshes[0] = std::move(room);
+            const glm::mat4 under = glm::translate(glm::mat4(1.0f), {0.0f, -20.0f, 0.0f});
+            s.objects[1].transform = s.objects[1].previous = under;
+            s.objects[2].transform = s.objects[2].previous = under;
+
+            if (includeHiddenDummy) {
+                Mesh dummy{};
+                dummy.objectCount = 1u;
+                appendBox(dummy, {0.0f, -10.0f, 5.0f}, {0.1f, 0.1f, 0.1f}, 1u);
+                s.meshes.push_back(std::move(dummy));
+                Object dObj{static_cast<uint32_t>(s.meshes.size() - 1u), glm::mat4(1.0f), glm::mat4(1.0f)};
+                dObj.hidden = true;
+                s.objects.push_back(dObj);
+            }
+            if (includeLamp) {
+                Material lampMat = s.materials[1];
+                lampMat.color = {0.05f, 0.05f, 0.05f};
+                lampMat.emissiveColor = {28.0f, 24.0f, 18.0f};
+                lampMat.emission = {1.0f, 1.0f};
+                lampMat.emissiveMap = noTexture;
+                s.materials.push_back(lampMat);
+                const uint32_t lampMatIdx = static_cast<uint32_t>(s.materials.size() - 1u);
+
+                // Long strip lamp whose ends (+/-1.1 m) extend far beyond its emitter radius (0.14 m),
+                // so indirect.hlsli emissionWeight relies on exact instance-ID matching.
+                Mesh lamp{};
+                lamp.objectCount = 1u;
+                appendBox(lamp, {0.0f, 1.55f, -0.55f}, {1.10f, 0.08f, 0.05f}, lampMatIdx);
+                lamp.emitters.push_back({{0.0f, 1.55f, -0.55f}, 0.14f, {1.f, 1.f, 1.f}, 0.44f, lampMatIdx});
+                s.meshes.push_back(std::move(lamp));
+                Object lObj{static_cast<uint32_t>(s.meshes.size() - 1u), glm::mat4(1.0f), glm::mat4(1.0f)};
+                lObj.hidden = hideLamp;
+                s.objects.push_back(lObj);
+            }
+            return s;
+        };
+
+        Camera lCam;
+        lCam.eye = {0.0f, 1.15f, 1.10f};
+        lCam.verticalFov = 50.0f;
+        lCam.aimAt({0.0f, 1.15f, -1.20f});
+        Options lOpt = makeCaptureOptions(kLW, kLH);
+        lOpt.settings.hours = 22.0f;
+
+        auto renderLamp = [&](bool withHiddenDummy, bool hideLamp, bool includeLamp, std::vector<uint8_t>& outRgba) {
+            Scene scL = makeLampScene(withHiddenDummy, hideLamp, includeLamp);
+            Renderer rL(gpu, scL, lOpt);
+            for (uint32_t f = 0; f < 16u; ++f) rL.draw(lCam, nullptr, f == 15u, 1.0f / 60.0f);
+            rL.copyCapturedRgba(outRgba);
+        };
+        std::vector<uint8_t> imgRef, imgAfterHidden, imgNoLamp, imgHiddenLamp;
+        renderLamp(false, false, true, imgRef);
+        renderLamp(true, false, true, imgAfterHidden);
+        renderLamp(false, false, false, imgNoLamp);
+        renderLamp(false, true, true, imgHiddenLamp);
+
+        double sumVis = 0.0, sumHid = 0.0;
+        for (size_t i = 0; i < imgRef.size(); i += 4u) {
+            sumVis += 0.2126 * imgRef[i] + 0.7152 * imgRef[i + 1] + 0.0722 * imgRef[i + 2];
+            sumHid += 0.2126 * imgHiddenLamp[i] + 0.7152 * imgHiddenLamp[i + 1] + 0.0722 * imgHiddenLamp[i + 2];
+            if (imgRef[i] != imgAfterHidden[i] || imgRef[i + 1] != imgAfterHidden[i + 1] || imgRef[i + 2] != imgAfterHidden[i + 2])
+                ++lampAfterHiddenDiffPx;
+            if (imgNoLamp[i] != imgHiddenLamp[i] || imgNoLamp[i + 1] != imgHiddenLamp[i + 1] || imgNoLamp[i + 2] != imgHiddenLamp[i + 2])
+                ++hiddenLampDiffPx;
+        }
+        const double pxCnt = static_cast<double>(size_t(kLW) * kLH);
+        lampVisibleLuma = sumVis / pxCnt;
+        lampHiddenLuma = sumHid / pxCnt;
+        std::cout << "Hidden-object emitter check: lampAfterHiddenDiffPx=" << lampAfterHiddenDiffPx
+                  << ", hiddenLampDiffPx=" << hiddenLampDiffPx
+                  << ", visibleLuma=" << std::fixed << std::setprecision(2) << lampVisibleLuma
+                  << "/255, hiddenLuma=" << lampHiddenLuma << "/255\n";
+        if (lampVisibleLuma < 20.0 || lampAfterHiddenDiffPx != 0u || hiddenLampDiffPx != 0u || lampHiddenLuma > 2.0) {
+            throw std::runtime_error("Hidden-object emitter check failed: lampAfterHiddenDiffPx=" +
+                                     std::to_string(lampAfterHiddenDiffPx) + ", hiddenLampDiffPx=" +
+                                     std::to_string(hiddenLampDiffPx) + ", visibleLuma=" +
+                                     std::to_string(lampVisibleLuma) + ", hiddenLuma=" + std::to_string(lampHiddenLuma));
+        }
+    }
+
     return {
         {"poison_tripwire_detected_px", trippedRaw.historyPixels},
         {"poison_non_finite_raw", poisonGuideRaw.rawPixels + recRaw.rawPixels},
@@ -2487,6 +2646,10 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         {"shadows_off_dom_ms", shadowsOffDomMs},
         {"crop_peak_alloc", {cropPeakAlloc.x, cropPeakAlloc.y}},
         {"crop_shrunk_alloc", {cropShrunkAlloc.x, cropShrunkAlloc.y}},
+        {"lamp_after_hidden_diff_px", lampAfterHiddenDiffPx},
+        {"hidden_lamp_diff_px", hiddenLampDiffPx},
+        {"lamp_visible_luma", lampVisibleLuma},
+        {"lamp_hidden_luma", lampHiddenLuma},
         {"fallback_card_raster_det", fbRasterDet},
         {"fallback_card_raster_no_hide", fbRasterNoHide},
         {"fallback_card_raster_shown", fbRasterShown},

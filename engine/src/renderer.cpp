@@ -798,7 +798,17 @@ void Renderer::parameters(const Camera& camera, float dt) {
                 glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
                 expandBox(obj.transform, range.minBounds, range.maxBounds, lo, hi);
                 expandBox(obj.previous, range.minBounds, range.maxBounds, lo, hi);
-                if (!std::isfinite(lo.x) || !inSunCorridor(lo, hi)) continue;
+                if (!std::isfinite(lo.x)) continue;
+                if (range.skinned) {
+                    const float pad = 0.65f;
+                    lo -= glm::vec3(pad);
+                    hi += glm::vec3(pad);
+                } else if (range.wind && range.windFade > 0.f && scene_.wind.strength > 0.f) {
+                    const float pad = 0.25f;
+                    lo -= glm::vec3(pad);
+                    hi += glm::vec3(pad);
+                }
+                if (!inSunCorridor(lo, hi)) continue;
                 dirty.add(lo, hi, -1.f, glm::vec3(obj.transform[3]), 3u, false);
             }
             if (graphHasHair_) {

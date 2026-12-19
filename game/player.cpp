@@ -155,6 +155,16 @@ void Player::step(const tatara::Input& input) {
     }
 }
 
+tatara::SimulationTickPose Player::tickPose(const Pose& pose) const {
+    tatara::SimulationTickPose out;
+    out.root = glm::mat4_cast(glm::angleAxis(pose.heading, up));
+    out.root[3] = glm::vec4(pose.feet, 1);
+    out.skinJoints.resize(rig.skeleton.size(), glm::mat4(1));
+    tatara::modelMatrices(rig.skeleton, pose.joints, out.skinJoints);
+    for (size_t i = 0; i < rig.skeleton.size(); ++i) out.skinJoints[i] *= rig.skeleton[i].inverseBind;
+    return out;
+}
+
 void Player::update(tatara::Frame frame) {
     const auto& input = frame.input;
     if (input.secondary && !inspecting) {
@@ -175,13 +185,22 @@ void Player::update(tatara::Frame frame) {
     // button cannot re-trigger on landing or on a second tick this frame.
     jumpRequested |= input.primary && !wasJumping;
     wasJumping = input.primary;
+    if (frame.simSteps) {
+        frame.simSteps->active = true;
+        if (!simSeeded) {
+            frame.simSteps->ticks.push_back(tickPose(previous));
+            simSeeded = true;
+        }
+    }
     float dt = std::clamp(frame.dt, 0.f, .25f);
     lag += dt;
     while (lag >= physicsStep) {
         step(input);
         lag -= physicsStep;
+        if (frame.simSteps) frame.simSteps->ticks.push_back(tickPose(current));
     }
     float t = lag / physicsStep;
+    if (frame.simSteps) frame.simSteps->displayAlpha = t;
     auto feet = glm::mix(previous.feet, current.feet, t);
     if (frame.windFocus) *frame.windFocus = feet;
     float heading = previous.heading + t * wrapped(current.heading - previous.heading);

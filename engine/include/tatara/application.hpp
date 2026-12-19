@@ -34,6 +34,8 @@ struct Options {
     std::string title;
     bool validate = false;
     bool testWindow = false;
+    bool testHairSync = false;
+    float testHairSyncHz = 0.f;
     std::string dumpGraph{}, capture{}, timings{}, camera{};
     uint32_t width = 1920, height = 1080, frames = 64, maxWindowFrames = 0, warmup = 0, poisonFrame = 0;
     uint32_t referenceShadowSamples = 0, referenceShadowSeed = 0;

@@ -93,9 +93,23 @@ struct Object {
     // and a copied tree shares the original's slot and distance rather than
     // tracking its own. UINT32_MAX for non-wind objects.
     uint32_t windTag = UINT32_MAX;
-    // Hidden placements stay in Scene::objects (keeping indices and skinning intact)
-    // but are omitted from raster draws, ray queries, and shadow dirty boxes.
+    // Hidden placements stay in Scene::objects (keeping Scene::objects indices and
+    // skinning intact, while raster draws, ray queries, and emitter instance IDs
+    // pack visible objects only).
     bool hidden = false;
+};
+
+// One fixed-step simulation pose captured by the scene's outer clock (no game concepts).
+struct SimulationTickPose {
+    glm::mat4 root{1};
+    std::vector<glm::mat4> skinJoints; // Subject rig joint palette at this tick
+};
+
+// Fixed-step tick stream produced by a scene's update callback for downstream GPU solvers.
+struct SimulationStepStream {
+    bool active = false;                    // True when the scene drives its own fixed-step clock
+    float displayAlpha = 1.f;               // Display interpolation alpha [0, 1] matching drawn pose
+    std::vector<SimulationTickPose> ticks;  // Fixed ticks executed this frame, in order
 };
 
 struct Frame {
@@ -106,6 +120,7 @@ struct Frame {
     Input input;
     float hours = 12;
     std::optional<glm::vec3>* windFocus = nullptr;
+    SimulationStepStream* simSteps = nullptr;
 };
 
 struct Light {
@@ -211,12 +226,16 @@ struct Scene {
     std::function<void(Frame)> update;
     std::function<glm::vec3()> subjectPosition;
     std::optional<StrandHairAttachment> strandHair;
+    SimulationStepStream simSteps;
 
     void advance(float dt, float seconds, Input input = {}, float hours = 12) {
         wind.time = seconds;
+        simSteps.active = false;
+        simSteps.displayAlpha = 1.f;
+        simSteps.ticks.clear();
         if (!update) return;
         for (auto& object : objects) object.previous = object.transform;
-        update({dt, seconds, objects, materials, joints, input, hours, &wind.focus});
+        update({dt, seconds, objects, materials, joints, input, hours, &wind.focus, &simSteps});
     }
 };
 

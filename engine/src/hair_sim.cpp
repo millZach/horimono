@@ -1632,6 +1632,7 @@ void HairSimGpu::setSuspended(bool suspended) {
     }
 }
 
+bool HairSimGpu::waitingForResetPose() const { return impl_->resetOnNextStep; }
 size_t HairSimGpu::pendingTickCount() const { return impl_->pendingTicks.size(); }
 uint32_t HairSimGpu::lastSubmittedSolveTicks() const { return impl_->lastSubmittedTicks; }
 
@@ -1739,9 +1740,7 @@ void HairSimGpu::recordSolve(VkCommandBuffer cmd) {
 void HairSimGpu::recordExpand(VkCommandBuffer cmd, float displayAlpha, uint32_t activeStrandCount) {
     const float alpha = std::clamp(displayAlpha, 0.0f, 1.0f);
     impl_->renderSlot = 1u - impl_->renderSlot;
-    const glm::mat4 nextHead = impl_->resetRenderHistory
-        ? impl_->currTickHead
-        : interpolateTransform(impl_->prevTickHead, impl_->currTickHead, alpha);
+    const glm::mat4 nextHead = interpolateTransform(impl_->prevTickHead, impl_->currTickHead, alpha);
     impl_->prevDisplayHead = impl_->resetRenderHistory ? nextHead : impl_->displayHead;
     impl_->displayHead = nextHead;
 
@@ -1878,9 +1877,7 @@ glm::mat4 HairSimGpu::headTransform() const { return impl_->displayHead; }
 glm::mat4 HairSimGpu::previousHeadTransform() const { return impl_->prevDisplayHead; }
 glm::mat4 HairSimGpu::nextHeadTransform(float displayAlpha) const {
     const float alpha = std::clamp(displayAlpha, 0.0f, 1.0f);
-    return impl_->resetRenderHistory
-        ? impl_->currTickHead
-        : interpolateTransform(impl_->prevTickHead, impl_->currTickHead, alpha);
+    return interpolateTransform(impl_->prevTickHead, impl_->currTickHead, alpha);
 }
 
 const HairSimConfig& HairSimGpu::config() const { return impl_->config; }

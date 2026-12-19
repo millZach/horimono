@@ -458,3 +458,60 @@ TEST_CASE("WindPool enforces maxActiveRanges and maxActiveTris budgets with smoo
     CHECK(byTris.candidates[3].slot == -1);
     CHECK(byTris.candidates[4].slot == -1);
 }
+
+TEST_CASE("hidden objects pack emitter draw indices and emit no light") {
+    tatara::Scene scene;
+    tatara::Material plain{};
+    tatara::Material lampMat{};
+    lampMat.emissiveColor = {20.f, 18.f, 14.f};
+    scene.materials = {plain, lampMat};
+
+    tatara::Mesh nonEmitter;
+    tatara::Mesh lampMesh;
+    lampMesh.emitters.push_back({{0.f, 0.f, 0.f}, 0.25f, {1.f, 1.f, 1.f}, 1.0f, 1u});
+    scene.meshes = {nonEmitter, lampMesh};
+
+    auto placeAt = [](uint32_t mesh, glm::vec3 pos) {
+        tatara::Object o{};
+        o.mesh = mesh;
+        o.transform = o.previous = glm::translate(glm::mat4(1.f), pos);
+        return o;
+    };
+    // Object 0: non-emitter (toggled hidden); Object 1: lamp A (toggled hidden);
+    // Object 2: lamp B placed AFTER both hidden candidates.
+    scene.objects = {
+        placeAt(0u, {0.f, 0.f, -3.f}),
+        placeAt(1u, {-1.f, 0.f, -3.f}),
+        placeAt(1u, {+1.f, 0.f, -3.f}),
+    };
+
+    tatara::Camera camera;
+    camera.eye = {0.f, 0.f, 2.f};
+    camera.aimAt({0.f, 0.f, -3.f});
+    tatara::LightPicker picker;
+
+    // 1. All visible: lamp A is draw 1, lamp B is draw 2.
+    auto allVis = picker.select(scene, camera, 1.f, 0.f, 1.f / 60.f);
+    REQUIRE(allVis.size() == 2u);
+    CHECK(allVis[0].instance == 1u);
+    CHECK(allVis[1].instance == 2u);
+    const glm::vec3 lampBIntensity = allVis[1].intensity;
+
+    // 2. Hide non-emitter object 0: lamp A shifts to draw 0, lamp B shifts to draw 1.
+    scene.objects[0].hidden = true;
+    auto cardHidden = picker.select(scene, camera, 1.f, 0.f, 1.f / 60.f);
+    REQUIRE(cardHidden.size() == 2u);
+    CHECK(cardHidden[0].instance == 0u);
+    CHECK(cardHidden[1].instance == 1u);
+    CHECK(glm::distance(cardHidden[1].intensity, lampBIntensity) < 1e-4f);
+
+    // 3. Unhide object 0 and hide lamp A (object 1): lamp A emits zero light, and lamp B
+    //    shifts to draw 1 without losing its pool level.
+    scene.objects[0].hidden = false;
+    scene.objects[1].hidden = true;
+    auto lampHidden = picker.select(scene, camera, 1.f, 0.f, 1.f / 60.f);
+    REQUIRE(lampHidden.size() == 1u);
+    CHECK(lampHidden[0].position.x == doctest::Approx(1.f));
+    CHECK(lampHidden[0].instance == 1u);
+    CHECK(glm::distance(lampHidden[0].intensity, lampBIntensity) < 1e-4f);
+}

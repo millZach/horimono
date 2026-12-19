@@ -460,3 +460,59 @@ TEST_CASE("hair_render: loadGroom resolves exclusive fallbackMeshIndex separate 
     CHECK(sawBrowSeparate);
     CHECK(sawTieSeparate);
 }
+
+TEST_CASE("hair_render: resolveHairDistanceTier FOV normalization and 5 percent hysteresis") {
+    // Initial selection (no previous tier) at 45 deg reference FOV.
+    auto d0 = resolveHairDistanceTier(1.49f, 45.f);
+    CHECK(d0.tier == HairDistanceTier::close);
+    CHECK(d0.activeStrandCount == 35000u);
+    CHECK(d0.domSize == 512u);
+    CHECK(d0.visible);
+
+    auto d1 = resolveHairDistanceTier(1.51f, 45.f);
+    CHECK(d1.tier == HairDistanceTier::follow);
+    CHECK(d1.activeStrandCount == 20000u);
+    CHECK(d1.domSize == 256u);
+    CHECK(d1.visible);
+
+    auto d2 = resolveHairDistanceTier(8.01f, 45.f);
+    CHECK(d2.tier == HairDistanceTier::far);
+    CHECK(d2.activeStrandCount == 10000u);
+    CHECK(d2.domSize == 0u);
+    CHECK(d2.visible);
+
+    auto d3 = resolveHairDistanceTier(12.01f, 45.f);
+    CHECK(d3.tier == HairDistanceTier::cards);
+    CHECK(d3.activeStrandCount == 0u);
+    CHECK(d3.domSize == 0u);
+    CHECK(!d3.visible);
+
+    // FOV normalization: 37 deg close camera extends close tier to ~1.86 m;
+    // 55 deg wide camera triggers cards at ~9.5 m.
+    CHECK(resolveHairDistanceTier(1.80f, 37.f).tier == HairDistanceTier::close);
+    CHECK(resolveHairDistanceTier(1.90f, 37.f).tier == HairDistanceTier::follow);
+    CHECK(resolveHairDistanceTier(9.40f, 55.f).tier == HairDistanceTier::far);
+    CHECK(resolveHairDistanceTier(9.65f, 55.f).tier == HairDistanceTier::cards);
+
+    // +/-5% hysteresis around 1.5 m (leave close > 1.575, re-enter close < 1.425).
+    CHECK(resolveHairDistanceTier(1.57f, 45.f, HairDistanceTier::close, true).tier == HairDistanceTier::close);
+    CHECK(resolveHairDistanceTier(1.58f, 45.f, HairDistanceTier::close, true).tier == HairDistanceTier::follow);
+    CHECK(resolveHairDistanceTier(1.43f, 45.f, HairDistanceTier::follow, true).tier == HairDistanceTier::follow);
+    CHECK(resolveHairDistanceTier(1.42f, 45.f, HairDistanceTier::follow, true).tier == HairDistanceTier::close);
+
+    // +/-5% hysteresis around 8.0 m (leave follow > 8.40, re-enter follow < 7.60).
+    CHECK(resolveHairDistanceTier(8.39f, 45.f, HairDistanceTier::follow, true).tier == HairDistanceTier::follow);
+    CHECK(resolveHairDistanceTier(8.41f, 45.f, HairDistanceTier::follow, true).tier == HairDistanceTier::far);
+    CHECK(resolveHairDistanceTier(7.61f, 45.f, HairDistanceTier::far, true).tier == HairDistanceTier::far);
+    CHECK(resolveHairDistanceTier(7.59f, 45.f, HairDistanceTier::far, true).tier == HairDistanceTier::follow);
+
+    // +/-5% hysteresis around 12.0 m (leave far > 12.60, re-enter strands < 11.40).
+    CHECK(resolveHairDistanceTier(12.59f, 45.f, HairDistanceTier::far, true).tier == HairDistanceTier::far);
+    CHECK(resolveHairDistanceTier(12.61f, 45.f, HairDistanceTier::far, true).tier == HairDistanceTier::cards);
+    CHECK(resolveHairDistanceTier(11.41f, 45.f, HairDistanceTier::cards, true).tier == HairDistanceTier::cards);
+    CHECK(resolveHairDistanceTier(11.39f, 45.f, HairDistanceTier::cards, true).tier == HairDistanceTier::far);
+
+    // Multi-tier jumps land directly on the target tier in one call.
+    CHECK(resolveHairDistanceTier(15.0f, 45.f, HairDistanceTier::close, true).tier == HairDistanceTier::cards);
+    CHECK(resolveHairDistanceTier(1.0f, 45.f, HairDistanceTier::cards, true).tier == HairDistanceTier::close);
+}

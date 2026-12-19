@@ -16,6 +16,8 @@ public:
     void copyCapturedRgba(std::vector<uint8_t>& out);
     // Test/diagnostic helper: count non-finite pixels in the last captured HDR readback buffer.
     size_t countNonFiniteHdr();
+    // Test/diagnostic helper: count full top-level acceleration structure builds (excluding refits).
+    uint64_t topLevelBuildCount() const { return acceleration.topBuildCount(); }
     // Attach simulated strand hair. Attach during loading: the first attach waits for GPU idle,
     // compiles up to seven hair-aware shared shader variants, and builds initial hair targets
     // (~467 ms cold driver cache / ~7.5 ms warm cache on RTX 4060 with cooked yard scene;

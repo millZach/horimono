@@ -211,6 +211,7 @@ void Acceleration::update(VkCommandBuffer cmd, const World& world,
     top.range.primitiveCount = count;
     if (count) instanceData.write(instances.data(), instances.size() * sizeof(instances.front()));
     top.record(cmd, aligned(scratch), refit);
+    if (!refit) ++topBuildCount_;
     built = true;
 }
 } // namespace tatara

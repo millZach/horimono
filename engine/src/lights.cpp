@@ -54,10 +54,17 @@ std::span<const LightPicker::Selected> LightPicker::select(
         order.push_back(id);
     };
     for (const auto& light : scene.lights) add(light);
+    uint32_t drawIndex = 0;
     for (uint32_t i = 0; i < scene.objects.size(); ++i) {
         const auto& object = scene.objects[i];
+        if (object.hidden) {
+            for (size_t e = 0; e < scene.meshes[object.mesh].emitters.size(); ++e)
+                add(Light{{}, 0.f, {}, 0.f}, UINT32_MAX);
+            continue;
+        }
         for (const auto& emitter : scene.meshes[object.mesh].emitters)
-            add(place(emitter, object.transform, scene.materials[emitter.material]), i);
+            add(place(emitter, object.transform, scene.materials[emitter.material]), drawIndex);
+        ++drawIndex;
     }
     pool.resize(count);
 

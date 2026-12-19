@@ -34,7 +34,7 @@ struct HairFrameConfig {
     uint32_t domSize = 512;                  // Deep Opacity Map size: 512 (close), 256 (follow), or 0 (off)
     uint32_t domStride = 8;                  // Whole-strand DOM stride (wisps stay at full weight 1.0)
     float displayAlpha = 1.0f;               // Display interpolation alpha passed to HairSimGpu::recordDisplay()
-    bool visible = true;                     // False switches to plain shaders & skips all hair passes/proxy (no pipeline rebuild); pause FixedStepDriver ticks while hidden
+    bool visible = true;                     // False switches to plain shaders, skips hair passes/proxy (no pipeline rebuild), suspends solving, and resets cleanly on return
     bool resetHistory = false;               // True invalidates cropped hair TAA history for this frame
     HairMaterial material{};
 };
@@ -114,6 +114,21 @@ struct HairLodResolved {
 };
 
 HairLodResolved resolveHairLod(const HairLodInput& in);
+
+enum class HairDistanceTier : uint8_t { close = 0, follow = 1, far = 2, cards = 3 };
+
+struct HairLadderDecision {
+    HairDistanceTier tier = HairDistanceTier::cards;
+    uint32_t activeStrandCount = 0u;
+    uint32_t domSize = 0u;
+    uint32_t domStride = 8u;
+    bool visible = false;
+};
+
+// Pure FOV-normalized distance ladder (45 deg vertical FOV reference, 1.5/8.0/12.0 m limits, +/-5% hysteresis).
+HairLadderDecision resolveHairDistanceTier(float distanceMeters, float verticalFovDegrees,
+                                           HairDistanceTier previousTier = HairDistanceTier::cards,
+                                           bool hasPreviousTier = false);
 
 // Tracks proxy BLAS refit surface-area inflation (rebuilds on topology change or > 1.5x for 3 frames).
 struct ProxyRebuildTracker {

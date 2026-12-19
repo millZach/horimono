@@ -15,6 +15,7 @@ public:
                 std::span<const VkAccelerationStructureInstanceKHR> extraInstances = {});
     void invalidateTop() { built = false; }
     uint32_t capacity() const { return instanceCapacity; }
+    uint64_t topBuildCount() const { return topBuildCount_; }
     VkAccelerationStructureKHR handle() const { return top.handle; }
 
 private:
@@ -40,6 +41,7 @@ private:
     Buffer instanceData, scratch;
     VkDeviceSize alignment{}, refitBytes{};
     uint32_t instanceCapacity{};
+    uint64_t topBuildCount_{};
     bool built = false;
 };
 } // namespace tatara

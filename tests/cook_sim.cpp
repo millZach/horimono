@@ -918,3 +918,205 @@ TEST_CASE("groom cooker refuses a part holding hair-card materials in both solid
     CHECK(cookExplicit.code != 0);
     CHECK(cookExplicit.stderrText.find("both its solid mesh and its masked mesh") != std::string::npos);
 }
+
+TEST_CASE("assembled character splits cards-only glTF mesh apart from brows and tie") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("assembled_split_cards");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--layout", "assembled_cards"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    auto cookRes = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookRes.stdoutText << "\nstderr: " << cookRes.stderrText);
+    REQUIRE(cookRes.code == 0);
+
+    Scene scene;
+    Rig rig = loadRig(scene, outDir / "simtest.rig");
+    GroomAsset g;
+    {
+        cooked::Reader r(outDir / "simtest.groom");
+        cooked::groom(r, g);
+        r.finish();
+    }
+    ClothAsset c;
+    {
+        cooked::Reader r(outDir / "simtest.cloth");
+        cooked::cloth(r, c);
+        r.finish();
+    }
+
+    // 1. Hair cards are split into their own cooked mesh named by fallbackMeshIndex (object 3:
+    //    main solid=0, main masked brows=1, main clear eyes=2, split hair cards=3).
+    CHECK(rig.objectCount == 4u);
+    CHECK(g.fallbackMeshIndex == 3u);
+    REQUIRE(g.fallbackMeshIndex < rig.objectCount);
+
+    const Mesh& hairMesh = scene.meshes[scene.objects[rig.firstObject + g.fallbackMeshIndex].mesh];
+    CHECK(hairMesh.masked);
+    REQUIRE(!hairMesh.vertices.empty());
+    for (const auto& v : hairMesh.vertices) {
+        REQUIRE(v.material < scene.materialNames.size());
+        CHECK(scene.materialNames[v.material] == "m.hair-scalp");
+    }
+
+    // 2. Brows stay in the main masked mesh (object 1) and solid tie stays in the main solid mesh (object 0),
+    //    with exact vertex and index counts preserved against an unsplit no-groom cook of the same GLB.
+    const Mesh& browsMesh = scene.meshes[scene.objects[rig.firstObject + 1u].mesh];
+    CHECK(browsMesh.masked);
+    CHECK(browsMesh.vertices.size() == 4u);
+    CHECK(browsMesh.indices.size() == 6u);
+    for (const auto& v : browsMesh.vertices) {
+        REQUIRE(v.material < scene.materialNames.size());
+        CHECK(scene.materialNames[v.material] == "m.hair-brow");
+    }
+    CHECK(hairMesh.vertices.size() == 4u);
+    CHECK(hairMesh.indices.size() == 6u);
+
+    const Mesh& solidMesh = scene.meshes[scene.objects[rig.firstObject + 0u].mesh];
+    CHECK_FALSE(solidMesh.masked);
+    CHECK_FALSE(solidMesh.clear);
+    size_t tieVerts = 0u;
+    size_t tieIndices = 0u;
+    for (const auto& v : solidMesh.vertices) {
+        REQUIRE(v.material < scene.materialNames.size());
+        if (scene.materialNames[v.material] == "m.hair-tie") ++tieVerts;
+    }
+    for (uint32_t idx : solidMesh.indices) {
+        REQUIRE(idx < solidMesh.vertices.size());
+        if (scene.materialNames[solidMesh.vertices[idx].material] == "m.hair-tie") ++tieIndices;
+    }
+    CHECK(tieVerts == 4u);
+    CHECK(tieIndices == 6u);
+
+    const Mesh& clearMesh = scene.meshes[scene.objects[rig.firstObject + 2u].mesh];
+    CHECK(clearMesh.clear);
+    CHECK(clearMesh.vertices.size() == 8u);
+    CHECK(clearMesh.indices.size() == 12u);
+
+    // Compare against cooking the exact same simtest.glb without a groom: totals must match exactly.
+    {
+        const fs::path noGroomSrc = tmp.path / "src_nogroom";
+        const fs::path noGroomOut = tmp.path / "cooked_nogroom";
+        fs::copy(srcDir, noGroomSrc, fs::copy_options::recursive);
+        const fs::path ngExp = noGroomSrc / "characters" / "simtest" / "export";
+        fs::remove(ngExp / "simtest-groom.json");
+        fs::remove(ngExp / "simtest-groom.bin");
+        auto ngCook = runCmd({cooker.string(), noGroomSrc.string(), noGroomOut.string()}, tmp.path);
+        INFO("stderr: " << ngCook.stderrText);
+        REQUIRE(ngCook.code == 0);
+        Scene ngScene;
+        Rig ngRig = loadRig(ngScene, noGroomOut / "simtest.rig");
+        REQUIRE(ngRig.objectCount == 3u);
+        const Mesh& ngSolid = ngScene.meshes[ngScene.objects[ngRig.firstObject + 0u].mesh];
+        const Mesh& ngMasked = ngScene.meshes[ngScene.objects[ngRig.firstObject + 1u].mesh];
+        const Mesh& ngClear = ngScene.meshes[ngScene.objects[ngRig.firstObject + 2u].mesh];
+        CHECK(solidMesh.vertices.size() == ngSolid.vertices.size());
+        CHECK(solidMesh.indices.size() == ngSolid.indices.size());
+        CHECK(browsMesh.vertices.size() + hairMesh.vertices.size() == ngMasked.vertices.size());
+        CHECK(browsMesh.indices.size() + hairMesh.indices.size() == ngMasked.indices.size());
+        CHECK(clearMesh.vertices.size() == ngClear.vertices.size());
+        CHECK(clearMesh.indices.size() == ngClear.indices.size());
+    }
+
+    // 3. Cloth still binds to the exact solid vertices of the main mesh even with HairCards split out.
+    std::vector<glm::vec3> restPos(c.particles.size());
+    for (size_t i = 0; i < c.particles.size(); ++i) restPos[i] = c.particles[i].restPosition;
+    REQUIRE(!c.renderRanges.empty());
+    float maxMeshErr = 0.f;
+    size_t bindOffset = 0u;
+    for (const auto& rr : c.renderRanges) {
+        REQUIRE(rr.meshIndex == 0u);
+        for (uint32_t k = 0; k < rr.renderVertexCount; ++k) {
+            const auto& rb = c.renderBindings[bindOffset++];
+            REQUIRE(rb.renderVertex < solidMesh.vertices.size());
+            const auto& v = solidMesh.vertices[rb.renderVertex];
+            CHECK(scene.materialNames[v.material] == "m.cloth-linen");
+            maxMeshErr = std::max(maxMeshErr, glm::distance(evalClothTransfer(c, rb, restPos), v.position));
+        }
+    }
+    CHECK(bindOffset == c.renderBindings.size());
+    CHECK(maxMeshErr < 1e-6f);
+}
+
+TEST_CASE("blocked cloth write removes old cloth before rig update and blocked stale cloth removal fails") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("cloth_r8_l4_l6");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+    const fs::path expDir = srcDir / "characters" / "simtest" / "export";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--layout", "assembled_cards"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    auto cook1 = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO(cook1.stderrText);
+    REQUIRE(cook1.code == 0);
+    const auto rigBefore = readRawBytes(outDir / "simtest.rig");
+    REQUIRE(fs::is_regular_file(outDir / "simtest.cloth"));
+
+    // 1. Change rig (remove groom so rig drops from 2 models to 1) while blocking simtest.cloth write:
+    //    cook fails, new rig is saved, and old simtest.cloth was removed before renaming rig into place.
+    fs::remove(expDir / "simtest-groom.json");
+    fs::remove(expDir / "simtest-groom.bin");
+    const fs::path clothTmpBlocker = outDir / "simtest.cloth.tmp";
+    fs::create_directory(clothTmpBlocker);
+    auto cookBlocked = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookBlocked.stdoutText << "\nstderr: " << cookBlocked.stderrText);
+    CHECK(cookBlocked.code != 0);
+    CHECK(cookBlocked.stderrText.find("Cannot write") != std::string::npos);
+    CHECK(cookBlocked.stderrText.find("simtest.cloth.tmp") != std::string::npos);
+    CHECK(readRawBytes(outDir / "simtest.rig") != rigBefore);
+    CHECK_FALSE(fs::exists(outDir / "simtest.cloth"));
+    fs::remove(clothTmpBlocker);
+
+    // 2. Recover cleanly, then delete cloth source (rig does NOT change) and block stale simtest.cloth removal:
+    //    must fail the cook with "Cannot remove old" (L4).
+    auto cookRecover = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO(cookRecover.stderrText);
+    REQUIRE(cookRecover.code == 0);
+    REQUIRE(fs::is_regular_file(outDir / "simtest.cloth"));
+
+    fs::remove(expDir / "simtest-cloth.json");
+    fs::remove(expDir / "simtest-cloth.glb");
+    const fs::path clothPath = outDir / "simtest.cloth";
+    fs::remove(clothPath);
+    fs::create_directory(clothPath);
+    { std::ofstream f(clothPath / "lock"); f << "x"; }
+    auto cookStaleBlocked = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookStaleBlocked.stdoutText << "\nstderr: " << cookStaleBlocked.stderrText);
+    CHECK(cookStaleBlocked.code != 0);
+    CHECK(cookStaleBlocked.stderrText.find("Cannot remove old") != std::string::npos);
+    CHECK(cookStaleBlocked.stderrText.find("simtest.cloth") != std::string::npos);
+    fs::remove_all(clothPath);
+
+    // 3. Also verify blocked removal of old simtest.cloth when rig WOULD change fails BEFORE overwriting rig (L3/L6).
+    auto gen2 = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                        "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                        "--layout", "assembled_cards"}, tmp.path);
+    REQUIRE(gen2.code == 0);
+    auto cookSplit = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    REQUIRE(cookSplit.code == 0);
+    const auto rigSplit = readRawBytes(outDir / "simtest.rig");
+    fs::remove(expDir / "simtest-groom.json");
+    fs::remove(expDir / "simtest-groom.bin");
+    fs::remove(clothPath);
+    fs::create_directory(clothPath);
+    { std::ofstream f(clothPath / "lock"); f << "x"; }
+    auto cookPreRigFail = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stderr: " << cookPreRigFail.stderrText);
+    CHECK(cookPreRigFail.code != 0);
+    CHECK(cookPreRigFail.stderrText.find("Cannot remove old") != std::string::npos);
+    CHECK(cookPreRigFail.stderrText.find("simtest.cloth") != std::string::npos);
+    CHECK(readRawBytes(outDir / "simtest.rig") == rigSplit);
+    fs::remove_all(clothPath);
+}

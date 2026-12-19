@@ -342,6 +342,8 @@ struct Importer {
 
     std::vector<uint32_t> palette;
     std::map<std::string, size_t> repairedTangents;
+    HairCardFilter hairFilter = HairCardFilter::all;
+    std::string_view hairPrefix{};
 
     void influences(const cgltf_primitive& prim, size_t count, Mesh& mesh) const {
         struct Set { const cgltf_accessor* weights; const cgltf_accessor* joints; };
@@ -555,6 +557,10 @@ struct Importer {
             if (!name.starts_with("col.") && source.mesh->name) name = source.mesh->name;
             CollisionMesh* hull = nullptr;
             if (name.starts_with("col.")) {
+                if (hairFilter == HairCardFilter::onlyCards) {
+                    for (auto child : std::span(source.children, source.children_count)) node(*child);
+                    return;
+                }
                 hull = &model.hulls.emplace_back();
                 hull->name = name;
             }
@@ -565,6 +571,15 @@ struct Importer {
                 transform = glm::mat4(1);
             }
             const std::string& meshName = name.empty() ? std::string("mesh") : name;
+            if (!hull && hairFilter != HairCardFilter::all && source.mesh->primitives_count > 0) {
+                const bool isCardsMesh =
+                    classifyHairCardMesh(*source.mesh, hairPrefix) == HairCardMeshKind::cardsOnly;
+                if ((hairFilter == HairCardFilter::excludeCards && isCardsMesh) ||
+                    (hairFilter == HairCardFilter::onlyCards && !isCardsMesh)) {
+                    for (auto child : std::span(source.children, source.children_count)) node(*child);
+                    return;
+                }
+            }
             for (const auto& prim : std::span(source.mesh->primitives, source.mesh->primitives_count))
                 primitive(prim, transform, hull, meshName);
         }
@@ -594,11 +609,33 @@ Document parseGlb(Bytes glb) {
     return data;
 }
 
-Model Cache::importModel(Bytes glb, std::string_view label) {
+HairCardMeshCounts Cache::inspectHairCardMeshes(Bytes glb, std::string_view hairPrefix) const {
     auto data = parseGlb(glb);
     auto scene = data->scene ? data->scene : data->scenes;
     require(scene != nullptr, "Missing glTF scene");
-    Importer importer{*this, {}, {}, {}, {}, {}, {}};
+    HairCardMeshCounts counts{};
+    auto visit = [&](auto& self, const cgltf_node& source) -> void {
+        if (source.mesh && source.mesh->primitives_count > 0) {
+            std::string name = source.name ? source.name : "";
+            if (!name.starts_with("col.") && source.mesh->name) name = source.mesh->name;
+            if (!name.starts_with("col.")) {
+                const auto kind = classifyHairCardMesh(*source.mesh, hairPrefix);
+                if (kind == HairCardMeshKind::mixed) ++counts.mixedMeshes;
+                else if (kind == HairCardMeshKind::cardsOnly) ++counts.cardsMeshes;
+                else ++counts.otherMeshes;
+            }
+        }
+        for (auto child : std::span(source.children, source.children_count)) self(self, *child);
+    };
+    for (auto root : std::span(scene->nodes, scene->nodes_count)) visit(visit, *root);
+    return counts;
+}
+
+Model Cache::importModel(Bytes glb, std::string_view label, HairCardFilter filter, std::string_view hairPrefix) {
+    auto data = parseGlb(glb);
+    auto scene = data->scene ? data->scene : data->scenes;
+    require(scene != nullptr, "Missing glTF scene");
+    Importer importer{*this, {}, {}, {}, {}, {}, {}, filter, hairPrefix};
     if (data->skins_count) {
         auto bind = bindPose(*data);
         importer.model.skeleton = std::move(bind.skeleton);

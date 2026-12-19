@@ -340,7 +340,10 @@ std::vector<RenderSlice> extractRenderSlices(const fs::path& glbPath, const Char
             std::string effective = nodeName;
             if (!effective.starts_with("col.") && !meshName.empty()) effective = meshName;
             const bool isHull = effective.starts_with("col.");
-            if (!isHull) {
+            const bool skipSplitHairMesh = !isHull && !partInfo.splitHairPrefix.empty() &&
+                node.mesh->primitives_count > 0 &&
+                classifyHairCardMesh(*node.mesh, partInfo.splitHairPrefix) == HairCardMeshKind::cardsOnly;
+            if (!isHull && !skipSplitHairMesh) {
                 if (data->skins_count > 0) transform = glm::mat4(1.f);
                 const glm::mat3 basis(transform);
                 const float det = glm::determinant(basis);

@@ -353,6 +353,10 @@ def write_skeleton_and_body(export_dir: Path, character: str, layout: str = "def
         hb.add_mesh_node("HairCards", hc_pos, hc_idx, skin_idx=h_skin, material_idx=hair_mat,
                          normals=hc_nrm, tangents=hc_tan, uvs=hc_uv, joints=hc_j, weights=hc_w)
         hb.write(export_dir / f"{character}_hair.glb")
+    elif layout == "assembled_cards":
+        # All meshes live inside <character>.glb (built in write_cloth_sources), including HairCards
+        # as its own cards-only glTF mesh alongside separate Brows and HairTie glTF meshes.
+        pass
     elif layout == "separate":
         # Separate face GLB (solid skin + masked brows + clear cornea) sorting before hair GLB.
         fb = GlbBuilder()
@@ -562,7 +566,7 @@ def write_groom_sources(export_dir: Path, character: str, num_guides: int, guide
 
     if layout == "assembled":
         fallback_part = f"{character}_hair.glb"
-    elif layout == "separate":
+    elif layout in ("separate", "assembled_cards"):
         fallback_part = None
     else:
         fallback_part = f"{character}-body.glb"
@@ -804,8 +808,8 @@ def write_cloth_sources(export_dir: Path, character: str, preset: str, break_mod
     # 2. Build render GLB: <character>.glb (assembled, with clear eyes before clothes) or <character>-clothes.glb.
     ren_b = GlbBuilder()
     ren_skin = ren_b.add_skeleton()
-    render_glb_name = f"{character}.glb" if layout == "assembled" else f"{character}-clothes.glb"
-    if layout == "assembled":
+    render_glb_name = f"{character}.glb" if layout in ("assembled", "assembled_cards") else f"{character}-clothes.glb"
+    if layout in ("assembled", "assembled_cards"):
         skin_mat = ren_b.add_pbr_material("m.skin-head", (215, 185, 160), masked=False)
         brow_mat = ren_b.add_pbr_material("m.hair-brow", (25, 25, 30), masked=True)
         cornea_mat = ren_b.add_pbr_material("m.eye-cornea", (220, 230, 240), masked=False)
@@ -821,6 +825,11 @@ def write_cloth_sources(export_dir: Path, character: str, preset: str, break_mod
         w_pos, w_idx, w_nrm, w_tan, w_uv, w_j, w_w = make_head_quad(-0.055)
         ren_b.add_mesh_node("EyeWet", w_pos, w_idx, skin_idx=ren_skin, material_idx=wet_mat,
                             normals=w_nrm, tangents=w_tan, uvs=w_uv, joints=w_j, weights=w_w)
+        if layout == "assembled_cards":
+            hair_mat = ren_b.add_pbr_material("m.hair-scalp", (25, 25, 30), masked=True)
+            hc_pos, hc_idx, hc_nrm, hc_tan, hc_uv, hc_j, hc_w = make_head_quad(-0.08)
+            ren_b.add_mesh_node("HairCards", hc_pos, hc_idx, skin_idx=ren_skin, material_idx=hair_mat,
+                                normals=hc_nrm, tangents=hc_tan, uvs=hc_uv, joints=hc_j, weights=hc_w)
         t_pos, t_idx, t_nrm, t_tan, t_uv, t_j, t_w = make_head_quad(0.08)
         ren_b.add_mesh_node("HairTie", t_pos, t_idx, skin_idx=ren_skin, material_idx=tie_mat,
                             normals=t_nrm, tangents=t_tan, uvs=t_uv, joints=t_j, weights=t_w)
@@ -965,7 +974,7 @@ def main():
     p.add_argument("--cloth-preset", choices=("small", "standard", "large"), default="small")
     p.add_argument("--with-proxy", action="store_true")
     p.add_argument("--auto-bind", action="store_true")
-    p.add_argument("--layout", choices=("default", "assembled", "separate"), default="default")
+    p.add_argument("--layout", choices=("default", "assembled", "assembled_cards", "separate"), default="default")
     p.add_argument("--break", dest="break_mode", default="", choices=(
         "",
         "guide_zero_seg", "guide_nan",

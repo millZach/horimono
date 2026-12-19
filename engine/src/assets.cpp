@@ -221,6 +221,30 @@ glm::vec3 lightDirection(const Scene& scene, float hours) {
     return lightingAt(scene.environment, scene.sun, hours).direction;
 }
 
+GroomAsset loadGroom(const std::filesystem::path& path) {
+    try {
+        cooked::Reader input(path);
+        GroomAsset data;
+        cooked::groom(input, data);
+        input.finish();
+        require(!data.guides.empty() && !data.guidePoints.empty(), "Cooked groom has no guide strands");
+        require(!data.strands.empty() && !data.strandPoints.empty(), "Cooked groom has no render strands");
+        require(std::isfinite(data.bindGravity.x) && std::isfinite(data.bindGravity.y) &&
+                std::isfinite(data.bindGravity.z), "Cooked groom has non-finite bindGravity");
+        for (const auto& g : data.guides) {
+            require(g.pointCount >= 2u && static_cast<size_t>(g.firstPoint) + g.pointCount <= data.guidePoints.size(),
+                    "Cooked groom guide point range out of bounds");
+        }
+        for (const auto& s : data.strands) {
+            require(s.pointCount >= 2u && static_cast<size_t>(s.firstPoint) + s.pointCount <= data.strandPoints.size(),
+                    "Cooked groom strand point range out of bounds");
+        }
+        return data;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(path.string() + ": " + error.what());
+    }
+}
+
 void Rig::pose(Frame frame, glm::mat4 transform, std::span<const Transform> local) const {
     auto palette = frame.joints.subspan(firstJoint, skeleton.size());
     modelMatrices(skeleton, local, palette);

@@ -20,8 +20,12 @@ public:
     // compiles up to seven hair-aware shared shader variants, and builds initial hair targets
     // (~467 ms cold driver cache / ~7.5 ms warm cache on RTX 4060 with cooked yard scene;
     // subsequent visible=false/true toggles switch the frame graph without rebuilding pipelines).
+    // When fallbackObjectIndex != UINT32_MAX, that Scene::objects entry (the exclusive hair-card
+    // mesh identified by GroomAsset::fallbackMeshIndex) is omitted from raster, ray scene, and
+    // shadows while strand hair is visible and restored whenever strands are hidden or detached.
     void attachHair(HairSimGpu* sim, glm::vec3 localBoundsMin = {-0.26f, -0.34f, -0.26f},
-                    glm::vec3 localBoundsMax = {0.26f, 0.24f, 0.26f});
+                    glm::vec3 localBoundsMax = {0.26f, 0.24f, 0.26f},
+                    uint32_t fallbackObjectIndex = UINT32_MAX);
     void detachHair();
     void setHairConfig(const HairFrameConfig& config);
     HairRenderer* hairRenderer() { return hair_.get(); }
@@ -63,6 +67,9 @@ private:
     Buffer hairDummyParams, hairDummyDomFront, hairDummyDomBins;
     std::unique_ptr<HairRenderer> hair_;
     HairFrameConfig pendingHairConfig_{};
+    uint32_t hairFallbackObject_ = UINT32_MAX;
+    std::vector<uint8_t> previousHidden_;
+    std::vector<uint32_t> hiddenToggledObjects_;
     glm::mat4 currentVP_{1}, currentUnjitteredVP_{1}, currentPreviousVP_{1};
     glm::vec3 currentSunDir_{0, 1, 0};
     float currentSunIrradiance_ = 0.f;

@@ -162,7 +162,8 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     if (gpu.surface) inspector = std::make_unique<Overlay>(gpu_, programs);
 }
 
-void Renderer::attachHair(HairSimGpu* sim, glm::vec3 localBoundsMin, glm::vec3 localBoundsMax) {
+void Renderer::attachHair(HairSimGpu* sim, glm::vec3 localBoundsMin, glm::vec3 localBoundsMax,
+                          uint32_t fallbackObjectIndex) {
     vkDeviceWaitIdle(gpu_.device);
     if (!sim) {
         detachHair();
@@ -179,22 +180,32 @@ void Renderer::attachHair(HairSimGpu* sim, glm::vec3 localBoundsMin, glm::vec3 l
                                             false, false, true, true);
         lightHairPass = programs.compute("lightingCS", true);
     }
+    if (hairFallbackObject_ < scene_.objects.size()) {
+        scene_.objects[hairFallbackObject_].hidden = false;
+    }
+    hairFallbackObject_ = fallbackObjectIndex < scene_.objects.size() ? fallbackObjectIndex : UINT32_MAX;
     hair_ = std::make_unique<HairRenderer>(gpu_, programs, *sim, world.compressedBytes != 0,
                                            localBoundsMin, localBoundsMax);
     hair_->setConfig(pendingHairConfig_);
     hair_->bindSceneDescriptors(programs);
+    acceleration.invalidateTop();
     graph.reset();
 }
 
 void Renderer::detachHair() {
     vkDeviceWaitIdle(gpu_.device);
+    if (hairFallbackObject_ < scene_.objects.size()) {
+        scene_.objects[hairFallbackObject_].hidden = false;
+    }
     hair_.reset();
+    hairFallbackObject_ = UINT32_MAX;
     graphHasHair_ = false;
     programs.buffer(Binding::hairParams, hairDummyParams);
     programs.buffer(Binding::hairDomFront, hairDummyDomFront);
     programs.buffer(Binding::hairDomBins, hairDummyDomBins);
     programs.buffer(Binding::hairProxyVertices, world.vertices);
     programs.buffer(Binding::hairProxyIndices, world.indices);
+    acceleration.invalidateTop();
     graph.reset();
 }
 
@@ -772,6 +783,18 @@ void Renderer::parameters(const Camera& camera, float dt) {
                 const uint8_t kind = skinned ? 1u : (moved ? 3u : 2u);
                 dirty.add(lo, hi, boxStep, origin, kind, skinned || (windy && !moved));
             }
+            for (uint32_t oi : hiddenToggledObjects_) {
+                if (oi >= scene_.objects.size()) continue;
+                const auto& obj = scene_.objects[oi];
+                const uint32_t meshIdx = world.windPool.resolvedMesh(obj);
+                if (meshIdx >= world.ranges.size()) continue;
+                const auto& range = world.ranges[meshIdx];
+                glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
+                expandBox(obj.transform, range.minBounds, range.maxBounds, lo, hi);
+                expandBox(obj.previous, range.minBounds, range.maxBounds, lo, hi);
+                if (!std::isfinite(lo.x) || !inSunCorridor(lo, hi)) continue;
+                dirty.add(lo, hi, -1.f, glm::vec3(obj.transform[3]), 3u, false);
+            }
             if (graphHasHair_) {
                 glm::vec3 hLo{}, hHi{};
                 if (hair_->worldBounds(hLo, hHi) && inSunCorridor(hLo, hHi)) {
@@ -1018,6 +1041,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
                                 format != displayFormat;
     const bool hairVisible = hair_ && hair_->config().visible;
     const bool hairToggled = graph && (graphHasHair_ != hairVisible);
+    if (hairToggled) acceleration.invalidateTop();
     if (!graph || displayChanged || hairToggled ||
         graph->size().width != size.width || graph->size().height != size.height) {
         if (hair_ && !hairVisible && graphHasHair_) hair_->resetTemporalState();
@@ -1082,6 +1106,25 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     }
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
+    if (hairFallbackObject_ < scene_.objects.size()) {
+        scene_.objects[hairFallbackObject_].hidden = graphHasHair_;
+    }
+    hiddenToggledObjects_.clear();
+    bool hiddenTopologyChanged = previousHidden_.size() != scene_.objects.size();
+    if (!hiddenTopologyChanged) {
+        for (size_t i = 0; i < scene_.objects.size(); ++i) {
+            if ((previousHidden_[i] != 0u) != scene_.objects[i].hidden) {
+                hiddenToggledObjects_.push_back(static_cast<uint32_t>(i));
+                hiddenTopologyChanged = true;
+            }
+        }
+    }
+    if (hiddenTopologyChanged) {
+        previousHidden_.resize(scene_.objects.size());
+        for (size_t i = 0; i < scene_.objects.size(); ++i)
+            previousHidden_[i] = scene_.objects[i].hidden ? 1u : 0u;
+        acceleration.invalidateTop();
+    }
     world.updateWind(scene_, scene_.wind.focusPoint(), dt);
     const uint32_t capacity = world.update(scene_);
     const uint32_t needCapacity = static_cast<uint32_t>(world.draws.size() + (graphHasHair_ ? 1u : 0u));

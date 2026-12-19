@@ -1,9 +1,14 @@
 #include <tatara/application.hpp>
+#include <tatara/sim.hpp>
+#include "hair_sim.hpp"
 #include "renderer.hpp"
 #include "flight.hpp"
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 
 namespace tatara {
@@ -97,10 +102,129 @@ public:
     }
 };
 
+// Generic strand-hair controller driven from Scene::strandHair when enabled.
+// Created only when a scene requests strand hair; scenes without it pay zero work.
+class SceneHairController {
+    struct ZeroWind final : WindField {
+        WindSample sample(glm::vec3, float) const override { return {}; }
+    };
+
+public:
+    SceneHairController(Gpu& gpu, Renderer& renderer, const Scene& scene)
+        : renderer_(renderer), binding_(*scene.strandHair) {
+        GroomAsset groom = loadGroom(binding_.groomPath);
+        if (binding_.skeletonKey != 0u && groom.skeletonKey != binding_.skeletonKey) {
+            throw std::runtime_error("Cooked groom skeleton key does not match character rig: " +
+                                     binding_.groomPath.string());
+        }
+        if (binding_.bindMatrices.empty() || groom.rootJoint >= binding_.bindMatrices.size()) {
+            throw std::runtime_error("Cooked groom rootJoint exceeds character skeleton size");
+        }
+        if (binding_.firstObject >= scene.objects.size() ||
+            binding_.firstJoint + binding_.bindMatrices.size() > scene.joints.size()) {
+            throw std::runtime_error("StrandHairAttachment range exceeds scene arrays");
+        }
+        rootJoint_ = groom.rootJoint;
+        glm::vec3 lo(std::numeric_limits<float>::infinity());
+        glm::vec3 hi(-std::numeric_limits<float>::infinity());
+        auto grow = [&](glm::vec3 p) {
+            if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                lo = glm::min(lo, p);
+                hi = glm::max(hi, p);
+            }
+        };
+        for (const auto& p : groom.strandPoints) grow(p.restPosition);
+        for (const auto& p : groom.guidePoints) grow(p.restPosition);
+        for (const auto& v : groom.proxyOpaque.vertices) grow(v.position);
+        for (const auto& v : groom.proxyMasked.vertices) grow(v.position);
+        if (!std::isfinite(lo.x)) {
+            lo = {-0.26f, -0.34f, -0.26f};
+            hi = {0.26f, 0.24f, 0.26f};
+        }
+        const uint32_t fallbackObject =
+            (groom.fallbackMeshIndex != UINT32_MAX && groom.fallbackMeshIndex < binding_.objectCount)
+            ? static_cast<uint32_t>(binding_.firstObject + groom.fallbackMeshIndex)
+            : UINT32_MAX;
+        modelJoints_.resize(binding_.bindMatrices.size(), glm::mat4(1.f));
+        sim_ = std::make_unique<HairSimGpu>(gpu, groom);
+        renderer_.attachHair(sim_.get(), lo, hi, fallbackObject);
+    }
+
+    ~SceneHairController() {
+        renderer_.detachHair();
+    }
+
+    void update(const Scene& scene, const Camera& camera, float dt, float seconds, bool fixedCapture) {
+        const size_t jointCount = binding_.bindMatrices.size();
+        const glm::mat4 root = scene.objects[binding_.firstObject].transform;
+        auto skin = std::span<const glm::mat4>(scene.joints).subspan(binding_.firstJoint, jointCount);
+        for (size_t j = 0; j < jointCount; ++j)
+            modelJoints_[j] = skin[j] * binding_.bindMatrices[j];
+
+        const glm::vec3 headPos = glm::vec3((root * modelJoints_[rootJoint_])[3]);
+        const float dist = glm::length(camera.eye - headPos);
+        const float tanHalf = std::tan(0.5f * glm::radians(std::clamp(camera.verticalFov, 1.f, 170.f)));
+        const float refTanHalf = std::tan(0.5f * glm::radians(45.f));
+        const float effDist = dist * (tanHalf / refTanHalf);
+
+        // ADR 0014 scaling ladder (FOV-normalized effective distance; zero look tuning).
+        HairFrameConfig cfg{};
+        cfg.domStride = 8u;
+        if (effDist <= 1.5f) {
+            cfg.activeStrandCount = 35000u;
+            cfg.domSize = 512u;
+            cfg.visible = true;
+        } else if (effDist <= 8.0f) {
+            cfg.activeStrandCount = 20000u;
+            cfg.domSize = 256u;
+            cfg.visible = true;
+        } else if (effDist <= 12.0f) {
+            cfg.activeStrandCount = 10000u;
+            cfg.domSize = 0u;
+            cfg.visible = true;
+        } else {
+            cfg.activeStrandCount = 0u;
+            cfg.domSize = 0u;
+            cfg.visible = false;
+        }
+
+        if (cfg.visible) {
+            const SimPose pose{root, skin, modelJoints_, 0u, seconds};
+            if (!wasVisible_) {
+                cfg.resetHistory = true;
+                renderer_.setHairConfig(cfg);
+                driver_.requestReset();
+            }
+            if (fixedCapture) {
+                driver_.stepTick(pose, wind_, *sim_);
+                cfg.displayAlpha = 1.f;
+            } else {
+                const auto step = driver_.advance(dt, pose, wind_, *sim_);
+                cfg.displayAlpha = step.alpha;
+                if (step.resetOccurred) cfg.resetHistory = true;
+            }
+        }
+        wasVisible_ = cfg.visible;
+        renderer_.setHairConfig(cfg);
+    }
+
+private:
+    Renderer& renderer_;
+    StrandHairAttachment binding_;
+    uint32_t rootJoint_{};
+    std::vector<glm::mat4> modelJoints_;
+    std::unique_ptr<HairSimGpu> sim_;
+    FixedStepDriver driver_;
+    ZeroWind wind_;
+    bool wasVisible_ = false;
+};
+
 void capture(const Options& options, Scene& scene, Validation& validation) {
     Gpu gpu;
     gpu.open(nullptr, options.validate, validation);
     Renderer renderer(gpu, scene, options);
+    std::unique_ptr<SceneHairController> hair;
+    if (scene.strandHair) hair = std::make_unique<SceneHairController>(gpu, renderer, scene);
     Navigation navigation{scene.camera(0)};
     std::vector<FrameTime> samples;
     if (!options.timings.empty()) samples.reserve(options.frames);
@@ -112,6 +236,7 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
         if (input.timeChange != 0)
             renderer.settings.hours = std::fmod(renderer.settings.hours + input.timeChange + 24.f, 24.f);
         auto camera = navigation.advance(scene, input, 1.f / 60, seconds, false, renderer.settings.hours);
+        if (hair) hair->update(scene, camera, 1.f / 60, seconds, true);
         const auto prepared = Clock::now();
         renderer.draw(camera, nullptr, i + 1 == options.warmup + options.frames);
         validation.check();
@@ -144,6 +269,8 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
     gpu.open(window, options.validate, validation);
     Swapchain target(gpu);
     Renderer renderer(gpu, scene, options);
+    std::unique_ptr<SceneHairController> hair;
+    if (scene.strandHair) hair = std::make_unique<SceneHairController>(gpu, renderer, scene);
     Flight flight;
     Navigation navigation{scene.camera(0)};
     require(SDL_SetWindowRelativeMouseMode(window, !options.script));
@@ -195,6 +322,7 @@ void desktop(const Options& options, Scene& scene, Validation& validation) {
             input = flight.read(renderer.settings.hours, dt);
         }
         auto camera = navigation.advance(scene, input, dt, seconds, !options.script, renderer.settings.hours);
+        if (hair) hair->update(scene, camera, dt, seconds, false);
         renderer.draw(camera, &target, false, dt);
         target.present();
         validation.check();

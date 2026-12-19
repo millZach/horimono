@@ -4,6 +4,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <span>
@@ -92,6 +93,9 @@ struct Object {
     // and a copied tree shares the original's slot and distance rather than
     // tracking its own. UINT32_MAX for non-wind objects.
     uint32_t windTag = UINT32_MAX;
+    // Hidden placements stay in Scene::objects (keeping indices and skinning intact)
+    // but are omitted from raster draws, ray queries, and shadow dirty boxes.
+    bool hidden = false;
 };
 
 struct Frame {
@@ -171,6 +175,15 @@ struct Wind {
     glm::vec3 focusPoint() const { return focus.value_or(origin); }
 };
 
+struct StrandHairAttachment {
+    std::filesystem::path groomPath;
+    size_t firstObject{};
+    size_t objectCount{};
+    size_t firstJoint{};
+    uint64_t skeletonKey{};
+    std::vector<glm::mat4> bindMatrices; // inverse(joint.inverseBind) per skeleton joint
+};
+
 struct Scene {
     std::vector<Mesh> meshes;
     std::vector<Object> objects;
@@ -197,6 +210,7 @@ struct Scene {
     bool followCamera{};
     std::function<void(Frame)> update;
     std::function<glm::vec3()> subjectPosition;
+    std::optional<StrandHairAttachment> strandHair;
 
     void advance(float dt, float seconds, Input input = {}, float hours = 12) {
         wind.time = seconds;

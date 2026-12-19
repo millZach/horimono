@@ -2,6 +2,7 @@
 #include "player.hpp"
 #include "rig_view.hpp"
 #include <tatara/assets.hpp>
+#include <tatara/sim.hpp>
 #include <glm/trigonometric.hpp>
 #include <algorithm>
 #include <cmath>
@@ -42,7 +43,7 @@ tatara::Camera camera(const tatara::Scene& scene, std::string& name) {
 } // namespace
 
 tatara::Scene open(tatara::Options& options, fs::path art, std::string name, bool timeSet,
-                   std::optional<float> lightAzimuthDeg) {
+                   std::optional<float> lightAzimuthDeg, bool strandHair) {
     if (name == "test") {
         if (options.camera.empty()) options.camera = "wide";
         return create(options.camera);
@@ -68,6 +69,24 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
         auto model = name == "yard" && fs::exists(folder / "arata.rig") ? folder / "arata.rig" : standIn;
         std::cout << "Loading " << model.string() << '\n';
         auto rig = tatara::loadRig(scene, model);
+        if (strandHair) {
+            auto groomPath = model;
+            groomPath.replace_extension(".groom");
+            if (fs::exists(groomPath)) {
+                std::cout << "Loading " << groomPath.string() << '\n';
+                tatara::StrandHairAttachment binding{};
+                binding.groomPath = groomPath;
+                binding.firstObject = rig.firstObject;
+                binding.objectCount = rig.objectCount;
+                binding.firstJoint = rig.firstJoint;
+                binding.skeletonKey = tatara::skeletonCompatibilityKey(rig.skeleton);
+                binding.bindMatrices.reserve(rig.skeleton.size());
+                for (const auto& j : rig.skeleton) binding.bindMatrices.push_back(glm::inverse(j.inverseBind));
+                scene.strandHair = std::move(binding);
+            } else {
+                std::cout << "No cooked groom beside " << model.string() << "; using hair cards\n";
+            }
+        }
         auto rigCam = options.camera.empty() ? rig.cameras.end()
                     : std::ranges::find_if(rig.cameras, [&](const tatara::RigCamera& c) {
                           return c.view.pose.name == options.camera;

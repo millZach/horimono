@@ -871,3 +871,50 @@ TEST_CASE("refused cloth preserves outputs, deleted cloth removes stale .cloth, 
     CHECK(cookRemoved.stdoutText.find("simtest.cloth") != std::string::npos);
     CHECK(readRawBytes(outDir / "simtest.rig") != rigBefore); // camera update saved cleanly
 }
+
+TEST_CASE("groom cooker refuses a part holding hair-card materials in both solid and masked meshes") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("solid_and_masked_hair_cards");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+    const fs::path expDir = srcDir / "characters" / "simtest" / "export";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--layout", "separate"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    // Rename the solid tie material ("m.hair-tie", 10 bytes) in simtest-hair.glb to "m.hair-cap" (10 bytes)
+    // so the same part now holds hair-card materials in BOTH its solid mesh and its masked mesh.
+    const fs::path hairGlb = expDir / "simtest-hair.glb";
+    std::string raw = slurp(hairGlb);
+    const auto pos = raw.find("m.hair-tie");
+    REQUIRE(pos != std::string::npos);
+    raw.replace(pos, 10, "m.hair-cap");
+    {
+        std::ofstream out(hairGlb, std::ios::binary | std::ios::trunc);
+        out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+    }
+
+    auto cookAuto = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookAuto.stdoutText << "\nstderr: " << cookAuto.stderrText);
+    CHECK(cookAuto.code != 0);
+    CHECK(cookAuto.stderrText.find("both its solid mesh and its masked mesh") != std::string::npos);
+
+    // Also verify explicit fallback_part refuses the exact same dual-mesh card part.
+    const fs::path groomJson = expDir / "simtest-groom.json";
+    std::string gtxt = slurp(groomJson);
+    const auto fbPos = gtxt.find("\"fallback_part\": null");
+    REQUIRE(fbPos != std::string::npos);
+    gtxt.replace(fbPos, 21, "\"fallback_part\": \"simtest-hair.glb\"");
+    {
+        std::ofstream out(groomJson, std::ios::trunc);
+        out << gtxt;
+    }
+    auto cookExplicit = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookExplicit.stdoutText << "\nstderr: " << cookExplicit.stderrText);
+    CHECK(cookExplicit.code != 0);
+    CHECK(cookExplicit.stderrText.find("both its solid mesh and its masked mesh") != std::string::npos);
+}

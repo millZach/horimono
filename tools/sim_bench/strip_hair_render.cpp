@@ -1791,6 +1791,457 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         }
     }
 
+    // 8. Fallback hair-card suppression across raster, ray scene (mirror), and sun shadows:
+    //    proves BOTH directions (cards hidden on exact switch frame when strands show; cards back when
+    //    hidden or detached), UINT32_MAX hides nothing, and brows/lashes/tie cord are never hidden.
+    uint32_t fbRasterDet = 0, fbRasterNoHide = 0, fbRasterShown = 0, fbRasterHidden = 0, fbRasterReDet = 0;
+    uint32_t fbMirrorDet = 0, fbMirrorShown = 0, fbMirrorHidden = 0;
+    double fbShadowDropDet = 0.0, fbShadowDropShown = 0.0, fbShadowDropHidden = 0.0;
+    uint32_t browDet = 0, browShown = 0, lashDet = 0, lashShown = 0, tieDet = 0, tieShown = 0;
+    {
+        constexpr uint32_t kFW = 640u, kFH = 360u;
+        const glm::vec3 fbSun = glm::normalize(glm::vec3(0.30f, 0.25f, 0.92f));
+        uint32_t fallbackObj = 0u;
+        auto makeFallbackScene = [&]() {
+            Scene s = buildHairTestScene(fbSun, true, nullptr, true, {0.48f, kHeadBindY, -0.05f}, -42.0f);
+            // Sunlit plaster wall directly behind the scene at z = -0.55 m to catch the card's sun shadow cleanly.
+            Mesh wall{};
+            wall.objectCount = 1u;
+            appendBox(wall, {0.0f, kHeadBindY, -0.55f}, {2.5f, 1.8f, 0.05f}, 1u);
+            s.meshes[0] = std::move(wall);
+            // Hide mannequin head/torso far below so shadows and mirror stay unobstructed and unambiguous.
+            const glm::mat4 under = glm::translate(glm::mat4(1.0f), {0.0f, -20.0f, 0.0f});
+            s.objects[1].transform = s.objects[1].previous = under;
+            s.objects[2].transform = s.objects[2].previous = under;
+
+            auto addColorMat = [&](glm::vec3 col) -> uint32_t {
+                Material m = s.materials[1];
+                m.color = col;
+                m.roughness = 0.85f;
+                m.metallic = 0.0f;
+                s.materials.push_back(m);
+                return static_cast<uint32_t>(s.materials.size() - 1u);
+            };
+            const uint32_t matCard = addColorMat({0.95f, 0.01f, 0.01f});  // Vivid crimson hair-card fallback
+            const uint32_t matBrow = addColorMat({0.01f, 0.92f, 0.02f});  // Vivid green brow
+            const uint32_t matLash = addColorMat({0.02f, 0.12f, 0.96f});  // Vivid blue lash
+            const uint32_t matTie  = addColorMat({0.96f, 0.88f, 0.01f});  // Vivid yellow tie cord
+
+            auto addSeparateBox = [&](glm::vec3 center, glm::vec3 halfExt, uint32_t matIdx) -> uint32_t {
+                Mesh m{};
+                m.objectCount = 1u;
+                appendBox(m, center, halfExt, matIdx);
+                s.meshes.push_back(std::move(m));
+                s.objects.push_back({static_cast<uint32_t>(s.meshes.size() - 1u), glm::mat4(1.0f), glm::mat4(1.0f)});
+                return static_cast<uint32_t>(s.objects.size() - 1u);
+            };
+            fallbackObj = addSeparateBox({-0.28f, kHeadBindY + 0.02f, 0.06f}, {0.11f, 0.11f, 0.015f}, matCard);
+            (void)addSeparateBox({0.02f, kHeadBindY + 0.11f, 0.16f}, {0.065f, 0.018f, 0.015f}, matBrow);
+            (void)addSeparateBox({0.02f, kHeadBindY + 0.02f, 0.16f}, {0.065f, 0.018f, 0.015f}, matLash);
+            (void)addSeparateBox({0.02f, kHeadBindY - 0.09f, 0.16f}, {0.065f, 0.022f, 0.015f}, matTie);
+            return s;
+        };
+        Scene sc = makeFallbackScene();
+
+        // Build a compact dense lock positioned cleanly above the green/blue/yellow bars (y in [+0.19..+0.29])
+        // so it reaches high opacity over the sunlit wall without occluding the crimson card, its shadow, or the bars.
+        GroomAsset miniGroom{};
+        miniGroom.skeletonKey = 0x5441544152413037ULL;
+        miniGroom.rootJoint = RenderRig::kHeadJoint;
+        miniGroom.bindGravity = {0.0f, -9.81f, 0.0f};
+        constexpr uint32_t kMiniGuides = 16u;
+        constexpr uint32_t kMiniStrands = 2048u;
+        for (uint32_t gi = 0; gi < kMiniGuides; ++gi) {
+            const float u = static_cast<float>(gi) / static_cast<float>(kMiniGuides - 1u);
+            const float gx = -0.05f + 0.10f * u;
+            GroomGuideStrand gs{};
+            gs.firstPoint = gi * 8u;
+            gs.pointCount = 8u;
+            miniGroom.guides.push_back(gs);
+            for (uint32_t k = 0; k < 8u; ++k) {
+                GroomGuidePoint gp{};
+                gp.restPosition = {gx, 0.29f - 0.014f * static_cast<float>(k), 0.12f};
+                gp.invMass = 0.0f;
+                gp.restLength = 0.014f;
+                gp.restFrame = {0.0f, 0.0f, 0.0f, 1.0f};
+                gp.globalOmega = 20.0f;
+                gp.bendCompliance = 1e-4f;
+                gp.radius = 1.2e-4f;
+                miniGroom.guidePoints.push_back(gp);
+            }
+        }
+        for (uint32_t si = 0; si < kMiniStrands; ++si) {
+            const float u = static_cast<float>(si) / static_cast<float>(kMiniStrands - 1u);
+            const float sx = -0.05f + 0.10f * u;
+            const float sz = 0.11f + 0.02f * static_cast<float>(si % 4u) / 3.0f;
+            const uint32_t gi = std::min(kMiniGuides - 1u, si * kMiniGuides / kMiniStrands);
+            GroomRenderStrand rs{};
+            rs.firstPoint = si * 8u;
+            rs.pointCount = 8u;
+            rs.guides[0] = gi;
+            rs.weights[0] = 1.0f;
+            rs.rootRadius = 1.2e-4f;
+            rs.tipRadius = 8.0e-5f;
+            rs.colorSeed = si;
+            rs.cuticleTiltRad = 0.035f;
+            miniGroom.strands.push_back(rs);
+            for (uint32_t k = 0; k < 8u; ++k) {
+                miniGroom.strandPoints.push_back({{sx, 0.29f - 0.014f * static_cast<float>(k), sz},
+                                                  static_cast<float>(k) / 7.0f});
+            }
+        }
+
+        Camera fCam;
+        fCam.eye = {0.08f, kHeadBindY, 1.38f};
+        fCam.verticalFov = 38.0f;
+        fCam.aimAt({0.08f, kHeadBindY, 0.0f});
+        Options fOpt = makeCaptureOptions(kFW, kFH);
+        fOpt.settings.filter = false; // Zero temporal lag: verify exact single switch frame!
+
+        // Clean reference with the crimson card permanently hidden at the exact same frame index (frame 2)
+        // as imgShown so single-sample RNG seeds match identically on the sunlit wall.
+        std::vector<uint8_t> imgNoCardRef;
+        {
+            Scene scRef = makeFallbackScene();
+            scRef.objects[fallbackObj].hidden = true;
+            Renderer rRef(gpu, scRef, fOpt);
+            for (uint32_t f = 0; f < 3u; ++f) rRef.draw(fCam, nullptr, f == 2u, 1.0f / 60.0f);
+            rRef.copyCapturedRgba(imgNoCardRef);
+        }
+
+        Renderer r(gpu, sc, fOpt);
+        HairSimGpu simFb(gpu, miniGroom);
+        FixedStepDriver drvFb;
+        ScriptWind wZero;
+        drvFb.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wZero, simFb);
+
+        auto renderN = [&](uint32_t n, bool stepHair, std::vector<uint8_t>& outRgba) {
+            for (uint32_t f = 0; f < n; ++f) {
+                if (stepHair) drvFb.stepTick(rig.pose(glm::mat4(1.0f), static_cast<float>(f + 1u) / 60.0f), wZero, simFb);
+                r.draw(fCam, nullptr, f + 1u == n, 1.0f / 60.0f);
+            }
+            r.copyCapturedRgba(outRgba);
+        };
+
+        std::vector<uint8_t> imgDet, imgNoHide, imgShown, imgHidden, imgReDet;
+        // State A: detached (N draws + 0 proxy = N TLAS instances; cards visible everywhere)
+        renderN(2u, false, imgDet);
+
+        // State B: attach with fallbackObj & visible=true directly from detached -> exact same TLAS instance count
+        // (N-1 draws + 1 proxy = N instances) with brow/lash/tie shifted down by 1 slot. Verify on the EXACT 1st
+        // switch frame that cards vanish everywhere while strands appear and brow/lash/tie mirror reflections hold!
+        r.attachHair(&simFb, {-0.12f, 0.16f, 0.04f}, {0.12f, 0.34f, 0.16f}, fallbackObj);
+        HairFrameConfig cfgFb{};
+        cfgFb.activeStrandCount = kMiniStrands;
+        cfgFb.domSize = 256u;
+        cfgFb.visible = true;
+        r.setHairConfig(cfgFb);
+        renderN(1u, true, imgShown);
+        const glm::uvec4 switchCrop = r.hairRenderer()->lastCropRect();
+
+        // State C: attached & hidden -> verify on the EXACT 1st switch frame that cards return everywhere.
+        cfgFb.visible = false;
+        r.setHairConfig(cfgFb);
+        renderN(1u, false, imgHidden);
+
+        // State D: detached -> Object::hidden cleared and cards stay visible everywhere.
+        r.detachHair();
+        if (sc.objects[fallbackObj].hidden) {
+            throw std::runtime_error("Fallback mesh Object::hidden was not cleared by detachHair()");
+        }
+        renderN(1u, false, imgReDet);
+
+        // State E: attached with fallbackObjectIndex == UINT32_MAX -> nothing hidden, card stays visible.
+        r.attachHair(&simFb, {-0.12f, 0.16f, 0.04f}, {0.12f, 0.34f, 0.16f}, UINT32_MAX);
+        cfgFb.visible = true;
+        r.setHairConfig(cfgFb);
+        renderN(1u, true, imgNoHide);
+        r.detachHair();
+
+        // Pixel classifiers:
+        // - Crimson card raster: x < 300 (left half), strong red R > 150 && R > G + 90 && R > B + 90
+        // - Crimson card mirror reflection: x >= 380 (right mirror slab), strong red R > 130 && R > G + 60 && R > B + 60
+        // - Green brow / blue lash / yellow tie: raster (x in [240..370]) AND mirror reflection (x >= 440)
+        auto classify = [&](const std::vector<uint8_t>& img, uint32_t& cRas, uint32_t& cMir,
+                            uint32_t& gBr, uint32_t& bLa, uint32_t& yTi, uint32_t& keptMir) {
+            cRas = cMir = gBr = bLa = yTi = keptMir = 0u;
+            for (uint32_t y = 0; y < kFH; ++y) {
+                for (uint32_t x = 0; x < kFW; ++x) {
+                    const size_t i = (size_t(y) * kFW + x) * 4u;
+                    const int R = img[i], G = img[i + 1], B = img[i + 2];
+                    if (x < 300u && R > 150 && R > G + 90 && R > B + 90) ++cRas;
+                    if (x >= 380u && R > 130 && R > G + 60 && R > B + 60) ++cMir;
+                    if (x >= 240u && x < 370u) {
+                        if (G > 140 && G > R + 70 && G > B + 70) ++gBr;
+                        if (B > 140 && B > R + 60 && B > G + 40) ++bLa;
+                        if (R > 200 && G > 190 && (R - B) > 85) ++yTi;
+                    }
+                    if (x >= 440u) {
+                        const bool isG = G > 130 && G > R + 60 && G > B + 60;
+                        const bool isB = B > 130 && B > R + 50 && B > G + 30;
+                        const bool isY = R > 180 && G > 170 && (R - B) > 85;
+                        if (isG || isB || isY) ++keptMir;
+                    }
+                }
+            }
+        };
+        uint32_t dummyMir = 0, dummyBr = 0, dummyLa = 0, dummyTi = 0;
+        uint32_t keptMirDet = 0, keptMirShown = 0, keptMirHidden = 0, dummyKeptMir = 0;
+        classify(imgDet, fbRasterDet, fbMirrorDet, browDet, lashDet, tieDet, keptMirDet);
+        classify(imgNoHide, fbRasterNoHide, dummyMir, dummyBr, dummyLa, dummyTi, dummyKeptMir);
+        classify(imgShown, fbRasterShown, fbMirrorShown, browShown, lashShown, tieShown, keptMirShown);
+        classify(imgHidden, fbRasterHidden, fbMirrorHidden, dummyBr, dummyLa, dummyTi, keptMirHidden);
+        classify(imgReDet, fbRasterReDet, dummyMir, dummyBr, dummyLa, dummyTi, dummyKeptMir);
+
+        // Card sun shadow on plaster wall (left of crimson card, x < 230): measure exact same-pixel luma drop
+        // relative to imgNoCardRef (eliminating any vertical wall shading gradient).
+        uint32_t cardShadowPx = 0u;
+        double sumDropDet = 0.0, sumDropShown = 0.0, sumDropHidden = 0.0;
+        for (uint32_t y = 80u; y < kFH - 40u; ++y) {
+            for (uint32_t x = 40u; x < 230u; ++x) {
+                const size_t i = (size_t(y) * kFW + x) * 4u;
+                const int R = imgDet[i], G = imgDet[i + 1], B = imgDet[i + 2];
+                if (R > G + 50 && R > B + 50) continue; // skip crimson card itself
+                const double lRef = 0.2126 * imgNoCardRef[i] + 0.7152 * imgNoCardRef[i + 1] + 0.0722 * imgNoCardRef[i + 2];
+                const double lD = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+                const double lS = 0.2126 * imgShown[i] + 0.7152 * imgShown[i + 1] + 0.0722 * imgShown[i + 2];
+                const double lH = 0.2126 * imgHidden[i] + 0.7152 * imgHidden[i + 1] + 0.0722 * imgHidden[i + 2];
+                if ((lRef - lD) > 20.0) {
+                    ++cardShadowPx;
+                    sumDropDet += lRef - lD;
+                    sumDropShown += lRef - lS;
+                    sumDropHidden += lRef - lH;
+                }
+            }
+        }
+        fbShadowDropDet = cardShadowPx > 0u ? sumDropDet / static_cast<double>(cardShadowPx) : 0.0;
+        fbShadowDropShown = cardShadowPx > 0u ? std::max(0.0, sumDropShown / static_cast<double>(cardShadowPx)) : 999.0;
+        fbShadowDropHidden = cardShadowPx > 0u ? sumDropHidden / static_cast<double>(cardShadowPx) : 0.0;
+
+        // Also check that strands actually rendered on the exact same switch frame inside switchCrop
+        // (dark strand pixels relative to the same-frame sunlit wall reference imgNoCardRef).
+        uint32_t strandsOnSwitchFramePx = 0u;
+        for (uint32_t y = switchCrop.y; y < std::min(kFH, switchCrop.y + switchCrop.w); ++y) {
+            for (uint32_t x = switchCrop.x; x < std::min(kFW, switchCrop.x + switchCrop.z); ++x) {
+                const size_t i = (size_t(y) * kFW + x) * 4u;
+                const double lRef = 0.2126 * imgNoCardRef[i] + 0.7152 * imgNoCardRef[i + 1] + 0.0722 * imgNoCardRef[i + 2];
+                const double lS = 0.2126 * imgShown[i] + 0.7152 * imgShown[i + 1] + 0.0722 * imgShown[i + 2];
+                if (lRef - lS > 30.0) ++strandsOnSwitchFramePx;
+            }
+        }
+
+        // Also verify with temporal shadow filtering ON (after 20f shadow-history convergence) that hiding the card
+        // clears its wall sun shadow immediately on the exact switch frame via hiddenToggledObjects_ fast dirty box.
+        double filteredSwitchShadowDrop = 999.0;
+        {
+            Options tOpt = makeCaptureOptions(kFW, kFH);
+            tOpt.settings.filter = true;
+            Scene scRefT = makeFallbackScene();
+            scRefT.objects[fallbackObj].hidden = true;
+            std::vector<uint8_t> imgNoCardT;
+            {
+                Renderer rRefT(gpu, scRefT, tOpt);
+                for (uint32_t f = 0; f < 21u; ++f) rRefT.draw(fCam, nullptr, f == 20u, 1.0f / 60.0f);
+                rRefT.copyCapturedRgba(imgNoCardT);
+            }
+            Scene scT = makeFallbackScene();
+            Renderer rT(gpu, scT, tOpt);
+            HairSimGpu simT(gpu, miniGroom);
+            FixedStepDriver drvT;
+            drvT.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wZero, simT);
+            for (uint32_t f = 0; f < 20u; ++f) rT.draw(fCam, nullptr, false, 1.0f / 60.0f);
+            rT.attachHair(&simT, {-0.12f, 0.16f, 0.04f}, {0.12f, 0.34f, 0.16f}, fallbackObj);
+            rT.setHairConfig(cfgFb);
+            drvT.stepTick(rig.pose(glm::mat4(1.0f), 21.0f / 60.0f), wZero, simT);
+            rT.draw(fCam, nullptr, true, 1.0f / 60.0f);
+            std::vector<uint8_t> imgSwitchT;
+            rT.copyCapturedRgba(imgSwitchT);
+            double sumDropT = 0.0;
+            uint32_t cntT = 0u;
+            for (uint32_t y = 80u; y < kFH - 40u; ++y) {
+                for (uint32_t x = 40u; x < 230u; ++x) {
+                    const size_t i = (size_t(y) * kFW + x) * 4u;
+                    const int R = imgDet[i], G = imgDet[i + 1], B = imgDet[i + 2];
+                    if (R > G + 50 && R > B + 50) continue;
+                    const double lRef = 0.2126 * imgNoCardRef[i] + 0.7152 * imgNoCardRef[i + 1] + 0.0722 * imgNoCardRef[i + 2];
+                    const double lD = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+                    if ((lRef - lD) > 20.0) {
+                        const double lRefT = 0.2126 * imgNoCardT[i] + 0.7152 * imgNoCardT[i + 1] + 0.0722 * imgNoCardT[i + 2];
+                        const double lSwT = 0.2126 * imgSwitchT[i] + 0.7152 * imgSwitchT[i + 1] + 0.0722 * imgSwitchT[i + 2];
+                        sumDropT += std::max(0.0, lRefT - lSwT);
+                        ++cntT;
+                    }
+                }
+            }
+            filteredSwitchShadowDrop = cntT > 0u ? sumDropT / static_cast<double>(cntT) : 999.0;
+        }
+
+        saveSideBySide(outDir / "fallback_mesh_detached_vs_shown.png", imgDet, imgShown, kFW, kFH);
+        saveSideBySide(outDir / "fallback_mesh_hidden_vs_redetached.png", imgHidden, imgReDet, kFW, kFH);
+
+        std::cout << "Fallback hair-card suppression check (exact 1-frame switch): "
+                  << "cardRaster(det=" << fbRasterDet << ", noHide=" << fbRasterNoHide
+                  << ", shown=" << fbRasterShown << ", hidden=" << fbRasterHidden << ", reDet=" << fbRasterReDet << "), "
+                  << "cardMirror(det=" << fbMirrorDet << ", shown=" << fbMirrorShown
+                  << ", hidden=" << fbMirrorHidden << "), "
+                  << "cardWallShadow(" << cardShadowPx << " px, dropDet=" << std::fixed << std::setprecision(1)
+                  << fbShadowDropDet << ", dropShown=" << fbShadowDropShown << ", dropHidden=" << fbShadowDropHidden
+                  << ", filteredSwitchDrop=" << filteredSwitchShadowDrop << "), "
+                  << "strandsSwitchPx=" << strandsOnSwitchFramePx << ", "
+                  << "kept(brow=" << browDet << "->" << browShown
+                  << ", lash=" << lashDet << "->" << lashShown
+                  << ", tie=" << tieDet << "->" << tieShown
+                  << ", keptMirror=" << keptMirDet << "->" << keptMirShown << "->" << keptMirHidden << ")\n";
+
+        if (fbRasterDet < 500u || fbMirrorDet < 100u || cardShadowPx < 300u || fbShadowDropDet < 25.0) {
+            throw std::runtime_error("Fallback mesh test setup failed: detached card not visible in raster/mirror/shadow");
+        }
+        if (browDet < 100u || lashDet < 100u || tieDet < 100u || keptMirDet < 200u) {
+            throw std::runtime_error("Fallback mesh test setup failed: brow/lash/tie fixtures not visible");
+        }
+        if (fbRasterNoHide * 100u < fbRasterDet * 95u) {
+            throw std::runtime_error("Fallback mesh check failed: UINT32_MAX fallback hid card mesh");
+        }
+        // Direction 1: on the EXACT switch frame, hair cards vanish completely while strands appear.
+        if (fbRasterShown != 0u || fbMirrorShown != 0u || fbShadowDropShown > 2.5 ||
+            filteredSwitchShadowDrop > 6.0 || strandsOnSwitchFramePx < 30u) {
+            throw std::runtime_error("Fallback mesh suppression failed when strands shown: raster=" +
+                                     std::to_string(fbRasterShown) + ", mirror=" + std::to_string(fbMirrorShown) +
+                                     ", shadowDrop=" + std::to_string(fbShadowDropShown) +
+                                     ", filteredSwitchDrop=" + std::to_string(filteredSwitchShadowDrop) +
+                                     ", strandsSwitchPx=" + std::to_string(strandsOnSwitchFramePx));
+        }
+        // Brows, lashes, and tie cord must never be hidden in raster OR in the mirror (verifies TLAS rebuild).
+        if (browShown * 100u < browDet * 95u || lashShown * 100u < lashDet * 95u || tieShown * 100u < tieDet * 95u ||
+            keptMirShown * 100u < keptMirDet * 90u) {
+            throw std::runtime_error("Fallback mesh suppression hid/corrupted non-card meshes (brow/lash/tie or mirror TLAS)");
+        }
+        // Direction 2: on the EXACT switch frame when strands hide or detach, hair cards return everywhere.
+        if (fbRasterHidden * 100u < fbRasterDet * 95u || fbMirrorHidden * 100u < fbMirrorDet * 95u ||
+            fbShadowDropHidden < 25.0 || fbRasterReDet * 100u < fbRasterDet * 95u ||
+            keptMirHidden * 100u < keptMirDet * 90u) {
+            throw std::runtime_error("Fallback mesh failed to return when strands hidden/detached: hiddenRaster=" +
+                                     std::to_string(fbRasterHidden) + ", hiddenMirror=" + std::to_string(fbMirrorHidden) +
+                                     ", hiddenShadowDrop=" + std::to_string(fbShadowDropHidden));
+        }
+    }
+
+    // 9. Hidden-hair solver suspend/reset & mirror motion-vector check:
+    //    Hides hair for 600 ticks while turning/moving the head (< 1.5 m so FixedStepDriver::needsReset
+    //    does not trigger on distance), then re-shows and verifies:
+    //      (a) pendingTicks stays 0 while hidden and <= 1 solve tick is submitted on the re-show frame,
+    //      (b) first shown frame's GPU renderPositions match the authored reset pose within 0.05 mm,
+    //      (c) previousHeadTransform == headTransform on re-show (zero stale mirror motion vector),
+    //    plus verifies the caller-pauses-while-hidden path resets cleanly to the new pose without whipping.
+    uint32_t hiddenSubmittedTicksA = 999u, hiddenSubmittedTicksB = 999u;
+    double hiddenResetErrMmA = 999.0, hiddenResetErrMmB = 999.0;
+    double hiddenHeadMotionErrA = 999.0, hiddenHeadMotionErrB = 999.0;
+    {
+        auto maxRenderPosErrMm = [&](const HairSimGpu& s, const GroomAsset& g) -> double {
+            const VkDeviceSize bytes = s.renderPositions().bytes;
+            Buffer staging;
+            staging.create(gpu, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+            VkCommandBuffer cmd = gpu.begin();
+            VkBufferCopy copy{0, 0, bytes};
+            vkCmdCopyBuffer(cmd, s.renderPositions().handle, staging.handle, 1, &copy);
+            gpu.finish();
+            std::vector<glm::vec4> pts(bytes / sizeof(glm::vec4));
+            std::memcpy(pts.data(), staging.read(), bytes);
+            double maxErrMm = 0.0;
+            const size_t n = std::min(pts.size(), g.strandPoints.size());
+            for (size_t i = 0; i < n; ++i) {
+                const double d = static_cast<double>(glm::length(glm::vec3(pts[i]) - g.strandPoints[i].restPosition)) * 1000.0;
+                if (!std::isfinite(d)) return 9999.0;
+                maxErrMm = std::max(maxErrMm, d);
+            }
+            return maxErrMm;
+        };
+        auto maxMatDiff = [](const glm::mat4& a, const glm::mat4& b) -> double {
+            double m = 0.0;
+            for (int c = 0; c < 4; ++c)
+                for (int r = 0; r < 4; ++r)
+                    m = std::max(m, std::abs(static_cast<double>(a[c][r]) - static_cast<double>(b[c][r])));
+            return m;
+        };
+
+        Scene scH = buildHairTestScene({0.85f, 0.42f, 0.30f}, false, nullptr);
+        Options optH = makeCaptureOptions(320u, 180u);
+        Renderer rH(gpu, scH, optH);
+        HairSimGpu simH(gpu, bundle.groom);
+        FixedStepDriver drvH;
+        ScriptWind gustWind;
+        gustWind.fn = [](float) { return glm::vec3(8.0f, 0.0f, 2.0f); };
+
+        const glm::mat4 poseA = glm::mat4(1.0f);
+        const glm::mat4 poseB = glm::translate(glm::mat4(1.0f), {0.40f, 0.0f, 0.0f}) *
+                                glm::rotate(glm::mat4(1.0f), glm::radians(75.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        Camera camH;
+        camH.eye = {0.40f, kHeadBindY, 0.90f};
+        camH.verticalFov = 38.0f;
+        camH.aimAt({0.40f, kHeadBindY, 0.0f});
+
+        drvH.stepTick(rig.pose(poseA, 0.0f), gustWind, simH);
+        rH.attachHair(&simH, bundle.localMin, bundle.localMax);
+        HairFrameConfig cfgH{};
+        cfgH.activeStrandCount = 20000u;
+        cfgH.domSize = 256u;
+        cfgH.visible = true;
+        rH.setHairConfig(cfgH);
+        for (uint32_t f = 0; f < 5u; ++f) {
+            drvH.stepTick(rig.pose(poseA, static_cast<float>(f + 1u) / 60.0f), gustWind, simH);
+            rH.draw(camH, nullptr, false, 1.0f / 60.0f);
+        }
+
+        // Path A: hide hair and keep stepping 600 ticks under strong wind while moving to poseB (< 1.5 m).
+        cfgH.visible = false;
+        rH.setHairConfig(cfgH);
+        for (uint32_t t = 0; t < 600u; ++t) {
+            const float u = static_cast<float>(t + 1u) / 600.0f;
+            const glm::mat4 rt = glm::translate(glm::mat4(1.0f), {0.40f * u, 0.0f, 0.0f}) *
+                                 glm::rotate(glm::mat4(1.0f), glm::radians(75.0f * u), glm::vec3(0.0f, 1.0f, 0.0f));
+            drvH.stepTick(rig.pose(rt, static_cast<float>(6u + t) / 60.0f), gustWind, simH);
+        }
+        const size_t queuedWhileHidden = simH.pendingTickCount();
+        if (queuedWhileHidden != 0u) {
+            throw std::runtime_error("Hidden hair accumulated queued ticks: " + std::to_string(queuedWhileHidden));
+        }
+
+        // Re-show: must submit <= 1 tick, reset strands to rest pose at poseB, and match prevDisplayHead == displayHead.
+        cfgH.visible = true;
+        rH.setHairConfig(cfgH);
+        rH.draw(camH, nullptr, false, 1.0f / 60.0f);
+        hiddenSubmittedTicksA = simH.lastSubmittedSolveTicks();
+        const glm::mat4 expectedHeadB = poseB * rig.modelJoints[RenderRig::kHeadJoint];
+        const double poseBHeadErr = maxMatDiff(simH.headTransform(), expectedHeadB);
+        hiddenHeadMotionErrA = std::max(poseBHeadErr, maxMatDiff(simH.previousHeadTransform(), simH.headTransform()));
+        hiddenResetErrMmA = maxRenderPosErrMm(simH, bundle.groom);
+
+        // Path B: hide hair, pause stepping for 10 frames, then re-show and step 1 tick directly at poseA (0.40 m away).
+        cfgH.visible = false;
+        rH.setHairConfig(cfgH);
+        for (uint32_t f = 0; f < 10u; ++f) rH.draw(camH, nullptr, false, 1.0f / 60.0f);
+        cfgH.visible = true;
+        rH.setHairConfig(cfgH);
+        drvH.stepTick(rig.pose(poseA, 12.0f), gustWind, simH);
+        rH.draw(camH, nullptr, false, 1.0f / 60.0f);
+        hiddenSubmittedTicksB = simH.lastSubmittedSolveTicks();
+        hiddenHeadMotionErrB = maxMatDiff(simH.previousHeadTransform(), simH.headTransform());
+        hiddenResetErrMmB = maxRenderPosErrMm(simH, bundle.groom);
+
+        std::cout << "Hidden-hair 600-tick solver reset check: "
+                  << "tickedPath(queued=" << queuedWhileHidden << ", submitted=" << hiddenSubmittedTicksA
+                  << ", resetErrMm=" << std::fixed << std::setprecision(4) << hiddenResetErrMmA
+                  << ", headMatDiff=" << hiddenHeadMotionErrA << "), "
+                  << "pausedPath(submitted=" << hiddenSubmittedTicksB
+                  << ", resetErrMm=" << hiddenResetErrMmB
+                  << ", headMatDiff=" << hiddenHeadMotionErrB << ")\n";
+
+        if (hiddenSubmittedTicksA > 1u || hiddenResetErrMmA > 0.05 || hiddenHeadMotionErrA > 1e-5 ||
+            hiddenSubmittedTicksB > 1u || hiddenResetErrMmB > 0.05 || hiddenHeadMotionErrB > 1e-5) {
+            throw std::runtime_error("Hidden-hair 600-tick solver reset check failed");
+        }
+    }
+
     return {
         {"poison_tripwire_detected_px", trippedRaw.historyPixels},
         {"poison_non_finite_raw", poisonGuideRaw.rawPixels + recRaw.rawPixels},
@@ -1811,6 +2262,25 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         {"moving_shadow_lag_frac", shadowLagFrac},
         {"moving_shadow_new_px", newShadowPx},
         {"moving_shadow_new_lag_mean", newShadowLagMean},
+        {"fallback_card_raster_det", fbRasterDet},
+        {"fallback_card_raster_no_hide", fbRasterNoHide},
+        {"fallback_card_raster_shown", fbRasterShown},
+        {"fallback_card_raster_hidden", fbRasterHidden},
+        {"fallback_card_mirror_det", fbMirrorDet},
+        {"fallback_card_mirror_shown", fbMirrorShown},
+        {"fallback_card_mirror_hidden", fbMirrorHidden},
+        {"fallback_card_shadow_drop_det", fbShadowDropDet},
+        {"fallback_card_shadow_drop_shown", fbShadowDropShown},
+        {"fallback_card_shadow_drop_hidden", fbShadowDropHidden},
+        {"fallback_brow_shown", browShown},
+        {"fallback_lash_shown", lashShown},
+        {"fallback_tie_shown", tieShown},
+        {"hidden_600t_submitted_a", hiddenSubmittedTicksA},
+        {"hidden_600t_reset_err_mm_a", hiddenResetErrMmA},
+        {"hidden_600t_head_motion_err_a", hiddenHeadMotionErrA},
+        {"hidden_600t_submitted_b", hiddenSubmittedTicksB},
+        {"hidden_600t_reset_err_mm_b", hiddenResetErrMmB},
+        {"hidden_600t_head_motion_err_b", hiddenHeadMotionErrB},
         {"proxy_rebuilds", renderer.hairRenderer()->proxyRebuildCount()},
         {"proxy_refits", renderer.hairRenderer()->proxyRefitCount()},
     };
@@ -3343,6 +3813,271 @@ nlohmann::json runSceneStatesAndAttachBench(Gpu& gpu, const BenchOptions& opt) {
     }
     return result;
 }
+// Generic 64-frame still-camera rest strips (close & follow) on any cooked scene + rig + groom.
+nlohmann::json runCookedGroomRestStrips(Gpu& gpu, const BenchOptions& opt) {
+    std::cout << "\n=== Hair Renderer: Cooked Groom 64-Frame Still-Camera Rest Strips (Close & Follow) ===\n";
+    if (opt.rigPath.empty() || opt.groomPath.empty() || !fs::is_regular_file(opt.rigPath) || !fs::is_regular_file(opt.groomPath)) {
+        throw std::runtime_error("strip-hair-render-groom requires --rig FILE and --groom FILE");
+    }
+    fs::path scenePath = opt.fixturesDir;
+    if (fs::is_directory(scenePath)) {
+        if (fs::is_regular_file(scenePath / "yard.scene")) scenePath /= "yard.scene";
+        else if (fs::is_regular_file(scenePath / "cooked" / "yard.scene")) scenePath = scenePath / "cooked" / "yard.scene";
+    }
+    if (!fs::is_regular_file(scenePath)) {
+        throw std::runtime_error("strip-hair-render-groom requires --fixtures pointing to a cooked .scene or directory");
+    }
+    fs::create_directories(opt.outDir);
+
+    const GroomAsset groom = loadGroom(opt.groomPath);
+    glm::vec3 gLo(std::numeric_limits<float>::infinity());
+    glm::vec3 gHi(-std::numeric_limits<float>::infinity());
+    auto grow = [&](glm::vec3 p) {
+        if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+            gLo = glm::min(gLo, p);
+            gHi = glm::max(gHi, p);
+        }
+    };
+    for (const auto& p : groom.strandPoints) grow(p.restPosition);
+    for (const auto& p : groom.guidePoints) grow(p.restPosition);
+    for (const auto& v : groom.proxyOpaque.vertices) grow(v.position);
+    for (const auto& v : groom.proxyMasked.vertices) grow(v.position);
+    if (!std::isfinite(gLo.x)) { gLo = {-0.26f, -0.34f, -0.26f}; gHi = {0.26f, 0.24f, 0.26f}; }
+
+    auto configureSkyAndWind = [](Scene& s, float hours) {
+        auto start = std::ranges::find(s.markers, "player-start", &Pose::name);
+        const glm::vec3 origin = start != s.markers.end() ? start->position : glm::vec3(0.0f);
+        const float nightLevel = glm::smoothstep(5.5f, 6.5f, std::abs(hours - 12.0f));
+        bool hasBand = false;
+        for (size_t i = 0; i < s.materialNames.size(); ++i) {
+            const auto& name = s.materialNames[i];
+            if (name.starts_with("m.orbital-")) hasBand = true;
+            if (name.starts_with("m.lantern-")) s.materials[i].emissiveColor *= nightLevel;
+            if (name.starts_with("m.orbital-windows"))
+                s.materials[i].emissiveColor = glm::mix(s.materials[i].emissiveColor,
+                                                        s.materials[i].emissiveColor * glm::vec3(20.f, 64.f, 256.f),
+                                                        nightLevel);
+        }
+        auto& env = s.environment;
+        env.noon = {-0.73f, 0.78f, 0.32f};
+        env.evening = {0.46f, 0.0f, -0.91f};
+        env.daylight = {-0.106f, 0.31f};
+        env.sun = {{1.0f, 0.91f, 0.775f}, 4.55f, 0.25f, 0.00465f};
+        env.moon = {{0.48f, 0.69f, 1.0f}, 1.14f, 0.24f, 0.00465f};
+        env.horizonTint = {1.0f, 0.29f, 0.072f};
+        env.tintHeight = 0.75f;
+        env.skyNight = {0.115f, 0.179f, 0.328f};
+        env.skyDay = {0.38f, 0.55f, 0.83f};
+        env.groundNight = {0.071f, 0.078f, 0.106f};
+        env.groundDay = {0.31f, 0.24f, 0.15f};
+        SkyDataBlob sky{};
+        if (!hasBand) sky.orbitalBand = {glm::normalize(glm::vec3(0.31f, 0.417f, 0.85f)), 0.013f};
+        sky.zenithNight = {0.004f, 0.012f, 0.054f};
+        sky.zenithDay = {0.028f, 0.175f, 0.57f};
+        sky.horizonNight = {0.105f, 0.193f, 0.345f};
+        sky.horizonDay = {1.02f, 1.38f, 1.85f};
+        sky.zenithDusk = {0.053f, 0.039f, 0.148f};
+        sky.horizonDusk = {0.81f, 0.193f, 0.10f};
+        sky.duskGlow = {2.0f, 0.69f, 0.146f};
+        sky.fade = 4.55f;
+        sky.duskFade = 4.3f;
+        sky.nightDensity = 0.006f;
+        sky.dayDensity = 0.0038f;
+        sky.hazeStart = 14.0f;
+        sky.hazeStrength = 0.69f;
+        sky.starScale = 116.0f;
+        sky.cloudScaleOffset = {1.14f, 1.65f, 7.72f, 2.43f};
+        sky.cloudHeight = 0.09f;
+        sky.distortion = 0.28f;
+        sky.coverLow = 0.471f;
+        sky.coverHigh = 0.657f;
+        sky.opacity = 0.87f;
+        sky.cloudShade = {0.49f, 0.67f, 0.91f};
+        sky.cloudLight = {2.25f, 2.28f, 2.33f};
+        sky.cloudNight = {0.045f, 0.087f, 0.16f};
+        sky.duskShade = {0.21f, 0.074f, 0.143f};
+        sky.duskLight = {2.34f, 0.63f, 0.19f};
+        const auto bytes = std::as_bytes(std::span(&sky, 1));
+        s.sky.assign(bytes.begin(), bytes.end());
+        s.wind = {glm::normalize(glm::vec3(0.8f, 0.0f, 0.6f)), 0.75f, origin, 35.6f, 29.0f, 36.5f, 0.0f};
+    };
+
+    auto runOne = [&](const std::string& tag, bool isClose) -> nlohmann::json {
+        Scene s = loadScene(scenePath);
+        configureSkyAndWind(s, 7.5f);
+        auto start = std::ranges::find(s.markers, "player-start", &Pose::name);
+        const Pose startPose = start != s.markers.end() ? *start : Pose{};
+        Rig rig = loadRig(s, opt.rigPath);
+
+        // Pose rig at rest; align to sun for close rig camera (matching game/scene.cpp).
+        glm::quat rigRot = startPose.rotation;
+        Camera cam{};
+        LocalPose staticPose;
+        if (isClose) {
+            auto rigCam = std::ranges::find_if(rig.cameras, [](const RigCamera& c) {
+                return c.view.pose.name == "ref-face";
+            });
+            if (rigCam == rig.cameras.end() && !rig.cameras.empty()) rigCam = rig.cameras.begin();
+            if (rigCam != rig.cameras.end()) {
+                if (rigCam->alignLight) {
+                    const glm::vec3 sunDir = lightDirection(s, 7.5f);
+                    const glm::vec3 localFwd = rigCam->view.pose.rotation * glm::vec3(0.f, 0.f, -1.f);
+                    if (std::hypot(sunDir.x, sunDir.z) > 1e-4f && std::hypot(localFwd.x, localFwd.z) > 1e-4f) {
+                        const float sunAz = std::atan2(sunDir.x, sunDir.z);
+                        const float worldFwdAz = sunAz - kPi + rigCam->lightAzimuth;
+                        const float localFwdAz = std::atan2(localFwd.x, localFwd.z);
+                        rigRot = glm::angleAxis(worldFwdAz - localFwdAz, glm::vec3(0.f, 1.f, 0.f));
+                    }
+                }
+                const glm::vec3 wPos = startPose.position + rigRot * rigCam->view.pose.position;
+                const glm::quat wRot = glm::normalize(rigRot * rigCam->view.pose.rotation);
+                cam.eye = wPos;
+                const glm::vec3 fwd = wRot * glm::vec3(0.f, 0.f, -1.f);
+                const glm::vec3 up = wRot * glm::vec3(0.f, 1.f, 0.f);
+                cam.aimAt(cam.eye + fwd);
+                const glm::vec3 right{std::cos(cam.yaw), 0.f, std::sin(cam.yaw)};
+                cam.roll = std::atan2(glm::dot(up, right), glm::dot(up, glm::cross(right, fwd)));
+                if (rigCam->view.verticalFov > 0.f) cam.verticalFov = rigCam->view.verticalFov;
+                if (!rigCam->pose.empty()) staticPose = rigCam->pose;
+            }
+        }
+
+        glm::mat4 rigTransform = glm::mat4_cast(rigRot);
+        rigTransform[3] = glm::vec4(startPose.position, 1.f);
+        for (size_t i = 0; i < rig.objectCount; ++i) {
+            s.objects.at(rig.firstObject + i).transform =
+                s.objects.at(rig.firstObject + i).previous = rigTransform;
+        }
+        const size_t jc = rig.skeleton.size();
+        std::vector<glm::mat4> modelJoints(jc, glm::mat4(1.f));
+        for (size_t i = 0; i < jc; ++i) {
+            const glm::mat4 local = (i < staticPose.size() ? staticPose[i] : rig.skeleton[i].rest).matrix();
+            modelJoints[i] = (rig.skeleton[i].parent == UINT32_MAX) ? local : modelJoints[rig.skeleton[i].parent] * local;
+            s.joints[rig.firstJoint + i] = modelJoints[i] * rig.skeleton[i].inverseBind;
+        }
+        const glm::vec3 headPos = glm::vec3((rigTransform * modelJoints.at(groom.rootJoint))[3]);
+        if (!isClose) {
+            // Follow distance (3.45 m, 48 deg FOV matching Player::follow) behind resting character.
+            const glm::vec3 back = rigRot * glm::vec3(0.f, 0.f, -1.f);
+            const glm::vec3 pivot = startPose.position + glm::vec3(0.f, 1.04f, 0.f);
+            const float pitch = 0.14f;
+            const glm::vec3 dir = glm::normalize(back * std::cos(pitch) + glm::vec3(0.f, 1.f, 0.f) * std::sin(pitch));
+            cam.eye = pivot + dir * 3.45f;
+            cam.aimAt(pivot);
+            cam.verticalFov = 48.0f;
+        } else if (rig.cameras.empty()) {
+            cam.eye = headPos + glm::vec3(0.f, 0.0f, 0.90f);
+            cam.aimAt(headPos);
+            cam.verticalFov = 28.0f;
+        }
+
+        Options rOpt = makeCaptureOptions(1920u, 1080u);
+        rOpt.settings.hours = 7.5f;
+        Renderer r(gpu, s, rOpt);
+        HairSimGpu sim(gpu, groom);
+        FixedStepDriver drv;
+        ScriptWind wZero;
+        auto skinSpan = std::span<const glm::mat4>(s.joints).subspan(rig.firstJoint, jc);
+        const uint32_t fallbackObj = (groom.fallbackMeshIndex != UINT32_MAX && groom.fallbackMeshIndex < rig.objectCount)
+            ? static_cast<uint32_t>(rig.firstObject + groom.fallbackMeshIndex) : UINT32_MAX;
+        drv.stepTick({rigTransform, skinSpan, modelJoints, 0u, 0.f}, wZero, sim);
+        r.attachHair(&sim, gLo, gHi, fallbackObj);
+
+        HairFrameConfig cfg{};
+        cfg.activeStrandCount = isClose ? 35000u : 20000u;
+        cfg.domSize = isClose ? 512u : 256u;
+        cfg.domStride = 8u;
+        cfg.visible = true;
+        r.setHairConfig(cfg);
+
+        // Settle 90 frames at rest under gravity (zero wind) before capturing the 64-frame strip.
+        for (uint32_t f = 0; f < 90u; ++f) {
+            drv.stepTick({rigTransform, skinSpan, modelJoints, 0u, float(f + 1u) / 60.0f}, wZero, sim);
+            r.draw(cam, nullptr, false, 1.0f / 60.0f);
+        }
+
+        const glm::uvec4 hc = r.hairRenderer()->lastCropRect();
+        const uint32_t wantW = isClose ? 640u : 192u;
+        const uint32_t wantH = isClose ? 512u : 192u;
+        const uint32_t zoom = isClose ? 1u : 2u;
+        const int midX = static_cast<int>(hc.x + hc.z / 2u);
+        const int midY = static_cast<int>(hc.y + hc.w / 2u);
+        const uint32_t cx = static_cast<uint32_t>(std::clamp(midX - int(wantW / 2u), 0, int(1920u - wantW)));
+        // For close face views anchor near the top of the hair crop so the crown, hairline, and bangs stay in frame.
+        const uint32_t cy = isClose
+            ? static_cast<uint32_t>(std::clamp(int(hc.y), 0, int(1080u - wantH)))
+            : static_cast<uint32_t>(std::clamp(midY - int(wantH / 2u), 0, int(1080u - wantH)));
+
+        std::vector<uint8_t> minPx(size_t(wantW) * wantH * 3u, 255u), maxPx(size_t(wantW) * wantH * 3u, 0u);
+        std::vector<uint8_t> prevCrop;
+        std::vector<std::vector<uint8_t>> stripCells;
+        std::vector<uint32_t> stripFnums;
+        double maxStep = 0.0, sumStep = 0.0;
+        uint64_t stepSamples = 0;
+
+        for (uint32_t f = 0; f < 64u; ++f) {
+            drv.stepTick({rigTransform, skinSpan, modelJoints, 0u, float(91u + f) / 60.0f}, wZero, sim);
+            r.draw(cam, nullptr, true, 1.0f / 60.0f);
+            std::vector<uint8_t> rgba;
+            r.copyCapturedRgba(rgba);
+            auto sub = cropAndZoom(rgba, 1920u, 1080u, cx, cy, wantW, wantH, 1u);
+            for (size_t p = 0; p < size_t(wantW) * wantH; ++p) {
+                for (int c = 0; c < 3; ++c) {
+                    const uint8_t v = sub[p * 4u + c];
+                    minPx[p * 3u + c] = std::min(minPx[p * 3u + c], v);
+                    maxPx[p * 3u + c] = std::max(maxPx[p * 3u + c], v);
+                    if (!prevCrop.empty()) {
+                        const double d = std::abs(int(v) - int(prevCrop[p * 4u + c]));
+                        maxStep = std::max(maxStep, d);
+                        sumStep += d;
+                        ++stepSamples;
+                    }
+                }
+            }
+            if ((f % 4u) == 0u) {
+                stripCells.push_back(cropAndZoom(rgba, 1920u, 1080u, cx, cy, wantW, wantH, zoom));
+                stripFnums.push_back(f);
+            }
+            prevCrop = std::move(sub);
+        }
+
+        uint32_t maxSwing = 0u, pxGt8 = 0u, pxGt16 = 0u;
+        double sumSwing = 0.0;
+        for (size_t p = 0; p < size_t(wantW) * wantH; ++p) {
+            uint32_t pSw = 0u;
+            for (int c = 0; c < 3; ++c) {
+                const uint32_t sw = uint32_t(maxPx[p * 3u + c]) - uint32_t(minPx[p * 3u + c]);
+                pSw = std::max(pSw, sw);
+                sumSwing += sw;
+            }
+            maxSwing = std::max(maxSwing, pSw);
+            if (pSw > 8u) ++pxGt8;
+            if (pSw > 16u) ++pxGt16;
+        }
+
+        double stripMean = 0.0, stripMax = 0.0;
+        saveContactStripAndDiff8x(opt.outDir / (tag + "_still64.png"),
+                                  opt.outDir / (tag + "_still64_diff8x.png"),
+                                  stripCells, stripFnums, wantW * zoom, wantH * zoom, 4u, stripMean, stripMax);
+        const double meanStep = stepSamples ? sumStep / double(stepSamples) : 0.0;
+        const double meanSwing = sumSwing / double(size_t(wantW) * wantH * 3u);
+        std::cout << "  [" << tag << "] crop=(" << cx << "," << cy << "," << wantW << "x" << wantH
+                  << ") max1FrameStep=" << maxStep << "/255, mean1FrameStep=" << std::fixed << std::setprecision(4)
+                  << meanStep << "/255, max64fSwing=" << maxSwing << "/255, mean64fSwing=" << meanSwing
+                  << "/255, pxSwing>8=" << pxGt8 << ", pxSwing>16=" << pxGt16 << "\n";
+        return {
+            {"crop", {cx, cy, wantW, wantH}},
+            {"max_1frame_step", maxStep}, {"mean_1frame_step", meanStep},
+            {"max_64f_swing", maxSwing}, {"mean_64f_swing", meanSwing},
+            {"px_swing_gt_8", pxGt8}, {"px_swing_gt_16", pxGt16},
+        };
+    };
+
+    nlohmann::json out = nlohmann::json::object();
+    out["close_still64"] = runOne("real_groom_close", true);
+    out["follow_still64"] = runOne("real_groom_follow", false);
+    return out;
+}
 } // namespace
 
 nlohmann::json runHairRenderSuite(Gpu& gpu, const BenchOptions& opt, const std::string& mode) {
@@ -3361,6 +4096,9 @@ nlohmann::json runHairRenderSuite(Gpu& gpu, const BenchOptions& opt, const std::
     }
     if (mode == "states") {
         report["scene_states"] = runSceneStatesAndAttachBench(gpu, opt);
+    }
+    if (mode == "groom") {
+        report["cooked_groom_strips"] = runCookedGroomRestStrips(gpu, opt);
     }
     return report;
 }

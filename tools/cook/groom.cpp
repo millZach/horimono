@@ -857,6 +857,11 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
 
         // L1: run exclusive hair-card mesh check on the chosen mesh in every layout.
         requireExclusiveHairMesh(*fallbackPart, picksMasked);
+        require(!(hasMaskedHair && hasSolidHair),
+                jsonCtx + ": " + fallbackPart->filename +
+                " holds hair-card materials in both its solid mesh and its masked mesh; "
+                "fallbackMeshIndex can name only one mesh so the solid cards would stay drawn under strands "
+                "(keep hair cards in one mesh, or rename non-card materials to m.hair-tie* / m.hair-brow* / m.hair-lash*)");
 
         // L2: print one line whenever a separate fallback_part holds any non-m.hair- material.
         if (fallbackPart != assembledPart) {
@@ -891,6 +896,11 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
             fallbackMeshIndex = picksMasked ? p.maskedMeshIndex : p.solidMeshIndex;
             // L1: enforce exclusive hair-card mesh in every layout (assembled and separate parts alike).
             requireExclusiveHairMesh(p, picksMasked);
+            require(!(hasMaskedHair && hasSolidHair),
+                    jsonCtx + ": " + p.filename +
+                    " holds hair-card materials in both its solid mesh and its masked mesh; "
+                    "fallbackMeshIndex can name only one mesh so the solid cards would stay drawn under strands "
+                    "(keep hair cards in one mesh, or rename non-card materials to m.hair-tie* / m.hair-brow* / m.hair-lash*)");
             break;
         }
     }

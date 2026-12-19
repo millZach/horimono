@@ -502,6 +502,7 @@ uint32_t World::update(const Scene& scene) {
     draws.clear();
     objects = triangles = 0;
     for (const auto& object : scene.objects) {
+        if (object.hidden) continue;
         const uint32_t meshIdx = windPool.resolvedMesh(object);
         const auto& part = ranges.at(meshIdx);
         const uint32_t taggedMesh = meshIdx | (part.skinned ? 0x80000000u : 0u);

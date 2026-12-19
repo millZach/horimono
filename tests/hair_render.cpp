@@ -401,3 +401,62 @@ TEST_CASE("hair_render: resolveHairLod prefix preserves cooked groom region mix 
         }
     }
 }
+
+TEST_CASE("hair_render: loadGroom resolves exclusive fallbackMeshIndex separate from brows and tie") {
+    HairTestTempDir tmp("fallback_mesh");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+    const fs::path genScript = findRepoRootForHairTest() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCookerForHairTest();
+
+    std::string errText;
+    const int genRc = runSubprocess({pythonCmdForHairTest(), genScript.string(), "--out", srcDir.string(),
+                                     "--layout", "separate", "--guides", "100", "--guide-points", "16",
+                                     "--strands", "1000", "--strand-points", "16", "--cloth-preset", "small"},
+                                    tmp.path, errText);
+    INFO(errText);
+    REQUIRE(genRc == 0);
+
+    const int cookRc = runSubprocess({cooker.string(), srcDir.string(), outDir.string()}, tmp.path, errText);
+    INFO(errText);
+    REQUIRE(cookRc == 0);
+
+    const fs::path rigPath = outDir / "simtest.rig";
+    const fs::path groomPath = outDir / "simtest.groom";
+    REQUIRE(fs::is_regular_file(rigPath));
+    REQUIRE(fs::is_regular_file(groomPath));
+
+    Scene scene;
+    const Rig rig = loadRig(scene, rigPath);
+    const GroomAsset groom = loadGroom(groomPath);
+    CHECK(groom.skeletonKey == skeletonCompatibilityKey(rig.skeleton));
+    REQUIRE(groom.fallbackMeshIndex != UINT32_MAX);
+    REQUIRE(groom.fallbackMeshIndex < rig.objectCount);
+
+    const size_t fallbackObj = rig.firstObject + groom.fallbackMeshIndex;
+    const uint32_t fallbackMeshIdx = scene.objects.at(fallbackObj).mesh;
+    const auto& fallbackMesh = scene.meshes.at(fallbackMeshIdx);
+    REQUIRE(!fallbackMesh.vertices.empty());
+    bool sawCardMat = false;
+    for (const auto& v : fallbackMesh.vertices) {
+        const std::string& mname = scene.materialNames.at(v.material);
+        CHECK(mname == "m.hair-scalp");
+        if (mname == "m.hair-scalp") sawCardMat = true;
+    }
+    CHECK(sawCardMat);
+
+    // Brows and tie cord must live on separate rig objects that are never suppressed.
+    bool sawBrowSeparate = false, sawTieSeparate = false;
+    for (size_t k = 0; k < rig.objectCount; ++k) {
+        if (k == groom.fallbackMeshIndex) continue;
+        const auto& mesh = scene.meshes.at(scene.objects.at(rig.firstObject + k).mesh);
+        for (const auto& v : mesh.vertices) {
+            const std::string& mname = scene.materialNames.at(v.material);
+            if (mname == "m.hair-brow") sawBrowSeparate = true;
+            if (mname == "m.hair-tie") sawTieSeparate = true;
+            CHECK(mname != "m.hair-scalp");
+        }
+    }
+    CHECK(sawBrowSeparate);
+    CHECK(sawTieSeparate);
+}

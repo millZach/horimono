@@ -997,11 +997,19 @@ struct HairRenderer::Impl {
 
 HairRenderer::HairRenderer(Gpu& gpu, Programs& programs, HairSimGpu& sim, bool cookedShaders,
                            glm::vec3 localBoundsMin, glm::vec3 localBoundsMax)
-    : impl_(std::make_unique<Impl>(gpu, programs, sim, cookedShaders, localBoundsMin, localBoundsMax)) {}
+    : impl_(std::make_unique<Impl>(gpu, programs, sim, cookedShaders, localBoundsMin, localBoundsMax)) {
+    impl_->sim.setSuspended(!impl_->cfg.visible);
+}
 
-HairRenderer::~HairRenderer() = default;
+HairRenderer::~HairRenderer() {
+    if (impl_) impl_->sim.setSuspended(false);
+}
 
-void HairRenderer::setConfig(const HairFrameConfig& config) { impl_->cfg = config; }
+void HairRenderer::setConfig(const HairFrameConfig& config) {
+    const bool visChanged = config.visible != impl_->cfg.visible;
+    impl_->cfg = config;
+    if (visChanged) impl_->sim.setSuspended(!config.visible);
+}
 const HairFrameConfig& HairRenderer::config() const { return impl_->cfg; }
 void HairRenderer::resetTemporalState() {
     impl_->forceResetHistory = true;

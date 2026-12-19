@@ -155,6 +155,13 @@ public:
     const HairSimConfig& config() const;
     void setConfig(HairSimConfig config);
 
+    // Suspend/resume solver bookkeeping while strand hair is hidden (ADR 0014 LOD reactivation):
+    // while suspended, step() drops queued ticks and retains only the latest pose; on resume,
+    // the solver resets cleanly to the latest pose (or next step's pose) with zero stale motion.
+    void setSuspended(bool suspended);
+    size_t pendingTickCount() const;
+    uint32_t lastSubmittedSolveTicks() const;
+
     // Test helper: overwrite one guide point on the GPU with an invalid position to verify ADR 0013 recovery.
     void recordPoisonGuidePoint(VkCommandBuffer cmd, uint32_t pointIndex, glm::vec3 badPosition);
 

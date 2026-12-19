@@ -23,7 +23,7 @@ int main(int argc, char** argv) try {
     std::filesystem::path art, script;
     std::string scene;
     std::optional<float> lightAzimuthDeg;
-    bool requestedScale = false, timeSet = false, framesSet = false;
+    bool requestedScale = false, timeSet = false, framesSet = false, strandHair = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         auto value = [&]() -> std::string_view {
@@ -36,6 +36,7 @@ int main(int argc, char** argv) try {
                       << "  [--reference-shadows N --reference-seed S]\n"
                       << "  [--render-scale auto|0.5..1] [--frame-budget MS]\n"
                       << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME] [--light-azimuth DEG]\n"
+                      << "  [--strand-hair]\n"
                       << "  --scene yard: follow or authored camera (ref-yard, ref-face, ref-front, ref-side, ref-back).\n"
                       << "  --scene playground: follow|stride|side. --scene fixture: wide|cutout.\n"
                       << "  --scene test: wide|spheres|gate|basin|blade|drum|path\n"
@@ -55,6 +56,7 @@ int main(int argc, char** argv) try {
             return 0;
         }
         if (arg == "--validate") options.validate = true;
+        else if (arg == "--strand-hair") strandHair = true;
         else if (arg == "--art") art = value();
         else if (arg == "--scene") scene = value();
         else if (arg == "--dump-graph") options.dumpGraph = value();
@@ -108,7 +110,7 @@ int main(int argc, char** argv) try {
     if (!script.empty()) options.script = yard::readScript(script);
     if (options.capture.empty() && framesSet) options.maxWindowFrames = options.frames;
     if (!options.capture.empty() && !requestedScale) options.renderScale.automatic = false;
-    auto world = yard::open(options, art, scene, timeSet, lightAzimuthDeg);
+    auto world = yard::open(options, art, scene, timeSet, lightAzimuthDeg, strandHair);
     tatara::run(options, std::move(world));
     return 0;
 } catch (const std::exception& e) {

@@ -13,6 +13,7 @@ public:
     void reserve(uint32_t capacity);
     void update(VkCommandBuffer cmd, const World& world,
                 std::span<const VkAccelerationStructureInstanceKHR> extraInstances = {});
+    void invalidateTop() { built = false; }
     uint32_t capacity() const { return instanceCapacity; }
     VkAccelerationStructureKHR handle() const { return top.handle; }
 

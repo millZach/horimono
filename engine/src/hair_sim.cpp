@@ -1322,6 +1322,15 @@ struct HairSimGpu::Impl {
     bool initialized = false;
     bool pendingReset = true;
     bool resetRenderHistory = true;
+    bool suspended = false;
+    bool resetOnNextStep = false;
+    bool hasDeferredPose = false;
+    uint32_t lastSubmittedTicks = 0u;
+    glm::mat4 deferredRoot{1.f};
+    std::vector<glm::mat4> deferredSkinJoints;
+    std::vector<glm::mat4> deferredModelJoints;
+    uint32_t deferredFirstJoint = 0u;
+    float deferredSeconds = 0.f;
     uint32_t prevActiveStrandCount = 0u;
     glm::mat4 prevTickHead{1.f};
     glm::mat4 currTickHead{1.f};
@@ -1590,6 +1599,8 @@ void HairSimGpu::reset(const SimPose& pose) {
     impl_->initialized = true;
     impl_->pendingReset = true;
     impl_->resetRenderHistory = true;
+    impl_->resetOnNextStep = false;
+    impl_->hasDeferredPose = false;
     impl_->prevActiveStrandCount = 0u;
     impl_->pendingTicks.clear();
 
@@ -1600,7 +1611,45 @@ void HairSimGpu::reset(const SimPose& pose) {
     }
 }
 
+void HairSimGpu::setSuspended(bool suspended) {
+    if (suspended) {
+        impl_->suspended = true;
+        impl_->pendingTicks.clear();
+        impl_->hasDeferredPose = false;
+        return;
+    }
+    if (!impl_->suspended) return;
+    impl_->suspended = false;
+    impl_->pendingTicks.clear();
+    if (impl_->hasDeferredPose) {
+        SimPose deferred{impl_->deferredRoot, impl_->deferredSkinJoints, impl_->deferredModelJoints,
+                         impl_->deferredFirstJoint, impl_->deferredSeconds};
+        reset(deferred);
+    } else if (!impl_->pendingReset) {
+        impl_->resetOnNextStep = true;
+        impl_->pendingReset = true;
+        impl_->resetRenderHistory = true;
+    }
+}
+
+size_t HairSimGpu::pendingTickCount() const { return impl_->pendingTicks.size(); }
+uint32_t HairSimGpu::lastSubmittedSolveTicks() const { return impl_->lastSubmittedTicks; }
+
 void HairSimGpu::step(float dt, const SimPose& start, const SimPose& end, const WindField& wind) {
+    if (impl_->suspended) {
+        impl_->pendingTicks.clear();
+        impl_->deferredRoot = end.root;
+        impl_->deferredSkinJoints.assign(end.skinJoints.begin(), end.skinJoints.end());
+        impl_->deferredModelJoints.assign(end.modelJoints.begin(), end.modelJoints.end());
+        impl_->deferredFirstJoint = end.firstJoint;
+        impl_->deferredSeconds = end.seconds;
+        impl_->hasDeferredPose = true;
+        return;
+    }
+    if (impl_->resetOnNextStep) {
+        reset(end);
+        return;
+    }
     if (!impl_->initialized) reset(start);
 
     Impl::QueuedTick qt{};
@@ -1613,6 +1662,7 @@ void HairSimGpu::step(float dt, const SimPose& start, const SimPose& end, const 
 }
 
 void HairSimGpu::recordSolve(VkCommandBuffer cmd) {
+    impl_->lastSubmittedTicks = static_cast<uint32_t>(impl_->pendingTicks.size());
     if (impl_->guideCount == 0u) {
         impl_->pendingReset = false;
         impl_->pendingTicks.clear();

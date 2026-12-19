@@ -211,6 +211,9 @@ struct GroomAsset {
     std::vector<BodyCapsule> colliders;
 };
 
+// Load a versioned cooked strand groom (.groom).
+GroomAsset loadGroom(const std::filesystem::path& path);
+
 enum ClothHingeFlags : uint32_t {
     clothPressedCrease = 1u << 0,  // Knife pleat crease (mountain or valley chain)
     clothUnilateralFold = 1u << 1, // Enforce minimum fold angle to prevent pleat inversion

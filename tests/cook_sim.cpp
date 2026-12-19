@@ -741,3 +741,133 @@ TEST_CASE("separate character parts resolve fallbackMeshIndex via loadRig skippi
         CHECK(scene.materialNames[v.material] == "m.hair-scalp");
     }
 }
+
+TEST_CASE("S1 cloth vertex-count guard refuses cooked mesh disagreement") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("s1_cloth_count_guard");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--layout", "assembled"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    auto cook1 = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO(cook1.stderrText);
+    REQUIRE(cook1.code == 0);
+
+    // Deliberately shift the cached solid vertex count in simtest.glb's cooked .mesh so the
+    // mesh cooker (warm cache) and cloth cooker (.glb parse) disagree by 3 solid vertices.
+    cooked::RigFiles rf;
+    {
+        cooked::Reader r(outDir / "simtest.rig");
+        cooked::rig(r, rf);
+        r.finish();
+    }
+    REQUIRE(rf.models.size() == 2u);
+    fs::path assembledMeshPath;
+    cooked::Model mdl;
+    for (const auto& key : rf.models) {
+        const fs::path p = outDir / (key.hex() + ".mesh");
+        cooked::Model cur;
+        cooked::Reader r(p);
+        cooked::model(r, cur);
+        r.finish();
+        if (!cur.solid.vertices.empty()) {
+            assembledMeshPath = p;
+            mdl = std::move(cur);
+            break;
+        }
+    }
+    REQUIRE(!assembledMeshPath.empty());
+    const uint32_t base = static_cast<uint32_t>(mdl.solid.vertices.size());
+    for (uint32_t k = 0; k < 3u; ++k) {
+        mdl.solid.vertices.push_back(mdl.solid.vertices.front());
+        mdl.solid.influences.push_back(mdl.solid.influences.front());
+        mdl.solid.indices.push_back(base + k);
+    }
+    {
+        cooked::Writer w(assembledMeshPath);
+        cooked::model(w, mdl);
+        w.finish();
+    }
+
+    auto cook2 = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cook2.stdoutText << "\nstderr: " << cook2.stderrText);
+    CHECK(cook2.code != 0);
+    CHECK(cook2.stderrText.find("Cloth solid vertex count") != std::string::npos);
+    CHECK(cook2.stderrText.find("disagrees with cooked mesh") != std::string::npos);
+}
+
+TEST_CASE("refused cloth preserves outputs, deleted cloth removes stale .cloth, and sim_glb checks exact case") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("cloth_l3_l4_l5");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+    const fs::path expDir = srcDir / "characters" / "simtest" / "export";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--layout", "assembled"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    auto cook1 = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO(cook1.stderrText);
+    REQUIRE(cook1.code == 0);
+    const auto rigBefore = readRawBytes(outDir / "simtest.rig");
+    const auto groomBefore = readRawBytes(outDir / "simtest.groom");
+    const auto clothBefore = readRawBytes(outDir / "simtest.cloth");
+
+    // 1. Refused cloth (while simtest.cameras.json changes .rig!) must leave .rig, .groom, and .cloth untouched.
+    const fs::path clothJsonPath = expDir / "simtest-cloth.json";
+    const std::string validClothJson = slurp(clothJsonPath);
+    {
+        std::ofstream cam(expDir / "simtest.cameras.json");
+        cam << R"({"cameras":[{"name":"ref-check","position":[0,1.5,1.0],"rotation":[0,0,0,1],"vertical_fov_degrees":25.0}]})";
+    }
+    {
+        std::string broken = validClothJson;
+        auto pos = broken.find("sim.trousers");
+        REQUIRE(pos != std::string::npos);
+        broken.replace(pos, 12, "sim.missing_garment");
+        std::ofstream out(clothJsonPath);
+        out << broken;
+    }
+    auto cookRefuse = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stderr: " << cookRefuse.stderrText);
+    CHECK(cookRefuse.code != 0);
+    CHECK(readRawBytes(outDir / "simtest.rig") == rigBefore);
+    CHECK(readRawBytes(outDir / "simtest.groom") == groomBefore);
+    CHECK(readRawBytes(outDir / "simtest.cloth") == clothBefore);
+
+    // 2. Wrong-case sim_glb ("Simtest-Cloth.glb" when "simtest-cloth.glb" exists) refuses citing exact case (L4).
+    {
+        std::string badCase = validClothJson;
+        auto pos = badCase.find("simtest-cloth.glb");
+        REQUIRE(pos != std::string::npos);
+        badCase.replace(pos, 17, "Simtest-Cloth.glb");
+        std::ofstream out(clothJsonPath);
+        out << badCase;
+    }
+    auto cookCase = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stderr: " << cookCase.stderrText);
+    CHECK(cookCase.code != 0);
+    CHECK(cookCase.stderrText.find("Simtest-Cloth.glb") != std::string::npos);
+    CHECK(cookCase.stderrText.find("case") != std::string::npos);
+
+    // 3. Removing cloth source deletes stale simtest.cloth after saving simtest.rig and logs it (L3).
+    fs::remove(clothJsonPath);
+    fs::remove(expDir / "simtest-cloth.glb");
+    auto cookRemoved = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookRemoved.stdoutText << "\nstderr: " << cookRemoved.stderrText);
+    REQUIRE(cookRemoved.code == 0);
+    CHECK_FALSE(fs::exists(outDir / "simtest.cloth"));
+    CHECK(cookRemoved.stdoutText.find("Removed stale") != std::string::npos);
+    CHECK(cookRemoved.stdoutText.find("simtest.cloth") != std::string::npos);
+    CHECK(readRawBytes(outDir / "simtest.rig") != rigBefore); // camera update saved cleanly
+}

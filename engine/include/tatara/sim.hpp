@@ -270,7 +270,7 @@ struct ClothRenderBinding {
 
 // Identifies one simulated garment's vertex slice in the character render mesh so skinCS skips vertices owned by cloth.
 struct ClothSubmeshRange {
-    uint32_t meshIndex{};          // Render mesh index in character model (0 = solid, 1 = masked)
+    uint32_t meshIndex{};          // Render mesh object index counted from the rig's first object
     uint32_t firstRenderVertex{};
     uint32_t renderVertexCount{};
     uint32_t layer{};

@@ -24,6 +24,7 @@ struct CharacterPartInfo {
     uint32_t clearVertexCount = 0u;
     std::vector<std::string> solidMaterialNames;
     std::vector<std::string> maskedMaterialNames;
+    std::vector<std::string> clearMaterialNames;
 };
 
 inline bool isFinite(float v) {
@@ -73,6 +74,27 @@ inline fs::path localExportFile(const fs::path& exportDir, const std::string& re
     require(!relative.empty() && *relative.begin() != "..",
             context + ": Path leaves the export folder: " + relName);
     return exportDir / input;
+}
+
+// Verify a relative path inside exportDir matches its exact case-sensitive on-disk
+// entry names on every OS (including case-insensitive Windows filesystems).
+inline bool exactFileExists(const fs::path& exportDir, const fs::path& relPath) {
+    fs::path cur = exportDir;
+    for (const auto& comp : relPath) {
+        const std::string want = comp.string();
+        if (want.empty() || want == ".") continue;
+        if (!fs::is_directory(cur)) return false;
+        bool matched = false;
+        for (const auto& entry : fs::directory_iterator(cur)) {
+            if (entry.path().filename().string() == want) {
+                cur = entry.path();
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+    }
+    return fs::is_regular_file(cur);
 }
 
 inline glm::vec3 readJsonVec3(const nlohmann::json& v, const std::string& context) {

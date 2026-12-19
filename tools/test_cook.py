@@ -741,8 +741,9 @@ class Cooker(unittest.TestCase):
         self.cook()
         hair.unlink()
 
-        # Suffixed brow/lash/tie names (e.g. Blender ".001" suffixes) are still never hair cards.
-        for non_card in ("m.hair-brow.001", "m.hair-lash", "m.hair-lash.001", "m.hair-tie.001"):
+        # Whole-word non-card exclusions (including Blender ".001" and "-left" suffixes) stay excluded.
+        for non_card in ("m.hair-brow.001", "m.hair-brows", "m.hair-lash", "m.hair-lash-left",
+                         "m.hair-lashes", "m.hair-tie.001", "m.hair-ties"):
             self.set_figure_materials(fig, [
                 ("m.skin-head", "OPAQUE"),
                 ("m.hair-scalp", "MASK"),
@@ -750,6 +751,36 @@ class Cooker(unittest.TestCase):
             ])
             self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-")
             self.cook("figure.glb", non_card, "fallbackMeshIndex", "only hair cards")
+
+        # Whole-word check must NOT swallow real hair-card names starting with "brow" or "tie".
+        for real_card in ("m.hair-brown", "m.hair-browncards", "m.hair-tied-back"):
+            # 1. Alone in assembled figure.glb -> recognized as hair cards (fallbackMeshIndex recorded).
+            self.set_figure_materials(fig, [
+                ("m.skin-head", "OPAQUE"),
+                (real_card, "MASK"),
+            ])
+            self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-")
+            out = self.cook()
+            self.assertNotIn("no hair-card fallback", out)
+            fb_idx = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
+            slots = self.read_rig_mesh_slots(self.out / "figure.rig")
+            self.assertEqual(slots[fb_idx], ("masked", [real_card]))
+
+            # 2. Alone in fallback_part beside figure.glb -> accepted as hair cards.
+            shutil.copyfile(fig, hair)
+            self.set_figure_materials(fig, [("m.skin-head", "OPAQUE")])
+            self.set_figure_materials(hair, [(real_card, "MASK")])
+            self.write_minimal_groom(export, fallback_part="figure-hair.glb", fallback_material_prefix="m.hair-")
+            self.cook()
+
+            # 3. Left in figure.glb while figure-hair.glb holds cards -> refused as drawn twice.
+            self.set_figure_materials(fig, [
+                ("m.skin-head", "OPAQUE"),
+                (real_card, "MASK"),
+            ])
+            self.set_figure_materials(hair, [("m.hair-scalp", "MASK")])
+            self.cook("drawn twice", "figure.glb", "figure-hair.glb", real_card)
+            hair.unlink()
 
     def test_m2_fallback_part_exclusive_mesh_and_duplicate_hair_materials(self):
         fig = self.character()
@@ -792,14 +823,34 @@ class Cooker(unittest.TestCase):
         ])
         self.cook("figure.glb", "solid mesh", "m.skin-head")
 
-        # Separate part (no assembled file): opaque m.hair-cards in solid + m.hair-brow in masked -> picks solid (not brows).
+        # Separate part (no assembled file): opaque m.hair-cards sharing solid mesh with m.skin-head MUST refuse (L1).
         part = export / "figure-part.glb"
         fig.rename(part)
+        self.cook("figure-part.glb", "solid mesh", "m.skin-head", "only hair cards")
+
+        # Separate part with opaque m.hair-cards alone in solid (plus m.hair-brow in masked) picks solid, not brows.
+        self.set_figure_materials(part, [
+            ("m.hair-cards", "OPAQUE"),
+            ("m.hair-brow", "MASK"),
+        ])
         self.cook()
         fb_idx = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
         slots = self.read_rig_mesh_slots(self.out / "figure.rig")
-        self.assertEqual(slots[fb_idx][0], "solid")
-        self.assertIn("m.hair-cards", slots[fb_idx][1])
+        self.assertEqual(slots[fb_idx], ("solid", ["m.hair-cards"]))
+
+        # Separate parts: mixed masked mesh and named fallback_part with no hair cards must also refuse (L1).
+        self.set_figure_materials(part, [
+            ("m.hair-scalp", "MASK"),
+            ("m.hair-brow", "MASK"),
+        ])
+        self.cook("figure-part.glb", "m.hair-brow", "only hair cards")
+
+        self.set_figure_materials(part, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-brow", "MASK"),
+        ])
+        self.write_minimal_groom(export, fallback_part="figure-part.glb")
+        self.cook("figure-part.glb", "m.hair-brow", "only hair cards")
 
     def test_l3_empty_fallback_strings_keep_guards_and_log_no_fallback(self):
         fig = self.character()
@@ -869,15 +920,107 @@ class Cooker(unittest.TestCase):
         export = fig.parent
         shutil.copyfile(self.card, export / "figure-hair-proxy.glb")
 
+        # Each expected substring cannot come from the filename or any of the other three messages (L5).
         cases = (
-            ("missing-hair.glb", "missing"),
-            ("skeleton.glb", "skeleton"),
-            ("figure-hair-proxy.glb", "simulation input"),
-            ("sub/figure-hair.glb", "folder"),
+            ("absent-hair.glb", "is missing from the export folder"),
+            ("skeleton.glb", "no drawable mesh"),
+            ("figure-hair-proxy.glb", "is a simulation input"),
+            ("sub/figure-hair.glb", "plain filename"),
         )
         for fb_value, expected in cases:
             self.write_minimal_groom(export, fallback_part=fb_value)
             self.cook(fb_value, expected)
+
+    def test_r5_l2_duplicate_suffix_and_non_hair_fallback_note(self):
+        fig = self.character()
+        export = fig.parent
+        hair = export / "figure-hair.glb"
+        shutil.copyfile(fig, hair)
+
+        # m.hair-tie in figure.glb and m.hair-tie.001 in figure-hair.glb count as the same material.
+        self.set_figure_materials(fig, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-tie", "OPAQUE"),
+        ])
+        self.set_figure_materials(hair, [
+            ("m.hair-tie.001", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+        ])
+        self.write_minimal_groom(export, fallback_part="figure-hair.glb")
+        self.cook("m.hair-tie", "figure.glb", "figure-hair.glb", "drawn twice")
+
+        # Non-m.hair- material in fallback_part prints one line naming the file and material.
+        self.set_figure_materials(fig, [("m.skin-head", "OPAQUE")])
+        self.set_figure_materials(hair, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+        ])
+        out = self.cook()
+        self.assertIn("figure-hair.glb", out)
+        self.assertIn("m.skin-head", out)
+
+    def test_r5_l3_removes_stale_groom_when_source_deleted(self):
+        fig = self.character()
+        export = fig.parent
+        self.set_figure_materials(fig, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+        ])
+        self.write_minimal_groom(export, fallback_part=None)
+        self.cook()
+        self.assertTrue((self.out / "figure.groom").is_file())
+
+        (export / "figure-groom.json").unlink()
+        (export / "figure-groom.bin").unlink()
+        out = self.cook()
+        self.assertFalse((self.out / "figure.groom").exists())
+        self.assertIn("Removed stale", out)
+        self.assertIn("figure.groom", out)
+
+    def test_r5_l4_proxy_requires_exact_case(self):
+        fig = self.character()
+        export = fig.parent
+        shutil.copyfile(self.card, export / "custom-proxy.glb")
+        self.write_minimal_groom(export, fallback_part=None, proxy="Custom-Proxy.glb")
+        self.cook("Custom-Proxy.glb", "case")
+
+    def test_r5_l6_non_matching_prefix_message_names_prefix(self):
+        fig = self.character()
+        export = fig.parent
+        hair = export / "figure-hair.glb"
+        shutil.copyfile(fig, hair)
+        self.set_figure_materials(fig, [("m.skin-head", "OPAQUE")])
+        self.set_figure_materials(hair, [("m.hair-front", "MASK")])
+        self.write_minimal_groom(export, fallback_part="figure-hair.glb", fallback_material_prefix="m.hair-scalp")
+        self.cook("figure-hair.glb", "not matching 'm.hair-scalp'; check fallback_material_prefix")
+
+    def test_r5_refused_clip_preserves_previous_outputs(self):
+        fig = self.character()
+        export = fig.parent
+        self.set_figure_materials(fig, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+        ])
+        self.write_minimal_groom(export, fallback_part=None)
+        self.cook()
+        rig_before = (self.out / "figure.rig").read_bytes()
+        groom_before = (self.out / "figure.groom").read_bytes()
+        clips_before = {p.name: p.read_bytes() for p in sorted((self.out / "figure").glob("*.clip"))}
+        self.assertGreater(len(clips_before), 1)
+
+        # Change figure.glb so mesh key (and therefore every clip's bind-pose key and figure.rig) WOULD change,
+        # while breaking walk.glb (which sorts late alphabetically) so earlier clips would be overwritten without L5.
+        self.set_figure_materials(fig, [
+            ("m.skin-body", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+        ])
+        change_glb(self.source / "anim/figure/walk.glb",
+                   lambda doc, _: next(n for n in doc["nodes"] if n["name"] == "hips").update(name="wrong"))
+        self.cook("walk.glb", "does not match skeleton")
+        self.assertEqual((self.out / "figure.rig").read_bytes(), rig_before)
+        self.assertEqual((self.out / "figure.groom").read_bytes(), groom_before)
+        clips_after = {p.name: p.read_bytes() for p in sorted((self.out / "figure").glob("*.clip"))}
+        self.assertEqual(clips_after, clips_before)
 
 
 if __name__ == "__main__":

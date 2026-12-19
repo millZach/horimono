@@ -2,9 +2,11 @@
 """Test private-repo golden guard and atomic yard golden staging in tools/build.py (no GPU or private art)."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -123,6 +125,33 @@ class BuildGoldenTests(unittest.TestCase):
             self.assertEqual(list((art / "golden").glob(".yard.*")), [])
         finally:
             build_tool.SUFFIX = old_suffix
+
+    def test_bad_private_views_prints_one_line_and_leaves_no_temp_folder(self):
+        art = self.root / "bad-priv-art"
+        (art / "cooked").mkdir(parents=True)
+        (art / "cooked" / "yard.scene").write_bytes(b"cooked")
+        (art / "refs").mkdir(parents=True)
+        priv = art / "refs" / "reference_views.json"
+
+        cases = [
+            (json.dumps([{"name": "ref-face", "hour": None}]), "hour"),
+            (json.dumps([{"name": "ref-face", "palette": "warm"}]), "Unknown key"),
+            (json.dumps([{"name": "v-missing", "hour": 8.0}]), "absent from public views"),
+            ("{broken json", ""),
+        ]
+        for body, needle in cases:
+            priv.write_text(body, encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(TOOLS / "build.py"), "--no-build", "--write-yard-goldens", "--art", str(art)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("Traceback", res.stdout + res.stderr)
+            lines = [ln for ln in res.stderr.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, f"Expected one error line, got: {res.stderr!r}")
+            if needle:
+                self.assertIn(needle, lines[0])
+            self.assertFalse((art / "golden").exists(), "Bad private views must not create golden/ or .yard.tmp.*")
 
 
 class PerfHelperTests(unittest.TestCase):

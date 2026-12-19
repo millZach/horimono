@@ -100,6 +100,7 @@ private:
     uint32_t frameNumber{};
     uint32_t hairEmptyCropFrames_{};
     bool cameraCut_ = true;
+    bool eyeSnapOwed_ = true;
     bool graphHasPicture_ = false;
     bool copying = false, windowed_ = false, graphHasHair_ = false, graphHasHairComposite_ = false;
     bool hasLastHairShadowBox_ = false;

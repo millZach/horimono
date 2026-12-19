@@ -799,8 +799,11 @@ void Renderer::parameters(const Camera& camera, float dt) {
         : eyeDefaultAnchorLog2(scene_.exposureStops);
     const float eyeDt = (dt > 0.f && std::isfinite(dt)) ? std::clamp(dt, 1e-5f, 0.25f) : (1.f / 60.f);
     const bool eyeHold = settings.view != View::lit;
+    eyeSnapOwed_ = eyeSnapOwed_ || cameraCut_;
+    const bool eyeSnap = !eyeHold && eyeSnapOwed_;
+    if (eyeSnap) eyeSnapOwed_ = false;
     data.eyeParams0 = {scene_.exposureStops, eyeAnchor, scene_.exposureRangeStops.x, scene_.exposureRangeStops.y};
-    data.eyeParams1 = {eyeAdaptActive() ? 1.f : 0.f, eyeDt, cameraCut_ ? 1.f : 0.f, eyeHold ? 1.f : 0.f};
+    data.eyeParams1 = {eyeAdaptActive() ? 1.f : 0.f, eyeDt, eyeSnap ? 1.f : 0.f, eyeHold ? 1.f : 0.f};
     previousSettings = settings;
     previousEye = camera.eye;
     previousForward = forward;

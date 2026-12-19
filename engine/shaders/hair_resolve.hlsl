@@ -235,6 +235,34 @@ void hairIndirectTileCS(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+    // Empty-tile early-out using optDepthTex (already written by Hair OptDepth):
+    // Check a 10x10 window (tileBase - 1 .. tileBase + 8, clamped strictly inside cropRect)
+    // via 5x5 GatherRed ops on 1x R16F (<= 25 ops vs 256 4x MSAA R32_UINT loads).
+    // Any subpixel strand is strictly wider in optDepth (halfW >= 1.0 px vs 0.5 px in vis),
+    // and the 1-px border halo catches thick (diam >= 2 px) strands grazing a tile edge.
+    if (foundSeg == 0u && cropSize.x >= 2u && cropSize.y >= 2u) {
+        float2 cropMinPx = float2(hairParams.cropRect.xy);
+        float2 minUvPx = cropMinPx + 1.0;
+        float2 maxUvPx = cropMinPx + float2(cropSize) - 1.0;
+        float2 tileFullBase = cropMinPx + float2(tileBase);
+        bool hasHair = false;
+        [unroll] for (int gy = -1; gy <= 7; gy += 2) {
+            float4 rowMax = 0.0;
+            [unroll] for (int gx = -1; gx <= 7; gx += 2) {
+                float2 gatherPx = clamp(tileFullBase + float2(gx + 1, gy + 1), minUvPx, maxUvPx);
+                rowMax = max(rowMax, optDepthTex.GatherRed(repeatSampler, gatherPx * frame.size.zw));
+            }
+            if (any(rowMax > 0.0)) {
+                hasHair = true;
+                break;
+            }
+        }
+        if (!hasHair) {
+            indirectTileOut[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+    }
+
     // Fallback scan every column, row and MSAA sample inside the 8x8 tile so 1-px isolated wisps
     // on odd columns/rows or samples 1/3 are never missed.
     if (foundSeg == 0u) {

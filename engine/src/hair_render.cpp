@@ -322,6 +322,22 @@ float hairDomStrandOpticalDepth(float alphaOne, uint32_t stride, bool isWisp) {
     return weight * (-std::log(std::max(1.0f - a, 1e-4f)));
 }
 
+float hairDomSegmentStepOpticalDepth(float diamMeters, float segPxLen, float texelSizeMeters,
+                                     uint32_t stride, bool isWisp, uint32_t* outSteps) {
+    if (!std::isfinite(diamMeters) || !std::isfinite(segPxLen) || !std::isfinite(texelSizeMeters) ||
+        diamMeters <= 0.0f || texelSizeMeters <= 0.0f) {
+        if (outSteps) *outSteps = 0u;
+        return 0.0f;
+    }
+    const float safeLen = std::max(segPxLen, 1e-4f);
+    const uint32_t steps = static_cast<uint32_t>(std::clamp(static_cast<int>(std::ceil(safeLen)), 1, 32));
+    if (outSteps) *outSteps = steps;
+    const float diamTexels = diamMeters / std::max(1e-5f, texelSizeMeters);
+    const float effSegPx = std::max(segPxLen, diamTexels);
+    const float alphaStep = std::clamp(diamTexels * (effSegPx / static_cast<float>(steps)), 0.0f, 1.0f);
+    return hairDomStrandOpticalDepth(alphaStep, stride, isWisp);
+}
+
 float hairDomTransmittance(float distBehindFrontMeters, const std::array<float, 4>& binTau) {
     if (!std::isfinite(distBehindFrontMeters) || distBehindFrontMeters <= 0.0f) return 1.0f;
     auto sat = [](float v) { return std::clamp(v, 0.0f, 1.0f); };
@@ -826,18 +842,18 @@ struct HairRenderer::Impl {
                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         const VkImageUsageFlags tileUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        const VkImageUsageFlags tagUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         if (!hairHistory[currH].image ||
             hairHistory[currH].extent.width != cropAlloc.width ||
             hairHistory[currH].extent.height != cropAlloc.height) {
             hairHistory[currH].create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT, histUsage);
-            hairTag[currH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
-                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            hairTag[currH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT, tagUsage);
             indirectTile[currH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT, tileUsage);
         }
         if (!hairHistory[prevH].image) {
             hairHistory[prevH].create(gpu, cropAlloc, VK_FORMAT_R16G16B16A16_SFLOAT, histUsage);
-            hairTag[prevH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT,
-                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            hairTag[prevH].create(gpu, cropAlloc, VK_FORMAT_R32_UINT, tagUsage);
             indirectTile[prevH].create(gpu, tileExt, VK_FORMAT_R16G16B16A16_SFLOAT, tileUsage);
             forceResetHistory = true;
         }
@@ -987,6 +1003,14 @@ HairRenderer::~HairRenderer() = default;
 
 void HairRenderer::setConfig(const HairFrameConfig& config) { impl_->cfg = config; }
 const HairFrameConfig& HairRenderer::config() const { return impl_->cfg; }
+void HairRenderer::resetTemporalState() {
+    impl_->forceResetHistory = true;
+    impl_->frameActive = false;
+    impl_->frameDomActive = false;
+    impl_->proxyInstActive = false;
+    impl_->currCropRect = {0u, 0u, 0u, 0u};
+    impl_->prevCropRect = {0u, 0u, 0u, 0u};
+}
 void HairRenderer::setPreDisplayHook(std::function<void(VkCommandBuffer)> hook) {
     impl_->preDisplayHook = std::move(hook);
 }
@@ -1569,5 +1593,57 @@ void HairRenderer::poisonHistoryTargets() {
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     d.gpu.finish();
+}
+
+HairRenderer::HistoryAgeStats HairRenderer::readHistoryAgeStats() {
+    auto& d = *impl_;
+    HistoryAgeStats out{};
+    const uint32_t currH = d.histSlot;
+    auto& img = d.hairTag[currH];
+    if (!img.image || img.layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        d.currCropRect.z == 0u || d.currCropRect.w == 0u) {
+        return out;
+    }
+    const uint32_t w = std::min(d.currCropRect.z, img.extent.width);
+    const uint32_t h = std::min(d.currCropRect.w, img.extent.height);
+    if (w == 0u || h == 0u) return out;
+
+    Buffer rb;
+    rb.create(d.gpu, VkDeviceSize(w) * h * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+    const VkImageLayout saved = img.layout;
+    VkCommandBuffer cmd = d.gpu.begin();
+    img.transition(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkBufferImageCopy cp{};
+    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    cp.imageExtent = {w, h, 1u};
+    vkCmdCopyImageToBuffer(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.handle, 1, &cp);
+    img.transition(cmd, saved,
+                   VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    memoryBarrier(cmd,
+                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    d.gpu.finish();
+
+    const auto* tags = static_cast<const uint32_t*>(rb.read());
+    const size_t n = size_t(w) * h;
+    uint64_t ageSum = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t age = (tags[i] >> 16u) & 63u;
+        if (age > 0u) {
+            ++out.coveredPixels;
+            if (age >= 2u) ++out.preservedPixels;
+            out.maxAge = std::max(out.maxAge, age);
+            ageSum += age;
+        }
+    }
+    if (out.coveredPixels > 0u) {
+        out.meanAge = static_cast<double>(ageSum) / static_cast<double>(out.coveredPixels);
+    }
+    return out;
 }
 } // namespace tatara

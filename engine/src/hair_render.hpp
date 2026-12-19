@@ -34,7 +34,7 @@ struct HairFrameConfig {
     uint32_t domSize = 512;                  // Deep Opacity Map size: 512 (close), 256 (follow), or 0 (off)
     uint32_t domStride = 8;                  // Whole-strand DOM stride (wisps stay at full weight 1.0)
     float displayAlpha = 1.0f;               // Display interpolation alpha passed to HairSimGpu::recordDisplay()
-    bool visible = true;                     // False skips strand draw and proxy (e.g. during card fallback)
+    bool visible = true;                     // False switches to plain shaders & skips all hair passes/proxy (no pipeline rebuild); pause FixedStepDriver ticks while hidden
     bool resetHistory = false;               // True invalidates cropped hair TAA history for this frame
     HairMaterial material{};
 };
@@ -59,9 +59,11 @@ struct HairParamsGpu {
 static_assert(sizeof(HairParamsGpu) == 416);
 
 // --- Pure CPU reference and policy helpers unit-tested in CI without a GPU ---
-// Note: resolveHairCoverage / hairDomBinIndex / hairDomStrandOpticalDepth / hairDomTransmittance
-// are C++ reference implementations of the ADR 0014 math, not the compiled HLSL shaders themselves;
-// GPU readback checks in sim_bench validate the live shaders directly.
+// Note: resolveHairCoverage / hairDomBinIndex / hairDomStrandOpticalDepth /
+// hairDomSegmentStepOpticalDepth / hairDomTransmittance are C++ reference implementations
+// of the ADR 0014 / HLSL formulas, not the compiled shaders themselves. Live GPU runs in
+// sim_bench test layout validation, non-finite recovery, crop bounds, history age survival,
+// and wisp indirect hits, not numeric parity against these C++ copies.
 
 struct HairCoverageSample {
     glm::vec3 color{};
@@ -88,6 +90,11 @@ uint32_t hairDomBinIndex(float distBehindFrontMeters);
 
 // Unbiased Beer-Lambert optical depth per sampled strand (stride applied AFTER -ln(1 - alpha)).
 float hairDomStrandOpticalDepth(float alphaOne, uint32_t stride, bool isWisp);
+
+// Per-step optical depth matching hair_dom.hlsl's half-open midpoint arc-length stepping
+// (steps = clamp(ceil(max(segPxLen, 1e-4)), 1, 32), effSegPx = max(segPxLen, diamTexels)).
+float hairDomSegmentStepOpticalDepth(float diamMeters, float segPxLen, float texelSizeMeters,
+                                     uint32_t stride, bool isWisp, uint32_t* outSteps = nullptr);
 
 // Piecewise-linear transmittance through the 4 front-relative DOM bins.
 float hairDomTransmittance(float distBehindFrontMeters, const std::array<float, 4>& binTau);
@@ -146,10 +153,8 @@ public:
 
     void setConfig(const HairFrameConfig& config);
     const HairFrameConfig& config() const;
-
-    // Test-only one-shot hook invoked inside recordDeform() between HairSimGpu::recordSolve() and
-    // HairSimGpu::recordDisplay() (used by sim_bench to inject a poisoned guide vertex mid-frame).
-    void setPreDisplayHook(std::function<void(VkCommandBuffer)> hook);
+    // Invalidate temporal hair history and active proxy flag (called by Renderer when hiding hair).
+    void resetTemporalState();
 
     struct FrameView {
         glm::mat4 vp{1.0f};
@@ -184,13 +189,16 @@ public:
     void recordResolve(VkCommandBuffer cmd);
     void recordTaaAndComposite(VkCommandBuffer cmd);
 
+    // --- Test & diagnostic hooks only (not part of production game API) ---
+    // One-shot hook invoked inside recordDeform() between recordSolve() and recordDisplay()
+    // (used by sim_bench to inject a poisoned guide vertex mid-frame).
+    void setPreDisplayHook(std::function<void(VkCommandBuffer)> hook);
     uint32_t proxyRebuildCount() const;
     uint32_t proxyRefitCount() const;
     glm::uvec4 lastCropRect() const;
     float lastDomTexelSizeMeters() const;
     float lastDomRadiusMeters() const;
 
-    // Diagnostic/test-only helpers for proving non-finite detection and recovery before composite.
     struct TargetNonFiniteCounts {
         uint32_t rawPixels{};
         uint32_t historyPixels{};
@@ -198,6 +206,14 @@ public:
     };
     TargetNonFiniteCounts countNonFiniteTargets();
     void poisonHistoryTargets();
+
+    struct HistoryAgeStats {
+        uint32_t coveredPixels{};
+        uint32_t preservedPixels{}; // Pixels with temporal age >= 2 (survived from previous frame)
+        uint32_t maxAge{};
+        double meanAge{};
+    };
+    HistoryAgeStats readHistoryAgeStats();
 
 private:
     struct Impl;

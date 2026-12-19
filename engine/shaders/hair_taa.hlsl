@@ -36,7 +36,8 @@ float4 safePremul(float4 v) {
 }
 
 // 5-tap Catmull-Rom premultiplied RGBA sample clamped inside the previous crop rect.
-float4 samplePrevHairCatmullRom(float2 prevLocalPx, float2 prevCropSize, float2 prevAllocInv) {
+// Sets valid = false if any raw tap is non-finite so poisoned history resets immediately (like temporal.hlsl).
+float4 samplePrevHairCatmullRom(float2 prevLocalPx, float2 prevCropSize, float2 prevAllocInv, out bool valid) {
     float2 minPx = float2(0.5, 0.5);
     float2 maxPx = max(minPx, prevCropSize - 0.5);
     float2 p = clamp(prevLocalPx, minPx, maxPx) - 0.5;
@@ -48,17 +49,41 @@ float4 samplePrevHairCatmullRom(float2 prevLocalPx, float2 prevCropSize, float2 
     float2 center = floor(p) + 0.5 + shift;
 
     float2 cUv = clamp(center, minPx, maxPx) * prevAllocInv;
-    float4 sum = safePremul(hairHistPrevTex.SampleLevel(repeatSampler, cUv, 0)) * (middle.x * middle.y);
+    float4 sC = hairHistPrevTex.SampleLevel(repeatSampler, cUv, 0);
+    valid = isFinite4(sC);
+    float4 sum = safePremul(sC) * (middle.x * middle.y);
     [unroll] for (int i = 0; i < 2; ++i) {
         float2 side = i == 0 ? left : right;
         float2 d = (i == 0 ? -1.0 : 2.0) - shift;
         float2 xUv = clamp(center + float2(d.x, 0.0), minPx, maxPx) * prevAllocInv;
         float2 yUv = clamp(center + float2(0.0, d.y), minPx, maxPx) * prevAllocInv;
-        sum += safePremul(hairHistPrevTex.SampleLevel(repeatSampler, xUv, 0)) * (side.x * middle.y);
-        sum += safePremul(hairHistPrevTex.SampleLevel(repeatSampler, yUv, 0)) * (side.y * middle.x);
+        float4 sX = hairHistPrevTex.SampleLevel(repeatSampler, xUv, 0);
+        float4 sY = hairHistPrevTex.SampleLevel(repeatSampler, yUv, 0);
+        valid = valid && isFinite4(sX) && isFinite4(sY);
+        sum += safePremul(sX) * (side.x * middle.y);
+        sum += safePremul(sY) * (side.y * middle.x);
     }
     float norm = 1.0 - (1.0 - middle.x) * (1.0 - middle.y);
-    return safePremul(sum / max(norm, 1e-4));
+    float4 outVal = sum / max(norm, 1e-4);
+    valid = valid && isFinite4(outVal);
+    return safePremul(outVal);
+}
+
+// Integrate each quadrant of the new pixel with one bilinear tap on scale-down
+// (crop-space equivalent of temporal.hlsl's shrinkHistory).
+float4 shrinkPrevHairHistory(float2 prevLocalPx, float2 prevCropSize, float2 prevAllocInv, out bool valid) {
+    float2 minPx = float2(0.5, 0.5);
+    float2 maxPx = max(minPx, prevCropSize - 0.5);
+    float2 center = floor(prevLocalPx) + 0.5;
+    float2 radius = 0.5 * float2(hairParams.prevRenderSize.xy) * frame.size.zw;
+    float2 a = clamp(center - saturate(1.0 - frac(prevLocalPx) / radius), minPx, maxPx) * prevAllocInv;
+    float2 b = clamp(center + saturate(1.0 - (1.0 - frac(prevLocalPx)) / radius), minPx, maxPx) * prevAllocInv;
+    float4 t0 = hairHistPrevTex.SampleLevel(repeatSampler, a, 0);
+    float4 t1 = hairHistPrevTex.SampleLevel(repeatSampler, b, 0);
+    float4 t2 = hairHistPrevTex.SampleLevel(repeatSampler, float2(a.x, b.y), 0);
+    float4 t3 = hairHistPrevTex.SampleLevel(repeatSampler, float2(b.x, a.y), 0);
+    valid = isFinite4(t0) && isFinite4(t1) && isFinite4(t2) && isFinite4(t3);
+    return safePremul(0.25 * (safePremul(t0) + safePremul(t1) + safePremul(t2) + safePremul(t3)));
 }
 
 [numthreads(8, 8, 1)]
@@ -134,9 +159,17 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
             hairTagCurrOut[localPix] = 0u;
             return;
         }
-        float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - 0.5)) * prevAllocInv;
-        float4 prevH = safePremul(hairHistPrevTex.SampleLevel(repeatSampler, prevUv, 0));
-        if (prevH.a <= 1e-4) {
+        float4 prevH;
+        bool prevHValid = true;
+        if (any(hairParams.prevRenderSize.xy > uint2(frame.size.xy))) {
+            prevH = shrinkPrevHairHistory(prevLocal, prevCropSize, prevAllocInv, prevHValid);
+        } else {
+            float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - 0.5)) * prevAllocInv;
+            float4 rawPrev = hairHistPrevTex.SampleLevel(repeatSampler, prevUv, 0);
+            prevHValid = isFinite4(rawPrev);
+            prevH = safePremul(rawPrev);
+        }
+        if (!prevHValid || prevH.a <= 1e-4) {
             hairHistCurrOut[localPix] = float4(0.0, 0.0, 0.0, 0.0);
             hairTagCurrOut[localPix] = 0u;
             return;
@@ -249,13 +282,23 @@ void hairTaaCS(uint3 id : SV_DispatchThreadID) {
     float currCenteredA = totalW > 0.0 ? recenteredA / totalW : meanA;
     float4 currFiltered = safePremul(float4(currCenteredRgb, currCenteredA));
 
-    bool scaleChanged = any(hairParams.prevRenderSize.xy != uint2(frame.size.xy));
     float4 hist;
-    if (travel > 0.035 || scaleChanged) {
-        hist = samplePrevHairCatmullRom(prevLocal, prevCropSize, prevAllocInv);
+    bool histValid = true;
+    if (any(hairParams.prevRenderSize.xy > uint2(frame.size.xy))) {
+        hist = shrinkPrevHairHistory(prevLocal, prevCropSize, prevAllocInv, histValid);
+    } else if (travel > 0.035 || any(hairParams.prevRenderSize.xy < uint2(frame.size.xy))) {
+        hist = samplePrevHairCatmullRom(prevLocal, prevCropSize, prevAllocInv, histValid);
     } else {
         float2 prevUv = clamp(prevLocal, float2(0.5, 0.5), max(float2(0.5, 0.5), prevCropSize - 0.5)) * prevAllocInv;
-        hist = safePremul(hairHistPrevTex.SampleLevel(repeatSampler, prevUv, 0));
+        float4 rawHist = hairHistPrevTex.SampleLevel(repeatSampler, prevUv, 0);
+        histValid = isFinite4(rawHist);
+        hist = safePremul(rawHist);
+    }
+
+    if (!histValid) {
+        hairHistCurrOut[localPix] = currFiltered;
+        hairTagCurrOut[localPix] = packHairTag(currZ, 1u);
+        return;
     }
 
     float moving = saturate(travel * 2.0);

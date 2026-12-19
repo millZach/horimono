@@ -237,6 +237,9 @@ def check_frames(build, env, art=None, explicit_art=False):
         run(compare, ROOT / "tests/golden" / image.name, image, env=env, timeout=60)
     run(sys.executable, ROOT / "tools/check_invalid_numbers.py", exe, compare, build / "bin/fixtures",
         out / "invalid-numbers", env=env, timeout=300)
+    cooker = build / "bin" / ("tatara-cook" + SUFFIX)
+    run(sys.executable, ROOT / "tools/check_eye_adapt.py", exe, cooker, compare, ROOT / "tests/assets",
+        out / "eye-adapt", env=env, timeout=300)
     if art is not None:
         check_yard_goldens(build, art, env, explicit_art)
 

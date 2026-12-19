@@ -95,6 +95,22 @@ class Cooker(unittest.TestCase):
         self.update("scene", exposure_stops=-.25, sun=sun, air=air)
         self.assertIn("Built 0 meshes, 0 textures", self.cook())
         self.assertNotEqual(old, scene.read_bytes())
+        # Optional eye-adaptation scene fields validate cleanly without rebuilding meshes/textures.
+        before_eye = scene.read_bytes()
+        self.update("scene", exposure_stops=-.25, sun=sun, air=air,
+                    eye_adaptation=True, eye_anchor_log2=-3.5, exposure_range_stops=[-1.0, 2.5])
+        self.assertIn("Built 0 meshes, 0 textures", self.cook())
+        self.assertNotEqual(before_eye, scene.read_bytes())
+        self.update("scene", exposure_stops=-.25, sun=sun, air=air, eye_adaptation="yes")
+        self.cook("eye_adaptation")
+        self.update("scene", exposure_stops=-.25, sun=sun, air=air, eye_adaptation=False, eye_anchor_log2="bad")
+        self.cook("eye_anchor_log2")
+        for bad_range in ([1.0], [2.0, 1.0], ["a", 1.0]):
+            self.update("scene", exposure_stops=-.25, sun=sun, air=air, eye_adaptation=False,
+                        eye_anchor_log2=-3.0, exposure_range_stops=bad_range)
+            self.cook("exposure_range_stops")
+        self.update("scene", exposure_stops=-.25, sun=sun, air=air, eye_adaptation=False,
+                    eye_anchor_log2=-3.0, exposure_range_stops=[-1.5, 4.0])
         for field, value in (("color", [1, -1, 1]), ("strength", -1), ("angle_degrees", 180)):
             self.update("scene", sun={**sun, field: value})
             self.cook(field)
@@ -263,7 +279,7 @@ class Cooker(unittest.TestCase):
                 return v
             magic, ver = take("<2I")
             self.assertEqual(magic, 0x48534D54)
-            self.assertEqual(ver, 8)
+            self.assertEqual(ver, 9)
             tex_n = take("<I")[0]
             texs = [take("<2Q2I") for _ in range(tex_n)]
             mat_n = take("<I")[0]

@@ -3,12 +3,23 @@
 #include "neutral.h"
 [[vk::binding(22)]] Texture2D<float4> resolved;
 [[vk::binding(26)]] Texture2D<float4> bloom;
+[[vk::binding(61)]] StructuredBuffer<EyeExposure> eyeExposure;
 #ifdef TATARA_COOKED
 [[vk::binding(47)]] Texture2D<float4> opticsGlint;
 #endif
 
 float3 tonemap(float3 x) {
     return pbrNeutral(select(isfinite(dot(x, x)), clamp(x, 0, maxHalf) * frame.jitter.w, 0.0));
+}
+
+float3 tonemapLit(float3 sceneColor, float3 glow) {
+    if (frame.eyeParams1.x == 0.0)
+        return tonemap(sceneColor + glow);
+    float3 r = select(isfinite(dot(sceneColor, sceneColor)),
+                      clamp(sceneColor, 0, maxHalf) * eyeExposure[0].exposure, 0.0);
+    float3 g = select(isfinite(dot(glow, glow)),
+                      clamp(glow, 0, maxHalf) * frame.jitter.w, 0.0);
+    return pbrNeutral(r + g);
 }
 
 float3 encodeSRGB(float3 x) {
@@ -18,16 +29,16 @@ float3 encodeSRGB(float3 x) {
 // During travel, a thin silhouette may be visible for only one sample.
 // Reconstruct along the edge in display light, keeping stable pixels intact.
 float3 displayColor(float2 position, int2 p, float3 glow, float3 glint) {
-    float3 center = tonemap(resolved[p].rgb + glint + glow);
+    float3 center = tonemapLit(resolved[p].rgb + glint, glow);
     float speed = saturate(length(motionMap[p].xy * frame.size.xy));
     if (any(glint > 1e-4) || speed < .05 || (frame.controls.y & Effect::filter) == 0 || frame.controls.z != View::lit)
         return center;
 
     int2 limit = int2(frame.size.xy)-1;
-    float3 a = tonemap(resolved[max(p-int2(1,0),0)].rgb + glow);
-    float3 b = tonemap(resolved[min(p+int2(1,0),limit)].rgb + glow);
-    float3 c = tonemap(resolved[max(p-int2(0,1),0)].rgb + glow);
-    float3 d = tonemap(resolved[min(p+int2(0,1),limit)].rgb + glow);
+    float3 a = tonemapLit(resolved[max(p-int2(1,0),0)].rgb, glow);
+    float3 b = tonemapLit(resolved[min(p+int2(1,0),limit)].rgb, glow);
+    float3 c = tonemapLit(resolved[max(p-int2(0,1),0)].rgb, glow);
+    float3 d = tonemapLit(resolved[min(p+int2(0,1),limit)].rgb, glow);
     const float3 luma = float3(.213,.715,.072);
     float2 along = float2(dot(d-c,luma),dot(a-b,luma));
     float3 mean = .25 * (a+b+c+d);
@@ -36,8 +47,8 @@ float3 displayColor(float2 position, int2 p, float3 glow, float3 glint) {
     along *= .93 / max(.035, max(abs(along.x),abs(along.y)));
     float2 uv1 = activePxUV(position + along, frame.size.xy, frame.allocSize.xy, frame.allocSize.zw);
     float2 uv2 = activePxUV(position - along, frame.size.xy, frame.allocSize.xy, frame.allocSize.zw);
-    float3 adjacent = .5 * (tonemap(resolved.SampleLevel(repeatSampler,uv1,0).rgb + glow)
-                          + tonemap(resolved.SampleLevel(repeatSampler,uv2,0).rgb + glow));
+    float3 adjacent = .5 * (tonemapLit(resolved.SampleLevel(repeatSampler,uv1,0).rgb, glow)
+                          + tonemapLit(resolved.SampleLevel(repeatSampler,uv2,0).rgb, glow));
     float isolated = smoothstep(.13,.59,difference);
     float3 smoothColor = lerp(adjacent,mean,.48*isolated);
     return lerp(center,smoothColor,.62 * speed * smoothstep(.018,.12,difference));

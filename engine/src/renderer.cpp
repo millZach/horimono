@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include "daylight.hpp"
 
@@ -24,9 +25,11 @@ struct FrameData {
     glm::vec4 air;
     glm::vec4 projInfo;
     glm::uvec4 clearBounds;
+    glm::vec4 eyeParams0, eyeParams1;
     WindField wind;
 };
 static_assert(sizeof(WindField) == 64);
+static_assert(sizeof(EyeExposure) == 16);
 
 struct ShadowStateData {
     glm::vec4 previousSun;
@@ -146,8 +149,21 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
                                           false, false, true);
     lightPass = programs.compute("lightingCS");
     temporalPass = programs.compute("temporalCS");
+    eyeHistogramPass = programs.compute("eyeHistogramCS");
+    eyeAdaptPass = programs.compute("eyeAdaptCS");
     bloomPass = programs.compute("bloomCS");
     picturePass = programs.graphics("displayVS", "displayPS", std::array{rgba});
+    {
+        std::array<uint32_t, eyeHistogramBins> zeroHist{};
+        eyeHistogram.upload(gpu, std::as_bytes(std::span(zeroHist)),
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const EyeExposure initEye{std::exp2(scene.exposureStops), scene.exposureStops, 0.f, scene.exposureStops};
+        eyeExposure.upload(gpu, std::as_bytes(std::span(&initEye, 1)),
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        eyeExposureReadback.create(gpu, sizeof(EyeExposure), VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+        programs.buffer(Binding::eyeHistogram, eyeHistogram);
+        programs.buffer(Binding::eyeExposure, eyeExposure);
+    }
     if (gpu.surface) inspector = std::make_unique<Overlay>(gpu_, programs);
 }
 
@@ -266,10 +282,12 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed, bool with
         // fence is signalled. The mapped allocation is invalidated on read.
         graph->add("Host read", {{"Pixels", Access::hostRead}}, {});
     }
+    const bool adaptEye = eyeAdaptActive();
     std::vector<Use> toneUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::depthRead},
         {"Reflection", Access::sample}, {"Mirror", Access::sample}, {"Bloom", Access::sample}};
     if (world.hasClear) toneUses.push_back({"Optics glint", Access::sample});
+    if (adaptEye) toneUses.push_back({"Eye exposure", Access::buffer});
     std::vector<Use> displayUses = toneUses;
     if (withPicture) {
         graph->transient("Picture", rgba, 1, {}, marginUsage);
@@ -294,6 +312,48 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed, bool with
     });
     std::vector<Use> bloomUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}};
     if (world.hasClear) bloomUses.push_back({"Optics glint", Access::sample});
+    if (adaptEye) {
+        bloomUses.push_back({"Eye exposure", Access::buffer});
+        graph->add("Eye histogram", {{"Camera", Access::buffer}, {"Resolved", Access::sample},
+            {"Depth", Access::depthRead}, {"Eye histogram", Access::bufferWrite}},
+            [this](auto cmd) {
+                programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, eyeHistogramPass);
+                const uint32_t tile = 64u * eyeMeterStride;
+                vkCmdDispatch(cmd, (renderSize.width + tile - 1u) / tile,
+                              (renderSize.height + tile - 1u) / tile, 1u);
+            });
+        graph->add("Eye adapt", {{"Camera", Access::buffer}, {"Eye histogram", Access::buffer},
+            {"Eye exposure", Access::bufferWrite}},
+            [this](auto cmd) {
+                auto waw = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+                waw.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                waw.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                waw.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                waw.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &waw;
+                vkCmdPipelineBarrier2(cmd, &dep);
+                programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, eyeAdaptPass);
+                vkCmdDispatch(cmd, 1u, 1u, 1u);
+                auto toCopy = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+                toCopy.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                toCopy.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                toCopy.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                toCopy.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                dep.pMemoryBarriers = &toCopy;
+                vkCmdPipelineBarrier2(cmd, &dep);
+                VkBufferCopy region{0, 0, sizeof(EyeExposure)};
+                vkCmdCopyBuffer(cmd, eyeExposure.handle, eyeExposureReadback.handle, 1, &region);
+                auto toHost = vkInfo<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+                toHost.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                toHost.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                toHost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                toHost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+                dep.pMemoryBarriers = &toHost;
+                vkCmdPipelineBarrier2(cmd, &dep);
+            });
+    }
     graph->add("Bloom", std::move(bloomUses), [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
     std::vector<Use> temporalUses{{"Camera", Access::buffer}, {"HDR", Access::sample}, {"Motion", Access::sample},
         {"Shadow", Access::sample}, {"Indirect", Access::sample}, {"Reflection", Access::sample},
@@ -592,6 +652,12 @@ void Renderer::parameters(const Camera& camera, float dt) {
     data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
     data.jitter.z = delta > 0 ? .32f : 0.f;
     data.jitter.w = std::exp2(scene_.exposureStops);
+    const float eyeAnchor = scene_.hasEyeAnchor
+        ? scene_.eyeAnchorLog2
+        : eyeDefaultAnchorLog2(scene_.exposureStops);
+    const float eyeDt = (dt > 0.f && std::isfinite(dt)) ? std::clamp(dt, 1.f / 240.f, 0.25f) : (1.f / 60.f);
+    data.eyeParams0 = {scene_.exposureStops, eyeAnchor, scene_.exposureRangeStops.x, scene_.exposureRangeStops.y};
+    data.eyeParams1 = {eyeAdaptActive() ? 1.f : 0.f, eyeDt, 0.f, 0.f};
     previousSettings = settings;
     previousEye = camera.eye;
     previousForward = forward;
@@ -1134,6 +1200,16 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     timing.gpuMs = graph->gpuMs;
     timing.renderSize = size;
     timing.passes = graph->timings;
+    if (eyeAdaptActive()) {
+        EyeExposure eyeState{};
+        std::memcpy(&eyeState, eyeExposureReadback.read(), sizeof(eyeState));
+        timing.eyeAdapt = true;
+        timing.eyeMeanLog2 = eyeState.meanLog2;
+        timing.eyeTargetStops = eyeState.targetStops;
+        timing.eyeAdaptedStops = eyeState.adaptedStops;
+    } else {
+        timing.eyeAdapt = false;
+    }
     resolution.observe(timing.gpuMs);
     ++frameNumber;
     if (options_.poisonMargin != MarginPoison::none)

@@ -124,6 +124,10 @@ Scene loadScene(const std::filesystem::path& path) {
         Loader loader{path.parent_path(), scene, {}};
         scene.sun = data.sun;
         scene.exposureStops = data.exposureStops;
+        scene.eyeAdaptation = data.eyeAdaptation;
+        scene.hasEyeAnchor = data.hasEyeAnchor;
+        scene.eyeAnchorLog2 = data.eyeAnchorLog2;
+        scene.exposureRangeStops = data.exposureRangeStops;
         scene.air = std::move(data.air);
         scene.cameras = std::move(data.cameras);
         scene.markers = std::move(data.markers);

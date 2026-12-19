@@ -28,6 +28,7 @@ function(tatara_shader source entry profile)
                 -I "${sky_dir}" -I "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include" "${code}/${source}.hlsl"
         DEPENDS "${code}/${source}.hlsl" "${code}/scene.hlsli"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/controls.h"
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/eye_adapt.h"
                 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include/tatara/wind.h" ${ARGN} "${DIRECTX_DXC_TOOL}"
         VERBATIM)
     set(outputs ${outputs} "${out}" PARENT_SCOPE)
@@ -65,6 +66,8 @@ function(tatara_shader_set shader_dir)
     tatara_shader(reflection reflectionCS cs ${indirect})
     tatara_shader(lighting lightingCS cs ${indirect} ${filter} ${skin})
     tatara_shader(temporal temporalCS cs)
+    tatara_shader(eye_adapt eyeHistogramCS cs)
+    tatara_shader(eye_adapt eyeAdaptCS cs)
     tatara_shader(bloom bloomCS cs)
     tatara_shader(display displayVS vs ${filter} "${code}/neutral.h")
     tatara_shader(display displayPS ps ${filter} "${code}/neutral.h")

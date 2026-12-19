@@ -128,6 +128,12 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
         saveTimings(options, gpu, samples, finalPos);
     }
     renderer.save(options.capture);
+    if (renderer.timing.eyeAdapt) {
+        std::cout << "Eye adapt: mean_log2=" << renderer.timing.eyeMeanLog2
+                  << " target_stops=" << renderer.timing.eyeTargetStops
+                  << " adapted_stops=" << renderer.timing.eyeAdaptedStops
+                  << " (base=" << scene.exposureStops << ")\n";
+    }
     std::cout << "Captured " << options.frames << " frames at " << options.width << 'x' << options.height
               << " -> " << options.capture << '\n';
 }

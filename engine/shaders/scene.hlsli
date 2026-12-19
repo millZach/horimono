@@ -1,4 +1,5 @@
 #include <tatara/controls.h>
+#include <tatara/eye_adapt.h>
 #include <tatara/wind.h>
 
 static const float PI = 3.14159265;
@@ -24,6 +25,8 @@ struct Frame {
     float4 air; // linear colour, number of distance stops
     float4 projInfo; // fy_px, fx_px, nearPlane, windTime
     uint4 clearBounds; // minX, minY, maxX, maxY (empty when minX >= maxX)
+    float4 eyeParams0; // baseStops, anchorLog2, minOffsetStops, maxOffsetStops
+    float4 eyeParams1; // enabled (0/1), dtFixed, reserved, reserved
     WindField wind;
 };
 struct Vertex {

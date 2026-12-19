@@ -26,6 +26,7 @@ private:
                        ImageView shadowImg, bool readback);
     void poisonMargins(VkExtent2D active, bool allHistory);
     void dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor = 1);
+    bool eyeAdaptActive() const { return options_.eyeAdapt || scene_.eyeAdaptation; }
     Gpu& gpu_;
     Scene& scene_;
     const Options& options_;
@@ -41,10 +42,11 @@ private:
     VkPipeline shadowResolvePass{}, shadowFilterPass{};
     VkPipeline indirectPass{}, reconstructPass{}, reflectionPass{};
     VkPipeline skinLightPass{}, skinBlurXPass{}, eyePass{}, shortHairPass{};
-    VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
+    VkPipeline lightPass{}, temporalPass{}, eyeHistogramPass{}, eyeAdaptPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
     Buffer frame, pixels, hdrPixels, indirectPixels, air, skinLut, shadowState, shadowDirty;
+    Buffer eyeHistogram, eyeExposure, eyeExposureReadback;
     glm::uvec4 clearRect{}, skinRect{};
     std::unique_ptr<FrameGraph> graph;
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory, shadowHistory, shadowGuide;

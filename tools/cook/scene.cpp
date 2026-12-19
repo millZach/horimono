@@ -203,6 +203,25 @@ void Cache::scene(const fs::path& path) {
     data.exposureStops = source.value("exposure_stops", data.exposureStops);
     require(std::isfinite(std::exp2(data.exposureStops)) && std::exp2(data.exposureStops) > 0,
             "Invalid exposure_stops");
+    if (source.contains("eye_adaptation")) {
+        require(source.at("eye_adaptation").is_boolean(), "Invalid eye_adaptation, expected boolean");
+        data.eyeAdaptation = source.at("eye_adaptation").get<bool>();
+    }
+    if (source.contains("eye_anchor_log2")) {
+        require(source.at("eye_anchor_log2").is_number(), "Invalid eye_anchor_log2");
+        data.eyeAnchorLog2 = source.at("eye_anchor_log2").get<float>();
+        require(std::isfinite(data.eyeAnchorLog2), "Invalid eye_anchor_log2");
+        data.hasEyeAnchor = true;
+    }
+    if (source.contains("exposure_range_stops")) {
+        const auto& range = source.at("exposure_range_stops");
+        require(range.is_array() && range.size() == 2 && range.at(0).is_number() && range.at(1).is_number(),
+                "Invalid exposure_range_stops, expected [min, max]");
+        const float lo = range.at(0).get<float>(), hi = range.at(1).get<float>();
+        require(std::isfinite(lo) && std::isfinite(hi) && lo <= hi,
+                "Invalid exposure_range_stops, expected finite min <= max");
+        data.exposureRangeStops = {lo, hi};
+    }
     if (source.contains("air")) {
         const auto& air = source.at("air");
         data.air.color = color(air.at("color"));

@@ -101,9 +101,10 @@ GBuffer shade(Varyings v, bool front, bool masked) {
             float minDeriv2 = min(dot(sdx, sdx), dot(sdy, sdy));
             float lod = max(0.0, 0.5 * log2(max(1.0, minDeriv2)));
             float a0 = MAP(mat.albedoMap).SampleLevel(repeatSampler, v.uv, 0).a * mat.opacity;
-            float H = step(alphaCutoff, a0);
+            float fw = max(fwidth(a0), 0.12);
+            float H = saturate((a0 - alphaCutoff) / fw + 0.5);
             float P = saturate(base.a * mat.opacity);
-            float cov = lerp(H, P, smoothstep(0.35, 1.5, lod));
+            float cov = lerp(H, P, smoothstep(0.25, 1.25, lod));
             uint2 px = uint2(v.position.xy);
             uint layerSalt = uint(floor(v.uv.x * 16.0)) + uint(floor(v.uv.y * 16.0)) * 31u + (front ? 0x517cc1b7u : 0x27d4eb2du);
             uint seed = hashHairSeed(px.x ^ (draw.index * 2654435761u), px.y ^ layerSalt, layerSalt);

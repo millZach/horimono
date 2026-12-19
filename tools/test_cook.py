@@ -295,7 +295,7 @@ class Cooker(unittest.TestCase):
         self.assertTrue(hair_flags & 16)       # MaterialFlag::stochasticAlpha
         hair_albedo_key = hair_mesh[0][struct.unpack_from("<I", hair_mesh[1][0], 32)[0]][:2]
 
-        # Rename same card to m.hair-brow -> deterministic maskCoverage key, different from hairCoverage!
+        # Rename same card to m.hair-brow -> deterministic hairShort with hairCoverage (never maskCoverage inflation).
         change_glb(self.card, lambda doc, _: doc["materials"][0].update(name="m.hair-brow"))
         self.cook()
         meshes2 = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
@@ -304,7 +304,15 @@ class Cooker(unittest.TestCase):
         self.assertEqual(brow_flags & 15, 7)   # SurfaceKind::hairShort
         self.assertFalse(brow_flags & 16)      # deterministic alpha (no stochasticAlpha)
         brow_albedo_key = brow_mesh[0][struct.unpack_from("<I", brow_mesh[1][0], 32)[0]][:2]
-        self.assertNotEqual(hair_albedo_key, brow_albedo_key)
+        self.assertEqual(hair_albedo_key, brow_albedo_key)
+
+        # Rename same card to ordinary foliage MASK -> maskCoverage key, distinct from hairCoverage.
+        change_glb(self.card, lambda doc, _: doc["materials"][0].update(name="m.foliage-leaf"))
+        self.cook()
+        meshes_fol = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+        fol_mesh = next(v for v in meshes_fol.values() if "m.foliage-leaf" in v[2])
+        fol_albedo_key = fol_mesh[0][struct.unpack_from("<I", fol_mesh[1][0], 32)[0]][:2]
+        self.assertNotEqual(hair_albedo_key, fol_albedo_key)
 
         # 2. Clear cornea routes its triangles to clear mesh while keeping beacon's opaque m.lens (12 tris) in solid.
         change_glb(beacon, lambda doc, _: doc["materials"][0].update(name="m.eye-cornea"))

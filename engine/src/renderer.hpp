@@ -39,7 +39,7 @@ private:
     VkPipeline skinPass{}, windPass{}, surfacePass{}, maskedPass{}, shadowPass{}, shadowRefPass{};
     VkPipeline shadowResolvePass{}, shadowFilterPass{};
     VkPipeline indirectPass{}, reconstructPass{}, reflectionPass{};
-    VkPipeline skinLightPass{}, skinBlurXPass{}, eyePass{};
+    VkPipeline skinLightPass{}, skinBlurXPass{}, eyePass{}, shortHairPass{};
     VkPipeline lightPass{}, temporalPass{}, bloomPass{}, displayPass{};
     VkPipeline picturePass{}, scalePass{};
     VkFormat displayFormat{};
@@ -49,10 +49,14 @@ private:
     std::array<std::unique_ptr<Image>, 2> history, indirectHistory, shadowHistory, shadowGuide;
     Settings previousSettings{};
     glm::mat4 previousVP{1};
+    glm::vec3 previousEye{0};
+    glm::vec3 previousForward{0, 0, -1};
     glm::vec3 previousSunDir{0, 1, 0};
     VkExtent2D previousRenderSize{};
     glm::vec2 previousJitterPx{0};
+    std::vector<glm::mat4> previousJoints;
     uint32_t frameNumber{};
+    bool cameraCut_ = true;
     bool copying = false, windowed_ = false;
 };
 } // namespace tatara

@@ -141,6 +141,9 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
         maskedPass = programs.graphics("surfaceVS", "maskedPS", formats, depthFormat);
     if (world.hasClear)
         eyePass = programs.graphics("eyeVS", "eyePS", std::array{half4, half4}, depthFormat, false, false, true);
+    if (world.hasShortHair)
+        shortHairPass = programs.graphics("shortHairVS", "shortHairPS", std::array{half4, half4}, depthFormat,
+                                          false, false, true);
     lightPass = programs.compute("lightingCS");
     temporalPass = programs.compute("temporalCS");
     bloomPass = programs.compute("bloomCS");
@@ -482,7 +485,7 @@ void Renderer::parameters(const Camera& camera, float dt) {
         float minX = w, minY = h, maxX = 0.f, maxY = 0.f;
         for (const auto& draw : world.draws) {
             const auto& range = world.ranges[draw.meshIndex()];
-            if (!range.clear) continue;
+            if (!range.clear && !range.shortHairIndexCount) continue;
             for (const auto& bound : range.clearBounds) {
                 glm::mat4 xform = draw.transform;
                 if (bound.joint != UINT32_MAX && bound.joint < scene_.joints.size())
@@ -561,11 +564,20 @@ void Renderer::parameters(const Camera& camera, float dt) {
     // A held time key should still get antialiasing as the light changes.
     float delta = std::abs(previousSettings.hours - settings.hours);
     previousSettings.hours = settings.hours;
-    bool valid = frameNumber && previousSettings == settings && std::min(delta,24 - delta) < .125f;
+    const glm::vec3 forward = camera.forward();
+    const float eyeJump = frameNumber ? glm::length(camera.eye - previousEye) : 0.f;
+    const float cosTurn = frameNumber ? glm::clamp(glm::dot(forward, previousForward), -1.f, 1.f) : 1.f;
+    // Shared camera-cut signal (ADR 0022): first frame, settings/time jump,
+    // displacement > 5 m in one frame, or view turn > 60 deg in one frame.
+    const bool settingsValid = frameNumber && previousSettings == settings && std::min(delta, 24 - delta) < .125f;
+    cameraCut_ = !settingsValid || eyeJump > 5.f || cosTurn < 0.5f;
+    const bool valid = !cameraCut_;
     data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
     data.jitter.z = delta > 0 ? .32f : 0.f;
     data.jitter.w = std::exp2(scene_.exposureStops);
     previousSettings = settings;
+    previousEye = camera.eye;
+    previousForward = forward;
     size_t i = 0;
     for (const auto& light : lights.select(scene_, camera, outW / outH, day, dt)) {
         data.lights[i] = {light.position, 1.f / (light.range * light.range)};
@@ -628,18 +640,32 @@ void Renderer::parameters(const Camera& camera, float dt) {
             // sharing a placement origin so every active moving/windy caster stays within budget.
             // maxPos.w encodes caster speed bound: -1 = fast (skinned/rigid), >0 = slow wind (m/frame).
             const float frameStep = (dt > 0.f && std::isfinite(dt)) ? std::clamp(dt, 1.f / 240.f, 1.f / 15.f) : (1.f / 60.f);
+            auto jointsChanged = [&](const MeshRange& range) {
+                if (!range.skinned || !range.jointCount) return false;
+                if (previousJoints.size() != scene_.joints.size()) return true;
+                const uint32_t end = std::min<uint32_t>(range.firstJoint + range.jointCount,
+                                                        static_cast<uint32_t>(scene_.joints.size()));
+                for (uint32_t j = range.firstJoint; j < end; ++j) {
+                    const float* a = &scene_.joints[j][0][0];
+                    const float* b = &previousJoints[j][0][0];
+                    for (int k = 0; k < 16; ++k)
+                        if (std::abs(a[k] - b[k]) > 1e-5f) return true;
+                }
+                return false;
+            };
             for (const auto& draw : world.draws) {
                 const auto& range = world.ranges[draw.meshIndex()];
                 if (range.clear || !draw.indexCount) continue;
                 const bool skinned = range.skinned;
                 const bool moved = draw.transform != draw.previous;
+                const bool skinnedMoving = skinned && (moved || jointsChanged(range));
                 const bool windy = range.wind && range.windFade > 0.f && scene_.wind.strength > 0.f;
-                if (!skinned && !windy && !moved) continue;
+                if (!skinnedMoving && !windy && !moved) continue;
                 glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
                 expandBox(draw.transform, range.minBounds, range.maxBounds, lo, hi);
                 expandBox(draw.previous, range.minBounds, range.maxBounds, lo, hi);
                 if (!std::isfinite(lo.x)) continue;
-                if (skinned) {
+                if (skinnedMoving) {
                     // Conservative envelope for posed limb swing without per-joint rebuild.
                     const float pad = 0.65f;
                     lo -= glm::vec3(pad);
@@ -651,14 +677,14 @@ void Renderer::parameters(const Camera& camera, float dt) {
                     hi += glm::vec3(pad);
                 }
                 if (!inSunCorridor(lo, hi)) continue;
-                const bool fast = skinned || moved;
+                const bool fast = skinnedMoving || moved;
                 const float boxStep = fast
                     ? -1.f
                     : std::clamp(windMaxSpeed(data.wind, range.windCloth) * range.windFade * frameStep +
                                  range.windFadeStep, 1e-5f, 0.25f);
                 const glm::vec3 origin = glm::vec3(draw.transform[3]);
-                const uint8_t kind = skinned ? 1u : (moved ? 3u : 2u);
-                dirty.add(lo, hi, boxStep, origin, kind, skinned || (windy && !moved));
+                const uint8_t kind = skinnedMoving ? 1u : (moved ? 3u : 2u);
+                dirty.add(lo, hi, boxStep, origin, kind, skinnedMoving || (windy && !moved));
             }
         }
         dirty.sortFastFirst();
@@ -676,6 +702,7 @@ void Renderer::parameters(const Camera& camera, float dt) {
         previousRenderSize = size;
         previousJitterPx = {data.jitter.x * w, data.jitter.y * h};
     }
+    previousJoints = scene_.joints;
 }
 
 void Renderer::surfaces(VkCommandBuffer cmd) {
@@ -690,14 +717,15 @@ void Renderer::surfaces(VkCommandBuffer cmd) {
     for (uint32_t i = 0; i < world.draws.size(); ++i) {
         auto& draw = world.draws[i];
         const auto& range = world.ranges[draw.meshIndex()];
-        if (range.clear || !draw.indexCount) continue;
+        const uint32_t count = range.masked ? range.maskedIndexCount : draw.indexCount;
+        if (range.clear || !count) continue;
         auto pipeline = range.masked ? maskedPass : surfacePass;
         if (pipeline != bound) {
             programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             bound = pipeline;
         }
         vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
-        vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
+        vkCmdDrawIndexed(cmd, count, 1, draw.firstIndex, 0, 0);
     }
     vkCmdEndRendering(cmd);
 }
@@ -723,13 +751,23 @@ void Renderer::clearEyes(VkCommandBuffer cmd) {
     VkViewport viewport{0, 0, static_cast<float>(size.width), static_cast<float>(size.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &info.renderArea);
-    programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eyePass);
     vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
+    programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eyePass);
     for (uint32_t i = 0; i < world.draws.size(); ++i) {
         const auto& draw = world.draws[i];
         if (!world.ranges[draw.meshIndex()].clear) continue;
         vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
         vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.firstIndex, 0, 0);
+    }
+    if (world.hasShortHair) {
+        programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shortHairPass);
+        for (uint32_t i = 0; i < world.draws.size(); ++i) {
+            const auto& draw = world.draws[i];
+            const auto& range = world.ranges[draw.meshIndex()];
+            if (!range.shortHairIndexCount) continue;
+            vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
+            vkCmdDrawIndexed(cmd, range.shortHairIndexCount, 1, draw.firstIndex + range.maskedIndexCount, 0, 0);
+        }
     }
     vkCmdEndRendering(cmd);
 }

@@ -301,3 +301,99 @@ EyeOut eyePS(EyeVaryings v) {
     outVal.glint = float4(clampHalfPos3(S), saturate(Fvc));
     return outVal;
 }
+
+struct ShortHairVaryings {
+    float4 position : SV_Position;
+    float3 worldPos : WORLDPOS;
+    float3 normal : NORMAL;
+    float4 tangent : TANGENT;
+    float2 uv : TEXCOORD;
+    float3 tint : COLOR;
+    float2 flow : FLOW;
+    nointerpolation uint material : MATERIAL;
+};
+
+ShortHairVaryings shortHairVS(uint id : SV_VertexID) {
+    Vertex v = vertices[id];
+    Object obj = objects[draw.index];
+    float4 world = mul(obj.transform, float4(v.position, 1));
+    ShortHairVaryings o;
+    o.position = mul(frame.vp, world);
+    o.worldPos = world.xyz;
+    o.normal = v.normal;
+    o.tangent = v.tangent;
+    transformBasis((float3x3)obj.transform, o.normal, o.tangent);
+    o.uv = v.uv;
+    o.tint = unpackTint(v.tint);
+    o.flow = unpackFlow(v.tint);
+    o.material = v.material;
+    return o;
+}
+
+EyeOut shortHairPS(ShortHairVaryings v, bool front : SV_IsFrontFace) {
+    // Compute all screen derivatives before any divergent discard.
+    float2 duvdx = ddx(v.uv);
+    float2 duvdy = ddy(v.uv);
+    Material mat = materials[v.material];
+    float3 vNorm = safeNormalize(v.normal);
+    float3 tProjPre = v.tangent.xyz - vNorm * dot(vNorm, v.tangent.xyz);
+    float3 uPre = safeNormalize(tProjPre, safeNormalize(cross(abs(vNorm.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), vNorm), float3(1, 0, 0)));
+    float3 bPre = cross(vNorm, uPre) * (v.tangent.w < 0 ? -1.0 : 1.0);
+    float2 fPre = (all(isfinite(v.flow)) && dot(v.flow, v.flow) > 1e-6) ? normalize(v.flow) : float2(0, -1);
+    float3 tFlowPre = safeNormalize(fPre.x * uPre + fPre.y * bPre, uPre);
+    float3 dTdx = ddx(tFlowPre);
+    float3 dTdy = ddy(tFlowPre);
+    float rawVar = (dot(dTdx, dTdx) + dot(dTdy, dTdy)) / 12.0;
+    float hairVar = isfinite(rawVar) ? clamp(rawVar, 0.0, 0.01) : 0.0;
+
+    float4 base = MAP(mat.albedoMap).SampleGrad(repeatSampler, v.uv, duvdx, duvdy);
+    float a0 = MAP(mat.albedoMap).SampleLevel(repeatSampler, v.uv, 0).a * mat.opacity;
+    float fw = max(fwidth(a0), 0.12);
+    float aa0 = saturate((a0 - alphaCutoff) / fw + 0.5);
+    uint tw, th;
+    MAP(mat.albedoMap).GetDimensions(tw, th);
+    float2 sdx = duvdx * float2(tw, th);
+    float2 sdy = duvdy * float2(tw, th);
+    float minDeriv2 = min(dot(sdx, sdx), dot(sdy, sdy));
+    float lod = max(0.0, 0.5 * log2(max(1.0, minDeriv2)));
+    float cov = lerp(aa0, saturate(base.a * mat.opacity), smoothstep(0.25, 1.25, lod));
+    clip(cov - 0.004);
+
+    float3 glow = 1;
+    if (mat.emissiveMap != 0xffffffffu)
+        glow = MAP(mat.emissiveMap).SampleGrad(repeatSampler, v.uv, duvdx, duvdy).rgb;
+    Surface s = evaluate(mat, v.tint, v.normal, v.tangent, base.rgb,
+        MAP(mat.normalMap).SampleGrad(repeatSampler, v.uv, duvdx, duvdy).rgb,
+        MAP(mat.surfaceMap).SampleGrad(repeatSampler, v.uv, duvdx, duvdy).rgb, glow);
+    float3 T, Nf;
+    computeHairBasis(v.normal, v.tangent, s.normal, v.flow, T, Nf);
+    if (mat.doubleSided && !front) Nf = -Nf;
+    s.normal = Nf;
+    s.hairTangent = T;
+    s.hairVariance = hairVar;
+
+    int2 pixel = int2(v.position.xy);
+    float3 P = v.worldPos;
+    float3 toEye = frame.eyeHours.xyz - P;
+    float distEye = max(1e-4, length(toEye));
+    float3 V = toEye / distEye;
+
+    float sunVis = 1.0;
+    if ((frame.controls.y & Effect::shadows) != 0 && frame.sun.w > 0) {
+        float3 L = frame.sun.xyz;
+        float3 origin = P + (dot(Nf, L) >= 0.0 ? Nf : -Nf) * offsetFor(P, 0.00025);
+        float rw = distEye / max(1.0, frame.projInfo.x);
+        sunVis = shadowTransmittanceDist(makeRay(origin, L, rayLimit), rw, frame.skyLight.w).x;
+    }
+    float3 indirect = 0;
+    if ((frame.controls.y & Effect::indirect) != 0) {
+        if (depthMap[pixel] > 0) indirect = indirectAt(pixel, P);
+        else indirect = traceIndirect(uint2(pixel), P, Nf, V, 0.00025);
+    }
+    float3 color = illuminate(s, P, V, sunVis, indirect, uint2(pixel));
+    color = aerial(clampHalfPos3(color), -V, distEye);
+    EyeOut outVal;
+    outVal.trans = float4(clampHalfPos3(color) * cov, cov);
+    outVal.glint = float4(0, 0, 0, cov);
+    return outVal;
+}

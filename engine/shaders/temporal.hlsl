@@ -127,28 +127,28 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
             mixed |= any(!isfinite(z)) || any((z < 0) != skinned);
         }
     }
-    bool hairComposite = false;
-    if (mixed) {
-        bool centerHair = isHairProfile(surfaceProfile(motionFull.w));
-        bool nearHair = centerHair;
-        float2 hairVel = motion.xy;
-        if (!centerHair) {
-            float bestZ = 1e9;
-            [unroll] for (int hy = -1; hy <= 1; ++hy) {
-                [unroll] for (int hx = -1; hx <= 1; ++hx) {
-                    int2 hq = clamp(pixel + int2(hx, hy), 0, int2(frame.size.xy) - 1);
-                    float4 hm = motionMap[hq];
-                    if (all(isfinite(hm.xyz)) && isHairProfile(surfaceProfile(hm.w))) {
-                        float hz = abs(hm.z);
-                        if (hz < bestZ) {
-                            bestZ = hz;
-                            hairVel = hm.xy;
-                            nearHair = true;
-                        }
+    bool centerHair = isHairProfile(surfaceProfile(motionFull.w));
+    bool nearHair = centerHair;
+    float2 hairVel = motion.xy;
+    if (!centerHair && (mixed || skinned)) {
+        float bestZ = 1e9;
+        [unroll] for (int hy = -1; hy <= 1; ++hy) {
+            [unroll] for (int hx = -1; hx <= 1; ++hx) {
+                int2 hq = clamp(pixel + int2(hx, hy), 0, int2(frame.size.xy) - 1);
+                float4 hm = motionMap[hq];
+                if (all(isfinite(hm.xyz)) && isHairProfile(surfaceProfile(hm.w))) {
+                    float hz = abs(hm.z);
+                    if (hz < bestZ) {
+                        bestZ = hz;
+                        hairVel = hm.xy;
+                        nearHair = true;
                     }
                 }
             }
         }
+    }
+    bool hairComposite = false;
+    if (mixed) {
         if (!nearHair) {
             resolvedOut[pixel] = finiteResolved(current);
             return;
@@ -161,6 +161,8 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         prevUV = hPrevUV;
         historyUV = withinImage(prevUV, texel);
         travel = length(hairVel * frame.size.xy);
+        hairComposite = true;
+    } else if (nearHair) {
         hairComposite = true;
     }
 #endif
@@ -255,17 +257,30 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
             prior = historyColor(prevUV, dimensions, texel);
     }
     bool historyValid = all(isfinite(prior)) && isfinite(history.w);
-    prior = historyValid ? clamp(prior, low, high) : current.rgb;
-    float weight = max(1.0 / (frame.controls.x + 1), lerp(.042, .19, moving));
+    float3 clampedPrior = historyValid ? clamp(prior, low, high) : current.rgb;
 #ifdef TATARA_COOKED
     if (hairComposite) {
-        weight = max(1.0 / (frame.controls.x + 1), lerp(.055, .24, moving));
+        // Keep multi-frame stochastic strand coverage intact when still or slow;
+        // tighten back to the 3x3 neighbourhood clamp during motion to avoid trails.
+        float clampAmt = smoothstep(0.05, 0.45, moving);
+        float3 hairPrior = historyValid ? lerp(prior, clampedPrior, clampAmt) : current.rgb;
+        float weight = max(1.0 / (frame.controls.x + 1), lerp(.0625, .24, moving));
         weight = max(weight, frame.jitter.z);
-        float3 outHair = historyValid ? lerp(prior, current.rgb, weight) : current.rgb;
+        float3 outHair = historyValid ? lerp(hairPrior, current.rgb, weight) : current.rgb;
         resolvedOut[pixel] = finiteResolved(float4(outHair, current.a));
         return;
     }
 #endif
+    // Distant skyline geometry (> 1 km, e.g. thin orbital truss/craft) has sub-pixel rails
+    // whose 3x3 neighbourhood misses on many jitter phases. Preserve accumulated sub-pixel
+    // coverage when still/slow while rejecting foreground disocclusions in sky.
+    bool isFarOrSkyCur = (current.a == 0.0 || current.a > 1000.0);
+    bool isFarOrSkyHist = (history.w == 0.0 || history.w > 1000.0);
+    bool farSkyGeo = isFarOrSkyCur && isFarOrSkyHist && !skinned && !polished;
+    bool skyDisoccluded = (current.a == 0.0) && (history.w != 0.0) && !(history.w > 1000.0);
+    float skyClampAmt = smoothstep(0.05, 0.5, moving);
+    prior = (farSkyGeo && historyValid) ? lerp(prior, clampedPrior, skyClampAmt) : clampedPrior;
+    float weight = max(1.0 / (frame.controls.x + 1), lerp(.042, .19, moving));
     // Avoid holding on to the first, noisy result after a camera cut.
     // At a silhouette a changing representative is expected, so retain
     // the temporal coverage there even if its lighting history is short.
@@ -279,9 +294,9 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         }
     }
     float tolerance = .025 * max(1, motion.z);
-    if (!historyValid) {
+    if (!historyValid || skyDisoccluded) {
         weight = 1;
-    } else if (travel > .035 && abs(abs(history.w) - motion.z) > tolerance) {
+    } else if (!farSkyGeo && travel > .035 && abs(abs(history.w) - motion.z) > tolerance) {
         // Bilinear depth straddles silhouettes. Only treat the surface as
         // newly revealed if none of the four underlying samples match.
         float4 depths = lastFrame.GatherAlpha(repeatSampler, historyUV);

@@ -19,7 +19,7 @@ float2 traceSun(float3 p, float3 n, float3 l, float3 toSource,
     ray.TMin = 0.0;
     ray.TMax = rayLimit;
 #ifdef TATARA_COOKED
-    float rw = receiverWidth > 0.0 ? receiverWidth : 2.0 * length(frame.eyeHours.xyz - p) / max(1.0, frame.projInfo.x);
+    float rw = receiverWidth > 0.0 ? receiverWidth : length(frame.eyeHours.xyz - p) / max(1.0, frame.projInfo.x);
     float tanR = tanAngularRadius > 0.0 ? tanAngularRadius : frame.skyLight.w;
     return shadowTransmittanceDist(ray, rw, tanR);
 #else
@@ -110,7 +110,7 @@ void shadowCS(uint3 id : SV_DispatchThreadID) {
     float3 dir = sunSampleDirection(uint2(pixel), frame.controls.x);
 #ifdef TATARA_COOKED
     int profile = surfaceProfile(motion.w);
-    float receiverW = 2.0 * z / max(1.0, frame.projInfo.x);
+    float receiverW = z / max(1.0, frame.projInfo.x);
     float tanSun = frame.skyLight.w;
     float2 sample;
     if (isHairProfile(profile)) {

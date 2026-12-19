@@ -496,13 +496,15 @@ class SideBySideTests(unittest.TestCase):
         self.assertIn(str(priv), notice_lines[0])
         self.assertIn("--private-views", notice_lines[0])
 
-        # 2. --help accurately says auto-loading applies only when --views is the default file.
+        # 2. --help accurately says auto-loading applies only when --views is the default file
+        #    and is not used by --light-sheet.
         help_res = subprocess.run(
             [sys.executable, str(TOOLS / "side_by_side.py"), "--help"],
             capture_output=True, text=True, check=True,
         )
         help_norm = " ".join(help_res.stdout.split())
         self.assertIn("only when --views is the default", help_norm)
+        self.assertIn("not used by --light-sheet", help_norm)
 
         # 3. --light-sheet combined with --private-views is refused cleanly instead of silently ignored.
         conflict = subprocess.run(
@@ -514,6 +516,108 @@ class SideBySideTests(unittest.TestCase):
         self.assertNotEqual(conflict.returncode, 0, conflict.stdout + conflict.stderr)
         self.assertIn("--private-views", conflict.stderr)
         self.assertIn("--light-sheet", conflict.stderr)
+
+    def test_private_views_unreadable_json_names_file(self):
+        public_views = self.root / "public-parse.json"
+        public_views.write_text(json.dumps([
+            {"name": "v-hero", "scene": "fixture", "camera": "cam-hero", "hour": 15.5,
+             "size": [48, 64], "reference": "refs/hero.png", "crop": None},
+        ]), encoding="utf-8")
+        art = self.root / "art-bad-json"
+        (art / "cooked").mkdir(parents=True)
+        (art / "refs").mkdir(parents=True)
+        bad_priv = art / "refs" / "reference_views.json"
+        for label, raw in (("broken", b"{broken json"), ("empty", b""), ("encoding", b"\xff\xfe\x00\x80")):
+            bad_priv.write_bytes(raw)
+            with self.assertRaises(ValueError, msg=label) as ctx:
+                sbs.load_views(public_views, bad_priv)
+            self.assertIn(str(bad_priv), str(ctx.exception))
+            cli = subprocess.run(
+                [sys.executable, str(TOOLS / "side_by_side.py"),
+                 "--art", str(art), "--views", str(public_views), "--private-views", str(bad_priv)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cli.returncode, 0, label)
+            self.assertNotIn("Traceback", cli.stdout + cli.stderr)
+            self.assertIn(str(bad_priv), cli.stderr)
+
+    def test_public_views_unreadable_json_names_file(self):
+        art = self.root / "art-bad-public"
+        (art / "cooked").mkdir(parents=True)
+        bad_pub = self.root / "bad-public-views.json"
+        for label, raw in (("broken", b"{broken json"), ("empty", b""), ("encoding", b"\xff\xfe\x00\x80")):
+            bad_pub.write_bytes(raw)
+            with self.assertRaises(ValueError, msg=label) as ctx:
+                sbs.load_views(bad_pub)
+            self.assertIn(str(bad_pub), str(ctx.exception))
+            cli = subprocess.run(
+                [sys.executable, str(TOOLS / "side_by_side.py"),
+                 "--art", str(art), "--views", str(bad_pub)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cli.returncode, 0, label)
+            self.assertNotIn("Traceback", cli.stdout + cli.stderr)
+            lines = [ln for ln in cli.stderr.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, f"Expected one error line for {label}, got: {cli.stderr!r}")
+            self.assertIn(str(bad_pub), lines[0])
+
+    def test_light_sheet_prints_notice_when_private_views_present(self):
+        art = self.root / "art-ls-notice"
+        (art / "refs").mkdir(parents=True)
+        priv = art / "refs" / "reference_views.json"
+        # Broken JSON in the private file proves --light-sheet neither reads nor merges it.
+        priv.write_bytes(b"{broken json")
+        ref = self.root / "ls-ref.png"
+        write_solid_png(ref, 64, 64, (180, 150, 120))
+        out = self.root / "ls-out"
+
+        script = self.root / "mock_ls_notice.py"
+        script.write_text(
+            "import struct, sys, zlib\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "def val(f): return args[args.index(f) + 1]\n"
+            "w, h = (int(x) for x in val('--size').split('x'))\n"
+            "out = Path(val('--capture'))\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n"
+            "rows = (b'\\x00' + bytes((80, 110, 140)) * w) * h\n"
+            "ihdr = struct.pack('>2I5B', w, h, 8, 2, 0, 0, 0)\n"
+            "out.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            exe = self.root / "mock_ls_notice.cmd"
+            exe.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        else:
+            exe = self.root / "mock_ls_notice.sh"
+            exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+            exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+
+        # 1. With a private file present (unparseable JSON), --light-sheet prints one notice and still succeeds.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = sbs.run_light_sheet(
+                art=art, views_path=sbs.DEFAULT_VIEWS, out_dir=out, exe=exe,
+                camera="ref-face", azimuths=[62.0], hours=[12.0],
+                scene_override="playground", reference_override=ref, frames=4, use_pil=False,
+            )
+        self.assertEqual(rc, 0)
+        notices = [ln for ln in buf.getvalue().splitlines() if "--light-sheet" in ln and str(priv) in ln]
+        self.assertEqual(len(notices), 1, f"Expected one --light-sheet skip notice, got:\n{buf.getvalue()}")
+
+        # 2. Without a private file, no skip notice is printed.
+        priv.unlink()
+        buf_none = io.StringIO()
+        with contextlib.redirect_stdout(buf_none):
+            rc2 = sbs.run_light_sheet(
+                art=art, views_path=sbs.DEFAULT_VIEWS, out_dir=out, exe=exe,
+                camera="ref-face", azimuths=[62.0], hours=[12.0],
+                scene_override="playground", reference_override=ref, frames=4, use_pil=False,
+            )
+        self.assertEqual(rc2, 0)
+        self.assertNotIn("does not use", buf_none.getvalue())
+        self.assertNotIn("reference_views.json", buf_none.getvalue())
 
 
 if __name__ == "__main__":

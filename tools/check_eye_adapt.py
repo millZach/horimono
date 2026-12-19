@@ -260,24 +260,36 @@ def main():
                 f"Debug view {view_name!r} drifted exposure at f{idx}: got {f['eye_adapted_stops']:.5f}, expected held 0.90000"
         print(f"PASS debug view {view_name!r} holds exposure at 0.90000 across {len(dbg_frames)} frames", flush=True)
 
-    # 6b. Lit -> debug -> lit with no cut: exposure stays at the adapted lit value
-    #     during the debug frames and continues smoothly from it on return.
+    # 6b. Lit -> debug -> lit with no cut: use the dusk ramp (without F2) so the
+    #     return target sits >0.4 stops from the held value, proving the hold stays
+    #     fixed during debug and return continues smoothly (neither snaps nor resets to base).
+    nocut_script = out / "hold-nocut-dusk.json"
+    nocut_script.write_text(json.dumps([
+        {"frame": 9, "hold": ["]"]},
+        {"frame": 46, "hold": []},
+    ], indent=2))
     rt_json = out / "lit-debug-lit-nocut.json"
-    run([exe, "--scene", "fixture", "--camera", "wide", "--time", "22", "--eye-adapt", "--validate",
-         "--size", "640x360", "--frames", "20", "--switch-view", "6:indirect", "--switch-view", "14:lit",
+    run([exe, "--scene", "playground", "--camera", "follow", "--time", "17.0", "--eye-adapt", "--validate",
+         "--size", "640x360", "--frames", "50", "--script", nocut_script,
+         "--switch-view", "6:indirect", "--switch-view", "46:lit",
          "--capture", out / "lit-debug-lit-nocut.png", "--timings", rt_json], timeout=180)
     rt_frames = json.loads(rt_json.read_text())["frames"]
     held = rt_frames[5]["eye_adapted_stops"]
-    assert held > 1.5, f"Expected night lit exposure well above base 0.9 before hold, got {held:.5f}"
-    for idx in range(6, 14):
+    assert abs(held - 0.9) > 0.05, f"Expected pre-hold lit exposure distinct from base 0.9, got {held:.5f}"
+    for idx in range(6, 46):
         got = rt_frames[idx]["eye_adapted_stops"]
         assert abs(got - held) < 1e-4, f"Lit->debug hold drifted at f{idx}: got {got:.5f}, expected {held:.5f}"
-    f14 = rt_frames[14]
-    tau14 = 0.25 if f14["eye_target_stops"] < held else 1.20
-    exp14 = f14["eye_target_stops"] + (held - f14["eye_target_stops"]) * math.exp(-(1.0 / 60.0) / tau14)
-    assert abs(f14["eye_adapted_stops"] - exp14) < 0.005, \
-        f"Return from debug without cut did not continue from held {held:.5f}: got {f14['eye_adapted_stops']:.5f}, exp {exp14:.5f}"
-    print(f"PASS lit->debug->lit (no cut): held {held:.4f} across f6..f13, resumed smoothly at f14={f14['eye_adapted_stops']:.4f}", flush=True)
+    f46 = rt_frames[46]
+    assert abs(f46["eye_target_stops"] - held) > 0.4, \
+        f"No-cut return needs target well separated from held (>0.4 stops): held={held:.4f}, tgt={f46['eye_target_stops']:.4f}"
+    prev = held
+    for idx in range(46, len(rt_frames)):
+        got, tgt = rt_frames[idx]["eye_adapted_stops"], rt_frames[idx]["eye_target_stops"]
+        exp = tgt + (prev - tgt) * math.exp(-(1.0 / 60.0) / (0.25 if tgt < prev else 1.20))
+        assert abs(got - exp) < 0.005, \
+            f"Return from debug without cut did not continue from held {held:.5f} at f{idx}: got {got:.5f}, exp {exp:.5f} (tgt {tgt:.5f})"
+        prev = got
+    print(f"PASS lit->debug->lit (no cut): held {held:.4f} across f6..f45, resumed smoothly across f46..f{len(rt_frames) - 1} (f46={f46['eye_adapted_stops']:.4f}, tgt {f46['eye_target_stops']:.4f})", flush=True)
 
     # 6c. Start in debug view at night, then switch to lit: the pending frame-0 snap
     #     must fire on the first lit frame instead of drifting slowly from base 0.9.

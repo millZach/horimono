@@ -140,8 +140,11 @@ def check_poison_margin(exe, out, env):
 
 def yard_golden_views(art: Path | None = None):
     import side_by_side as sbs
-    private_path = sbs.resolve_private_views(art)
-    views = sbs.load_views(ROOT / "tools" / "reference_views.json", private_path)
+    try:
+        private_path = sbs.resolve_private_views(art)
+        views = sbs.load_views(ROOT / "tools" / "reference_views.json", private_path)
+    except ValueError as error:
+        sys.exit(str(error))
     entries = []
     for v in views:
         extra = []
@@ -376,5 +379,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as error:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
         sys.exit(str(error))

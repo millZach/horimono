@@ -554,9 +554,16 @@ def make_sheet(pairs, row_height=540, margin=16, use_pil=None):
 PRIVATE_VIEW_KEYS = frozenset(("hour", "exposure_stops", "subject_position", "subject_yaw_degrees"))
 
 
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
 def merge_private_views(views, private_path: Path, public_path: Path | None = None):
     """Merge optional per-view overrides (hour, exposure_stops, subject_position, subject_yaw_degrees) by name."""
-    raw = json.loads(private_path.read_text(encoding="utf-8"))
+    raw = _read_json(private_path)
     if not isinstance(raw, list):
         raise ValueError(f"Expected a JSON list of view overrides in {private_path}")
     by_name = {v["name"]: dict(v) for v in views}
@@ -621,7 +628,7 @@ def resolve_private_views(art: Path | None, private_views: Path | None = None,
 
 
 def load_views(path: Path, private_path: Path | None = None):
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = _read_json(path)
     if not isinstance(data, list) or not data:
         raise ValueError(f"Expected a non-empty JSON list of views in {path}")
     for entry in data:
@@ -751,6 +758,10 @@ def run_light_sheet(art: Path | None, views_path: Path, out_dir: Path, exe: Path
             if entry["camera"] == camera or entry["name"] == camera:
                 view_entry = entry
                 break
+    if art is not None:
+        private_candidate = art / "refs" / "reference_views.json"
+        if private_candidate.is_file():
+            print(f"Note: --light-sheet does not use {private_candidate}.", flush=True)
     scene = scene_override or (view_entry.get("scene", "yard") if view_entry else "yard")
     using_bundled_scene = scene in ("fixture", "playground", "materials") and (art is None or not (art / "cooked" / f"{scene}.scene").is_file())
     if not using_bundled_scene:
@@ -867,7 +878,7 @@ def main():
     parser.add_argument("--views", type=Path, default=DEFAULT_VIEWS,
                         help="JSON list of views to capture and compare")
     parser.add_argument("--private-views", type=Path, default=None,
-                        help="Optional JSON overrides merged by name (auto-loaded from <art>/refs/reference_views.json only when --views is the default file)")
+                        help="Optional JSON overrides merged by name (auto-loaded from <art>/refs/reference_views.json only when --views is the default file; not used by --light-sheet)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT,
                         help="Output folder for pairs, quarter-size pairs, and sheet")
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE,

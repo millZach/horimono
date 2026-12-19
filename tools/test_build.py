@@ -134,13 +134,15 @@ class BuildGoldenTests(unittest.TestCase):
         priv = art / "refs" / "reference_views.json"
 
         cases = [
-            (json.dumps([{"name": "ref-face", "hour": None}]), "hour"),
-            (json.dumps([{"name": "ref-face", "palette": "warm"}]), "Unknown key"),
-            (json.dumps([{"name": "v-missing", "hour": 8.0}]), "absent from public views"),
-            ("{broken json", ""),
+            (json.dumps([{"name": "ref-face", "hour": None}]).encode("utf-8"), "hour"),
+            (json.dumps([{"name": "ref-face", "palette": "warm"}]).encode("utf-8"), "Unknown key"),
+            (json.dumps([{"name": "v-missing", "hour": 8.0}]).encode("utf-8"), "absent from public views"),
+            (b"{broken json", str(priv)),
+            (b"", str(priv)),
+            (b"\xff\xfe\x00\x80", str(priv)),
         ]
         for body, needle in cases:
-            priv.write_text(body, encoding="utf-8")
+            priv.write_bytes(body)
             res = subprocess.run(
                 [sys.executable, str(TOOLS / "build.py"), "--no-build", "--write-yard-goldens", "--art", str(art)],
                 capture_output=True, text=True, check=False,
@@ -149,9 +151,38 @@ class BuildGoldenTests(unittest.TestCase):
             self.assertNotIn("Traceback", res.stdout + res.stderr)
             lines = [ln for ln in res.stderr.splitlines() if ln.strip()]
             self.assertEqual(len(lines), 1, f"Expected one error line, got: {res.stderr!r}")
-            if needle:
-                self.assertIn(needle, lines[0])
+            self.assertIn(str(priv), lines[0])
+            self.assertIn(needle, lines[0])
             self.assertFalse((art / "golden").exists(), "Bad private views must not create golden/ or .yard.tmp.*")
+
+    def test_unrelated_json_error_keeps_traceback(self):
+        # Catching ValueError only around yard_golden_views must not hide tracebacks
+        # from unrelated JSON errors (such as a damaged vcpkg.json). Guard subprocess.run
+        # so that if bootstrap ever skips Path.read_text('vcpkg.json'), the test fails
+        # immediately instead of launching git/cmake/ctest recursively.
+        runner = (
+            "import pathlib, runpy, subprocess, sys\n"
+            "orig = pathlib.Path.read_text\n"
+            "def fake_read(self, *a, **kw):\n"
+            "    if self.name == 'vcpkg.json': return '{broken'\n"
+            "    return orig(self, *a, **kw)\n"
+            "pathlib.Path.read_text = fake_read\n"
+            "real_run = subprocess.run\n"
+            "blocked = {'git', 'git.exe', 'cmake', 'cmake.exe', 'ctest', 'ctest.exe',\n"
+            "           'bootstrap-vcpkg.sh', 'bootstrap-vcpkg.bat'}\n"
+            "def guarded(args, *a, **kw):\n"
+            "    prog = str(args[0]) if isinstance(args, (list, tuple)) else str(args)\n"
+            "    if pathlib.Path(prog).name.lower() in blocked:\n"
+            "        sys.exit(f'Refused to start {prog!r} past the damaged vcpkg.json')\n"
+            "    return real_run(args, *a, **kw)\n"
+            "subprocess.run = guarded\n"
+            f"sys.argv = [{str(TOOLS / 'build.py')!r}]\n"
+            f"runpy.run_path({str(TOOLS / 'build.py')!r}, run_name='__main__')\n"
+        )
+        res = subprocess.run([sys.executable, "-c", runner], capture_output=True, text=True, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Traceback", res.stderr)
+        self.assertIn("JSONDecodeError", res.stderr)
 
 
 class PerfHelperTests(unittest.TestCase):

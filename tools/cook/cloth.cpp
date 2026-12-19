@@ -507,7 +507,10 @@ ClothAsset cookCloth(const fs::path& clothJsonPath, const Skeleton& skeleton,
     require(doc.value("version", 1) == 1, jsonCtx + ": Unsupported cloth version");
 
     require(doc.contains("sim_glb") && doc.at("sim_glb").is_string(), jsonCtx + ": Missing sim_glb");
-    const fs::path simGlbPath = localExportFile(exportDir, doc.at("sim_glb").get<std::string>(), jsonCtx + " sim_glb");
+    const std::string simGlbName = doc.at("sim_glb").get<std::string>();
+    const fs::path simGlbPath = localExportFile(exportDir, simGlbName, jsonCtx + " sim_glb");
+    require(exactFileExists(exportDir, fs::path(simGlbName)),
+            jsonCtx + ": Missing sim_glb '" + simGlbName + "' (filenames must match case exactly)");
     const std::string simCtx = simGlbPath.string();
 
     require(doc.contains("garments") && doc.at("garments").is_array() && !doc.at("garments").empty(),

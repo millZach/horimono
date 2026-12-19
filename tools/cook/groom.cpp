@@ -3,6 +3,7 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -592,7 +593,13 @@ std::set<std::string> simExcludedGlbs(const fs::path& exportDir, const std::stri
         const auto doc = readJsonFile(groomJson);
         if (doc.is_object() && doc.contains("proxy") && doc.at("proxy").is_string()) {
             const std::string p = doc.at("proxy").get<std::string>();
-            if (!p.empty()) excluded.insert(fs::path(p).filename().string());
+            if (!p.empty()) {
+                (void)localExportFile(exportDir, p, groomJson.string() + " proxy");
+                require(exactFileExists(exportDir, fs::path(p)),
+                        groomJson.string() + ": Missing custom proxy GLB '" + p +
+                        "' (filenames must match case exactly)");
+                excluded.insert(fs::path(p).filename().string());
+            }
         }
     }
     const fs::path clothJson = exportDir / (characterName + "-cloth.json");
@@ -600,7 +607,13 @@ std::set<std::string> simExcludedGlbs(const fs::path& exportDir, const std::stri
         const auto doc = readJsonFile(clothJson);
         if (doc.is_object() && doc.contains("sim_glb") && doc.at("sim_glb").is_string()) {
             const std::string s = doc.at("sim_glb").get<std::string>();
-            if (!s.empty()) excluded.insert(fs::path(s).filename().string());
+            if (!s.empty()) {
+                (void)localExportFile(exportDir, s, clothJson.string() + " sim_glb");
+                require(exactFileExists(exportDir, fs::path(s)),
+                        clothJson.string() + ": Missing sim_glb '" + s +
+                        "' (filenames must match case exactly)");
+                excluded.insert(fs::path(s).filename().string());
+            }
         }
     }
     return excluded;
@@ -623,15 +636,34 @@ std::optional<std::string> groomFallbackPart(const fs::path& exportDir, const st
 }
 
 namespace {
+// Exclude only whole leading words after "m.hair-" so names such as m.hair-brow.001
+// and m.hair-lash-left are never hair cards, while m.hair-brown, m.hair-browncards,
+// and m.hair-tied-back still count as hair cards (M1).
 bool isNonCardHairMaterial(std::string_view matName) {
-    return matName.starts_with("m.hair-brow") ||
-           matName.starts_with("m.hair-lash") ||
-           matName.starts_with("m.hair-tie");
+    constexpr std::string_view kHairPrefix = "m.hair-";
+    if (!matName.starts_with(kHairPrefix)) return false;
+    const std::string_view tail = matName.substr(kHairPrefix.size());
+    size_t n = 0;
+    while (n < tail.size() && std::isalpha(static_cast<unsigned char>(tail[n]))) ++n;
+    const std::string_view word = tail.substr(0, n);
+    return word == "brow" || word == "brows" ||
+           word == "lash" || word == "lashes" ||
+           word == "tie"  || word == "ties";
 }
 
 bool isHairCardMaterial(std::string_view matName, std::string_view prefix) {
     if (prefix.empty() || !matName.starts_with(prefix)) return false;
     return !isNonCardHairMaterial(matName);
+}
+
+// Strip a trailing "." plus ASCII digits (Blender copy suffixes such as ".001").
+std::string_view stripNumericSuffix(std::string_view name) {
+    const size_t dot = name.rfind('.');
+    if (dot == std::string_view::npos || dot + 1 >= name.size()) return name;
+    for (size_t i = dot + 1; i < name.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(name[i]))) return name;
+    }
+    return name.substr(0, dot);
 }
 
 std::string joinNames(const std::vector<std::string>& names) {
@@ -713,16 +745,27 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
 
     auto requireExclusiveHairMesh = [&](const CharacterPartInfo& p, bool picksMasked) {
         const auto& mats = picksMasked ? p.maskedMaterialNames : p.solidMaterialNames;
+        bool hasAnyCard = false;
         std::vector<std::string> otherMats;
         for (const auto& m : mats) {
-            if (!isHairCardMaterial(m, prefix)) otherMats.push_back(m);
+            if (isHairCardMaterial(m, prefix)) hasAnyCard = true;
+            else otherMats.push_back(m);
         }
-        if (!otherMats.empty()) {
+        if (!otherMats.empty() || !hasAnyCard) {
+            const std::string meshKind = picksMasked ? "'s masked mesh" : "'s solid mesh";
+            if (!hasAnyCard) {
+                require(false,
+                        jsonCtx + ": " + p.filename + meshKind + " holds no hair-card material (" +
+                        joinNames(otherMats) + " not matching '" + prefix +
+                        "'; check fallback_material_prefix); fallbackMeshIndex must name a mesh that holds "
+                        "only hair cards (move the hair cards into a dedicated fallback_part GLB)");
+            }
             require(false,
-                    jsonCtx + ": " + p.filename + (picksMasked ? "'s masked mesh" : "'s solid mesh") +
-                    " holds non-hair-card material(s) (" + joinNames(otherMats) +
-                    ") alongside hair cards; fallbackMeshIndex must name a mesh that holds only hair cards "
-                    "(export hair cards in a separate fallback_part GLB)");
+                    jsonCtx + ": " + p.filename + meshKind + " holds non-hair-card material(s) (" +
+                    joinNames(otherMats) + ") alongside hair cards; fallbackMeshIndex must name a mesh that "
+                    "holds only hair cards (move hair cards into a dedicated fallback_part GLB or move those "
+                    "materials out of that mesh; if they are hair cards not matching '" + prefix +
+                    "'; check fallback_material_prefix)");
         }
     };
 
@@ -740,14 +783,7 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
         require(!excluded.contains(partName),
                 jsonCtx + ": fallback_part '" + partName +
                 "' is a simulation input and cannot be used as a drawable hair-card fallback");
-        bool existsExact = false;
-        for (const auto& entry : fs::directory_iterator(exportDir)) {
-            if (entry.is_regular_file() && entry.path().filename().string() == partName) {
-                existsExact = true;
-                break;
-            }
-        }
-        require(existsExact,
+        require(exactFileExists(exportDir, fbRel),
                 jsonCtx + ": fallback_part '" + partName +
                 "' is missing from the export folder (filenames must match case exactly)");
 
@@ -774,46 +810,72 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
         require(fallbackMeshIndex != UINT32_MAX,
                 jsonCtx + ": fallback_part '" + partName + "' has no drawable mesh");
 
-        if (assembledPart) {
-            if (assembledPart != fallbackPart) {
-                std::vector<std::string> dupCards;
-                for (const auto& m : assembledPart->maskedMaterialNames) {
-                    if (isHairCardMaterial(m, prefix)) dupCards.push_back(m);
-                }
-                for (const auto& m : assembledPart->solidMaterialNames) {
-                    if (isHairCardMaterial(m, prefix)) dupCards.push_back(m);
-                }
-                if (!dupCards.empty()) {
-                    require(false,
-                            jsonCtx + ": " + assembledPart->filename + " holds hair-card material(s) (" +
-                            joinNames(dupCards) + ") matching '" + prefix + "' while fallback_part '" +
-                            fallbackPart->filename + "' is also loaded; the hair cards would be drawn twice "
-                            "(remove hair cards from " + assembledPart->filename + " or omit fallback_part)");
-                }
+        if (assembledPart && assembledPart != fallbackPart) {
+            std::vector<std::string> dupCards;
+            for (const auto& m : assembledPart->maskedMaterialNames) {
+                if (isHairCardMaterial(m, prefix)) dupCards.push_back(m);
+            }
+            for (const auto& m : assembledPart->solidMaterialNames) {
+                if (isHairCardMaterial(m, prefix)) dupCards.push_back(m);
+            }
+            if (!dupCards.empty()) {
+                require(false,
+                        jsonCtx + ": " + assembledPart->filename + " holds hair-card material(s) (" +
+                        joinNames(dupCards) + ") matching '" + prefix + "' while fallback_part '" +
+                        fallbackPart->filename + "' is also loaded; the hair cards would be drawn twice "
+                        "(remove hair cards from " + assembledPart->filename + " or omit fallback_part)");
+            }
 
-                // M2: refuse any m.hair-* material duplicated across assembled file and fallback_part
-                // (cards, tie cord, brows/lashes alike).
-                auto collectHairMats = [](const CharacterPartInfo& p) {
-                    std::set<std::string> out;
-                    for (const auto& m : p.maskedMaterialNames) if (m.starts_with("m.hair-")) out.insert(m);
-                    for (const auto& m : p.solidMaterialNames)  if (m.starts_with("m.hair-")) out.insert(m);
-                    return out;
-                };
-                const auto assembledHair = collectHairMats(*assembledPart);
-                const auto fallbackHair = collectHairMats(*fallbackPart);
-                std::vector<std::string> sharedHair;
-                for (const auto& m : assembledHair) {
-                    if (fallbackHair.contains(m)) sharedHair.push_back(m);
+            // M2/L2: refuse any m.hair-* material duplicated across assembled file and fallback_part
+            // (cards, tie cord, brows/lashes alike), ignoring trailing ".digits" suffixes (e.g. ".001").
+            auto collectHairByBase = [](const CharacterPartInfo& p) {
+                std::map<std::string, std::string> out;
+                for (const auto& m : p.maskedMaterialNames) {
+                    if (m.starts_with("m.hair-")) out.emplace(std::string(stripNumericSuffix(m)), m);
                 }
-                if (!sharedHair.empty()) {
-                    require(false,
-                            jsonCtx + ": material(s) (" + joinNames(sharedHair) + ") appear in both " +
-                            assembledPart->filename + " and fallback_part '" + fallbackPart->filename +
-                            "'; duplicate geometry would be drawn twice (remove the duplicate from one file)");
+                for (const auto& m : p.solidMaterialNames) {
+                    if (m.starts_with("m.hair-")) out.emplace(std::string(stripNumericSuffix(m)), m);
+                }
+                return out;
+            };
+            const auto assembledHair = collectHairByBase(*assembledPart);
+            const auto fallbackHair = collectHairByBase(*fallbackPart);
+            std::vector<std::string> sharedHair;
+            for (const auto& [baseName, asmName] : assembledHair) {
+                if (const auto it = fallbackHair.find(baseName); it != fallbackHair.end()) {
+                    if (asmName == it->second) sharedHair.push_back(asmName);
+                    else sharedHair.push_back(asmName + " / " + it->second);
                 }
             }
-            // M2: require exclusive hair-card mesh on both the fallback part and assembled-as-fallback.
-            requireExclusiveHairMesh(*fallbackPart, picksMasked);
+            if (!sharedHair.empty()) {
+                require(false,
+                        jsonCtx + ": material(s) (" + joinNames(sharedHair) + ") appear in both " +
+                        assembledPart->filename + " and fallback_part '" + fallbackPart->filename +
+                        "'; duplicate geometry would be drawn twice (remove the duplicate from one file)");
+            }
+        }
+
+        // L1: run exclusive hair-card mesh check on the chosen mesh in every layout.
+        requireExclusiveHairMesh(*fallbackPart, picksMasked);
+
+        // L2: print one line whenever a separate fallback_part holds any non-m.hair- material.
+        if (fallbackPart != assembledPart) {
+            std::vector<std::string> nonHairMats;
+            auto collectNonHair = [&](const std::vector<std::string>& mats) {
+                for (const auto& m : mats) {
+                    if (!m.starts_with("m.hair-") &&
+                        std::ranges::find(nonHairMats, m) == nonHairMats.end()) {
+                        nonHairMats.push_back(m);
+                    }
+                }
+            };
+            collectNonHair(fallbackPart->solidMaterialNames);
+            collectNonHair(fallbackPart->maskedMaterialNames);
+            collectNonHair(fallbackPart->clearMaterialNames);
+            if (!nonHairMats.empty()) {
+                std::cout << characterName << ": fallback_part '" << fallbackPart->filename
+                          << "' holds non-hair material(s) (" << joinNames(nonHairMats) << ")\n";
+            }
         }
     } else {
         for (const auto& p : parts) {
@@ -827,9 +889,8 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
 
             const bool picksMasked = hasMaskedHair;
             fallbackMeshIndex = picksMasked ? p.maskedMeshIndex : p.solidMeshIndex;
-            if (p.isAssembled) {
-                requireExclusiveHairMesh(p, picksMasked);
-            }
+            // L1: enforce exclusive hair-card mesh in every layout (assembled and separate parts alike).
+            requireExclusiveHairMesh(p, picksMasked);
             break;
         }
     }
@@ -1275,11 +1336,15 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
         const std::string proxyName = doc.at("proxy").get<std::string>();
         if (!proxyName.empty()) {
             customProxyPath = localExportFile(exportDir, proxyName, jsonCtx + " proxy");
-            require(fs::is_regular_file(customProxyPath), jsonCtx + ": Missing custom proxy GLB " + proxyName);
+            require(exactFileExists(exportDir, fs::path(proxyName)),
+                    jsonCtx + ": Missing custom proxy GLB '" + proxyName +
+                    "' (filenames must match case exactly)");
         }
     } else {
-        const fs::path defaultProxy = exportDir / (characterName + "-hair-proxy.glb");
-        if (fs::is_regular_file(defaultProxy)) customProxyPath = defaultProxy;
+        const std::string defaultProxyName = characterName + "-hair-proxy.glb";
+        if (exactFileExists(exportDir, fs::path(defaultProxyName))) {
+            customProxyPath = exportDir / defaultProxyName;
+        }
     }
 
     if (!customProxyPath.empty()) {

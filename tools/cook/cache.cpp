@@ -192,6 +192,7 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
             };
             info.solidMaterialNames = collectMeshMaterials(data.solid);
             info.maskedMaterialNames = collectMeshMaterials(data.masked);
+            info.clearMaterialNames = collectMeshMaterials(data.clear);
             partInfos.push_back(std::move(info));
         } catch (const std::exception& error) {
             throw std::runtime_error(part.string() + ": " + error.what());
@@ -271,8 +272,20 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     Writer output;
     rig(output, files);
     saveChanged(*this, folder / (name + ".rig"), output);
-    if (outGroom) saveChanged(*this, folder / (name + ".groom"), *outGroom);
-    if (outCloth) saveChanged(*this, folder / (name + ".cloth"), *outCloth);
+    const fs::path cookedGroomPath = folder / (name + ".groom");
+    if (outGroom) {
+        saveChanged(*this, cookedGroomPath, *outGroom);
+    } else if (fs::exists(cookedGroomPath)) {
+        fs::remove(cookedGroomPath);
+        std::cout << "Removed stale " << cookedGroomPath.string() << '\n';
+    }
+    const fs::path cookedClothPath = folder / (name + ".cloth");
+    if (outCloth) {
+        saveChanged(*this, cookedClothPath, *outCloth);
+    } else if (fs::exists(cookedClothPath)) {
+        fs::remove(cookedClothPath);
+        std::cout << "Removed stale " << cookedClothPath.string() << '\n';
+    }
 
     std::cout << name << ": " << skeleton.size() << " joints, " << parts.size() << " meshes, "
               << clips.size() << " clips";

@@ -116,6 +116,8 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
         if (i >= options.warmup) {
             for (const auto& sw : options.scaleSwitches)
                 if (sw.frame == activeFrame) renderer.setScaleMode(sw.automatic, sw.fixed);
+            for (const auto& sw : options.viewSwitches)
+                if (sw.frame == activeFrame) renderer.settings.view = sw.view;
         }
         auto input = options.script && i >= options.warmup ? options.script(activeFrame) : Input{};
         if (input.timeChange != 0)

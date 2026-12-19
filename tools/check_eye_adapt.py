@@ -169,6 +169,22 @@ def main():
             "Scene with eye_adaptation=false differed from plain scene"
         print("PASS explicit eye_adaptation=false byte-identical to plain scene", flush=True)
 
+        # Case 3e: non-lit debug view holds initial base exposure (0.0) even when
+        # exposure_range_stops=[1.0, 2.0] excludes 0.0 (fails if eyeAdaptCS hold is removed).
+        ex_range = dict(base_scene, exposure_range_stops=[1.0, 2.0])
+        scene_path.write_text(json.dumps(ex_range))
+        run([cooker, src, cooked], timeout=120)
+        for view_name in ("indirect", "base"):
+            kh_json = out / f"hold-excluded-range-{view_name}.json"
+            run([exe, "--art", art, "--scene", "fixture", "--camera", "wide", "--time", "22",
+                 "--view", view_name, "--eye-adapt", "--validate", "--size", "640x360", "--frames", "8",
+                 "--capture", out / f"hold-excluded-range-{view_name}.png", "--timings", kh_json], timeout=180)
+            kh_frames = json.loads(kh_json.read_text())["frames"]
+            for idx, f in enumerate(kh_frames):
+                assert abs(f["eye_adapted_stops"] - 0.0) < 1e-4, \
+                    f"Excluded-range debug view {view_name!r} failed to hold base 0.0 at f{idx}: got {f['eye_adapted_stops']:.5f}"
+        print("PASS excluded-range [1,2] debug views hold base exposure 0.00000 across 8 frames", flush=True)
+
     # 4. Combined camera cut (F2) + Auto render-scale step at two frame rates (60 Hz and 300 Hz).
     # Start near dusk (17.8 h) where target exposure sits inside the unclamped adaptation range,
     # ramp sun smoothly with ']' (causing nonzero smooth exposure drift across the scale step),
@@ -229,7 +245,9 @@ def main():
     assert h1 == h2, f"Repeatability failed: {h1} != {h2}"
     print(f"PASS repeatability (sha256={h1[:16]}...)", flush=True)
 
-    # 6. Non-lit debug views hold exposure without metering the debug picture.
+    # 6. Non-lit debug views hold exposure without metering the debug picture,
+    #    continue smoothly on return without a cut, and snap on return if a cut
+    #    (or frame 0) arrived while held.
     for view_name, hour in (("indirect", "12"), ("base", "22")):
         dbg_png = out / f"debug-hold-{view_name}.png"
         dbg_json = out / f"debug-hold-{view_name}.json"
@@ -241,6 +259,67 @@ def main():
             assert abs(f["eye_adapted_stops"] - 0.9) < 1e-4, \
                 f"Debug view {view_name!r} drifted exposure at f{idx}: got {f['eye_adapted_stops']:.5f}, expected held 0.90000"
         print(f"PASS debug view {view_name!r} holds exposure at 0.90000 across {len(dbg_frames)} frames", flush=True)
+
+    # 6b. Lit -> debug -> lit with no cut: exposure stays at the adapted lit value
+    #     during the debug frames and continues smoothly from it on return.
+    rt_json = out / "lit-debug-lit-nocut.json"
+    run([exe, "--scene", "fixture", "--camera", "wide", "--time", "22", "--eye-adapt", "--validate",
+         "--size", "640x360", "--frames", "20", "--switch-view", "6:indirect", "--switch-view", "14:lit",
+         "--capture", out / "lit-debug-lit-nocut.png", "--timings", rt_json], timeout=180)
+    rt_frames = json.loads(rt_json.read_text())["frames"]
+    held = rt_frames[5]["eye_adapted_stops"]
+    assert held > 1.5, f"Expected night lit exposure well above base 0.9 before hold, got {held:.5f}"
+    for idx in range(6, 14):
+        got = rt_frames[idx]["eye_adapted_stops"]
+        assert abs(got - held) < 1e-4, f"Lit->debug hold drifted at f{idx}: got {got:.5f}, expected {held:.5f}"
+    f14 = rt_frames[14]
+    tau14 = 0.25 if f14["eye_target_stops"] < held else 1.20
+    exp14 = f14["eye_target_stops"] + (held - f14["eye_target_stops"]) * math.exp(-(1.0 / 60.0) / tau14)
+    assert abs(f14["eye_adapted_stops"] - exp14) < 0.005, \
+        f"Return from debug without cut did not continue from held {held:.5f}: got {f14['eye_adapted_stops']:.5f}, exp {exp14:.5f}"
+    print(f"PASS lit->debug->lit (no cut): held {held:.4f} across f6..f13, resumed smoothly at f14={f14['eye_adapted_stops']:.4f}", flush=True)
+
+    # 6c. Start in debug view at night, then switch to lit: the pending frame-0 snap
+    #     must fire on the first lit frame instead of drifting slowly from base 0.9.
+    sd_json = out / "start-debug-then-lit.json"
+    run([exe, "--scene", "fixture", "--camera", "wide", "--time", "22", "--view", "indirect",
+         "--eye-adapt", "--validate", "--size", "640x360", "--frames", "10", "--switch-view", "6:lit",
+         "--capture", out / "start-debug-then-lit.png", "--timings", sd_json], timeout=180)
+    sd_frames = json.loads(sd_json.read_text())["frames"]
+    for idx in range(6):
+        assert abs(sd_frames[idx]["eye_adapted_stops"] - 0.9) < 1e-4, \
+            f"Start-in-debug drifted at f{idx}: got {sd_frames[idx]['eye_adapted_stops']:.5f}"
+    sd6 = sd_frames[6]
+    assert sd6["eye_target_stops"] > 2.0, f"Expected dark night target > 2.0, got {sd6['eye_target_stops']:.4f}"
+    assert abs(sd6["eye_adapted_stops"] - sd6["eye_target_stops"]) < 1e-3, \
+        f"Start-in-debug lost frame-0 snap on first lit frame f6: adapted={sd6['eye_adapted_stops']:.5f}, target={sd6['eye_target_stops']:.5f}"
+    print(f"PASS start-in-debug->lit: held 0.9000 across f0..f5, snapped at f6={sd6['eye_adapted_stops']:.4f} (tgt {sd6['eye_target_stops']:.4f})", flush=True)
+
+    # 6d. Lit -> debug (F2 fly cut at f8 while held, smooth sun darkening f9..f45
+    #     below the 0.125 h/frame timeJump threshold so ONLY the f8 F2 cut can trigger
+    #     a snap) -> lit at f46: must snap immediately to the dark target on f46.
+    hold_cut_script = out / "hold-cut-f2.json"
+    hold_cut_script.write_text(json.dumps([
+        {"frame": 8, "hold": ["F2"]},
+        {"frame": 9, "hold": ["]"]},
+        {"frame": 46, "hold": []},
+    ], indent=2))
+    hc_json = out / "lit-debug-cut-lit.json"
+    run([exe, "--scene", "playground", "--camera", "follow", "--time", "17.0", "--eye-adapt", "--validate",
+         "--size", "640x360", "--frames", "50", "--script", hold_cut_script,
+         "--switch-view", "6:indirect", "--switch-view", "46:lit",
+         "--capture", out / "lit-debug-cut-lit.png", "--timings", hc_json], timeout=180)
+    hc_frames = json.loads(hc_json.read_text())["frames"]
+    hc_held = hc_frames[5]["eye_adapted_stops"]
+    for idx in range(6, 46):
+        assert abs(hc_frames[idx]["eye_adapted_stops"] - hc_held) < 1e-4, \
+            f"Cut-during-hold drifted while held at f{idx}: got {hc_frames[idx]['eye_adapted_stops']:.5f}, held {hc_held:.5f}"
+    hc46 = hc_frames[46]
+    assert abs(hc46["eye_target_stops"] - hc_held) > 0.4, \
+        f"Cut-during-hold test needs a large luminance shift (>0.4 stops): held={hc_held:.4f}, tgt={hc46['eye_target_stops']:.4f}"
+    assert abs(hc46["eye_adapted_stops"] - hc46["eye_target_stops"]) < 1e-3, \
+        f"Cut during debug hold did not snap at first lit frame f46: adapted={hc46['eye_adapted_stops']:.5f}, target={hc46['eye_target_stops']:.5f}, held={hc_held:.5f}"
+    print(f"PASS lit->debug(F2 cut)->lit: held {hc_held:.4f} across f6..f45, snapped at f46={hc46['eye_adapted_stops']:.4f} (tgt {hc46['eye_target_stops']:.4f})", flush=True)
 
 
 if __name__ == "__main__":

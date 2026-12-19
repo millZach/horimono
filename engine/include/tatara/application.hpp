@@ -37,6 +37,11 @@ struct ScaleSwitch {
     float fixed = 1.f;
 };
 
+struct ViewSwitch {
+    uint32_t frame{};
+    View view = View::lit;
+};
+
 enum class MarginPoison : uint8_t { none = 0, nan = 1, magenta = 2 };
 
 struct Options {
@@ -53,6 +58,7 @@ struct Options {
     Settings settings{};
     RenderScale renderScale{};
     std::vector<ScaleSwitch> scaleSwitches{};
+    std::vector<ViewSwitch> viewSwitches{};
     std::function<Input(uint32_t)> script{};
 };
 std::filesystem::path executableDirectory();

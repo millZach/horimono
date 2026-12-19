@@ -69,6 +69,7 @@ private:
     std::vector<glm::mat4> lastDirtyJoints;
     uint32_t frameNumber{};
     bool cameraCut_ = true;
+    bool eyeSnapOwed_ = true;
     bool graphHasPicture_ = false;
     bool copying = false, windowed_ = false;
 };

@@ -606,12 +606,17 @@ def resolve_private_views(art: Path | None, private_views: Path | None = None,
         if not private_views.is_file():
             raise FileNotFoundError(f"Private views file not found: {private_views}")
         return private_views
+    candidate = (art / "refs" / "reference_views.json") if art is not None else None
     if views_path is not None and views_path.resolve() != DEFAULT_VIEWS.resolve():
+        if candidate is not None and candidate.is_file():
+            print(
+                f"Note: skipping {candidate} because --views names {views_path}; "
+                f"pass --private-views {candidate} to apply it.",
+                flush=True,
+            )
         return None
-    if art is not None:
-        candidate = art / "refs" / "reference_views.json"
-        if candidate.is_file():
-            return candidate
+    if candidate is not None and candidate.is_file():
+        return candidate
     return None
 
 
@@ -862,7 +867,7 @@ def main():
     parser.add_argument("--views", type=Path, default=DEFAULT_VIEWS,
                         help="JSON list of views to capture and compare")
     parser.add_argument("--private-views", type=Path, default=None,
-                        help="Optional JSON overrides merged by name (default: <art>/refs/reference_views.json if present)")
+                        help="Optional JSON overrides merged by name (auto-loaded from <art>/refs/reference_views.json only when --views is the default file)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT,
                         help="Output folder for pairs, quarter-size pairs, and sheet")
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE,
@@ -887,6 +892,8 @@ def main():
                         help="Optional scene JSON for sun height/colour calculation in --light-sheet")
     args = parser.parse_args()
     if args.light_sheet:
+        if args.private_views is not None:
+            parser.error("--private-views cannot be used with --light-sheet")
         if not args.azimuths or not args.hours:
             parser.error("--light-sheet requires both --azimuths and --hours")
         return run_light_sheet(

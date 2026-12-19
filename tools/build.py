@@ -178,9 +178,9 @@ def write_yard_goldens(build, art: Path, env):
         sys.exit(f"Missing cooked yard at {cooked}. Run tatara-cook first.")
     exe = build / "bin" / ("horimono" + SUFFIX)
     compare = build / "bin" / ("compare_frames" + SUFFIX)
+    views = yard_golden_views(art)
     dest.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp.", dir=dest.parent))
-    views = yard_golden_views(art)
     failed = []
     try:
         for name, cam, hour, extra, flags in views:
@@ -376,5 +376,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as error:
         sys.exit(str(error))

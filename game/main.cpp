@@ -31,11 +31,19 @@ int main(int argc, char** argv) try {
             if (++i == argc || !argv[i][0]) throw std::runtime_error("Missing value for " + std::string(arg));
             return argv[i];
         };
+        auto parseView = [](std::string_view name) {
+            const auto& names = tatara::viewNames;
+            if (name == "ambient") name = "indirect"; // Old capture scripts.
+            auto found = std::ranges::find(names, name, &tatara::ViewName::argument);
+            if (found == names.end()) throw std::runtime_error("Unknown view: " + std::string(name));
+            return static_cast<tatara::View>(found - names.begin());
+        };
         if (arg == "--help") {
             std::cout << "Horimono [--validate] [--selftest window] [--dump-graph FILE]\n"
                       << "  [--capture PNG | --capture-sequence DIR] [--size WIDTHxHEIGHT --timings JSON --warmup N] [--script FILE --frames N]\n"
                       << "  [--reference-shadows N --reference-seed S]\n"
                       << "  [--render-scale auto|0.5..1] [--frame-budget MS] [--eye-adapt] [--exposure-stops STOPS]\n"
+                      << "  [--switch-scale FRAME:auto|0.5..1] [--switch-view FRAME:<view>] (capture-only test seams, repeatable)\n"
                       << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME]\n"
                       << "  [--light-azimuth DEG] [--subject-position X,Y,Z] [--subject-yaw DEG]\n"
                       << "  --scene yard: follow or authored camera (ref-yard, ref-face, ref-front, ref-side, ref-back).\n"
@@ -112,6 +120,12 @@ int main(int argc, char** argv) try {
             sw.automatic = mode == "auto";
             if (!sw.automatic) sw.fixed = number(mode, .5f, 1.f);
             options.scaleSwitches.push_back(sw);
+        } else if (arg == "--switch-view") {
+            auto text = value();
+            auto sep = text.find(':');
+            if (sep == text.npos) throw std::runtime_error("Expected --switch-view FRAME:<view>");
+            options.viewSwitches.push_back({number(text.substr(0, sep), 0u, 1'000'000u),
+                                            parseView(text.substr(sep + 1))});
         } else if (arg == "--step-hz") {
             options.stepHz = number(value(), 1.f, 10000.f);
         } else if (arg == "--frame-budget") {
@@ -125,12 +139,7 @@ int main(int argc, char** argv) try {
             options.width = number(dimensions.substr(0, split), 1u, 16384u);
             options.height = number(dimensions.substr(split + 1), 1u, 16384u);
         } else if (arg == "--view") {
-            const auto& names = tatara::viewNames;
-            auto name = value();
-            if (name == "ambient") name = "indirect"; // Old capture scripts.
-            auto found = std::ranges::find(names, name, &tatara::ViewName::argument);
-            if (found == names.end()) throw std::runtime_error("Unknown view: " + std::string(name));
-            options.settings.view = static_cast<tatara::View>(found - names.begin());
+            options.settings.view = parseView(value());
         } else if (arg == "--selftest" && value() == "window") options.testWindow = true;
         else throw std::runtime_error("Unknown argument: " + std::string(arg));
     }
@@ -139,8 +148,8 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--capture/--capture-sequence and --selftest window are mutually exclusive");
     if (!headless && (!options.timings.empty() || options.warmup || options.referenceShadowSamples ||
                       options.poisonFrame || options.poisonMargin != tatara::MarginPoison::none ||
-                      !options.scaleSwitches.empty()))
-        throw std::runtime_error("--timings, --warmup, --reference-shadows, --poison-history, --poison-margin and --switch-scale need --capture or --capture-sequence");
+                      !options.scaleSwitches.empty() || !options.viewSwitches.empty()))
+        throw std::runtime_error("--timings, --warmup, --reference-shadows, --poison-history, --poison-margin, --switch-scale and --switch-view need --capture or --capture-sequence");
     if (options.referenceShadowSeed && !options.referenceShadowSamples)
         throw std::runtime_error("--reference-seed needs --reference-shadows");
     if (!script.empty()) options.script = yard::readScript(script);

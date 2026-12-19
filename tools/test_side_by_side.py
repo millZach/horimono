@@ -1,5 +1,7 @@
 # Usage: python tools/test_side_by_side.py
 """Test tools/side_by_side.py on generated images and a synthetic capture runner (no private art or GPU required)."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -475,6 +477,43 @@ class SideBySideTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("missing-ref.png", result.stderr)
+
+    def test_private_views_skip_notice_help_and_light_sheet_conflict(self):
+        art = self.root / "art-notice"
+        (art / "refs").mkdir(parents=True)
+        priv = art / "refs" / "reference_views.json"
+        priv.write_text(json.dumps([{"name": "ref-face", "hour": 9.0}]), encoding="utf-8")
+        custom_views = self.root / "custom-views.json"
+        custom_views.write_text("[]", encoding="utf-8")
+
+        # 1. Skipping an existing <art>/refs/reference_views.json prints one notice naming --private-views.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            resolved = sbs.resolve_private_views(art, None, custom_views)
+        self.assertIsNone(resolved)
+        notice_lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(notice_lines), 1, f"Expected one notice line, got: {buf.getvalue()!r}")
+        self.assertIn(str(priv), notice_lines[0])
+        self.assertIn("--private-views", notice_lines[0])
+
+        # 2. --help accurately says auto-loading applies only when --views is the default file.
+        help_res = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"), "--help"],
+            capture_output=True, text=True, check=True,
+        )
+        help_norm = " ".join(help_res.stdout.split())
+        self.assertIn("only when --views is the default", help_norm)
+
+        # 3. --light-sheet combined with --private-views is refused cleanly instead of silently ignored.
+        conflict = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--light-sheet", "ref-face", "--azimuths", "62", "--hours", "12",
+             "--private-views", str(priv)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(conflict.returncode, 0, conflict.stdout + conflict.stderr)
+        self.assertIn("--private-views", conflict.stderr)
+        self.assertIn("--light-sheet", conflict.stderr)
 
 
 if __name__ == "__main__":

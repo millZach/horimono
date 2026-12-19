@@ -622,21 +622,29 @@ struct HairRenderer::Impl {
           restLocalMin(bMin), restLocalMax(bMax), liveLocalMin(bMin), liveLocalMax(bMax),
           allowMarginPoison(marginPoison) {
         // Verify 4x MSAA support on integer visibility ID and depth formats up front.
-        auto require4xFormat = [&](VkFormat fmt, VkImageUsageFlags usage, const char* label) {
+        auto supports4x = [&](VkFormat fmt, VkImageUsageFlags usage) {
             VkImageFormatProperties fp{};
             const VkResult res = vkGetPhysicalDeviceImageFormatProperties(
                 gpu.physical, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &fp);
-            if (res != VK_SUCCESS || (fp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0u) {
-                throw std::runtime_error(std::string("HairRenderer requires 4x MSAA support on ") + label);
-            }
+            return res == VK_SUCCESS && (fp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u;
         };
-        const VkImageUsageFlags marginDst =
-            allowMarginPoison ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0u;
+        auto require4xFormat = [&](VkFormat fmt, VkImageUsageFlags baseUsage, const char* label) {
+            if (allowMarginPoison) {
+                if (supports4x(fmt, baseUsage | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
+                if (supports4x(fmt, baseUsage)) {
+                    throw std::runtime_error(
+                        std::string("HairRenderer --poison-margin requires 4x MSAA transfer-dst support on ") + label);
+                }
+            } else if (supports4x(fmt, baseUsage)) {
+                return;
+            }
+            throw std::runtime_error(std::string("HairRenderer requires 4x MSAA support on ") + label);
+        };
         require4xFormat(VK_FORMAT_R32_UINT,
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                         "VK_FORMAT_R32_UINT");
         require4xFormat(VK_FORMAT_D32_SFLOAT,
-                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | marginDst,
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                         "VK_FORMAT_D32_SFLOAT");
 
         renderPosBuf[0] = &sim.renderPositions();

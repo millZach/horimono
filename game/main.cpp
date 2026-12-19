@@ -173,6 +173,9 @@ int main(int argc, char** argv) try {
         if (framesSet) reject("--frames");
         if (stepHzSet) reject("--step-hz");
         if (!options.captureSequence.empty()) reject("--capture-sequence");
+        if (lightAzimuthDeg) reject("--light-azimuth");
+        if (subjectPosition) reject("--subject-position");
+        if (subjectYawDeg) reject("--subject-yaw");
         if (!ignored.empty())
             throw std::runtime_error(ignored + " cannot be used with --selftest hair-sync");
     }

@@ -2691,12 +2691,17 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
                                      std::to_string(hairPoisonMagDiffPx));
         }
 
-        // Edge-crossing out-and-back turn ending at scale 0.75 (active corner 480x270 inside 640x360):
-        // sweeps hair out past the right/bottom edges (12 frames) then back in (8 frames) with a
-        // 0.9 -> 0.75 scale drop on the last two frames so both current-frame and previous-frame
-        // hair targets (history, tags, indirect tiles, and scale-down shrink) sit directly against
-        // the poisoned right/bottom margin. Reads past the left and top edges are not covered here
-        // because single-allocation images have no margin on those sides (the history sampler wraps).
+        // Edge-crossing out-and-back turn plus 4 near-still creep frames ending at scale 0.75
+        // (active corner 480x270 inside 640x360): sweeps hair out past the right/bottom edges
+        // (12 frames), back in (8 frames) with a 0.9 -> 0.75 scale drop on frames 18-19, then
+        // creeps ~0.02 px/frame (4 frames). Covers current-frame targets and previous-frame reads
+        // for both moving hair (Catmull-Rom history, scale-down shrink, moving tags, right-edge
+        // bounce tiles) and nearly still hair (covered single-tap history, nearest tag, empty-pixel
+        // fringe history and tag). Two previous-frame reads remain uncovered: the scale-drop read
+        // for an empty pixel beside hair, and previous bounce tiles past the bottom edge. Reads
+        // past the left and top edges are not covered because this turn places no hair near those
+        // sides (optDepth does carry a poisoned margin there, and the wrapping history sampler
+        // would reach the far margin).
         glm::uvec4 edgeTurnCrop{};
         auto renderEdgeTurnPoison = [&](MarginPoison pm, std::vector<uint8_t>& outRgba, glm::uvec4& outCrop,
                                         uint32_t* outLastCol, uint32_t* outLastRow) {
@@ -2714,10 +2719,13 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
             cfgE.activeStrandCount = 10000u;
             cfgE.domSize = 256u;
             rE.setHairConfig(cfgE);
-            constexpr uint32_t kTurnFrames = 20u;
+            constexpr uint32_t kTurnFrames = 24u;
+            constexpr float kCreepPx = 0.0101f; // t step moving the picture ~1 px at scale 0.75
             for (uint32_t f = 0; f < kTurnFrames; ++f) {
-                const float t = f < 12u ? static_cast<float>(f) / 11.0f
-                                        : 1.0f - static_cast<float>(f - 11u) / 11.0f;
+                float t{};
+                if (f < 12u) t = static_cast<float>(f) / 11.0f;
+                else if (f < 20u) t = 1.0f - static_cast<float>(f - 11u) / 11.0f;
+                else t = (1.0f - 8.0f / 11.0f) - 0.02f * kCreepPx * static_cast<float>(f - 19u);
                 rE.setScaleMode(false, f < 18u ? 0.9f : 0.75f);
                 Camera turnCam;
                 turnCam.eye = {0.0f, kHeadBindY, 0.85f};

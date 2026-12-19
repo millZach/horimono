@@ -955,3 +955,82 @@ TEST_CASE("follower expansion and proxy deform handle 1, 2, and 3 distinct guide
         CHECK(glm::distance(glm::vec3(sim.renderPositions()[tip]), glm::vec3(sim.previousRenderPositions()[tip])) < 1e-6f);
     }
 }
+
+TEST_CASE("HairSimCpu blends head transform at alpha 0.5 when a reset and tick occur before first expand") {
+    const GroomAsset groom = makeCleanTestGroom(16u, 16u, 32u);
+    HairSimCpu sim(groom);
+    TestRig rig;
+    ScriptWind wind;
+    FixedStepDriver driver;
+
+    const glm::mat4 root0 = glm::mat4(1.f);
+    const glm::mat4 root1 = glm::translate(glm::mat4(1.f), {0.f, 0.f, 0.10f}) *
+                            glm::rotate(glm::mat4(1.f), glm::radians(10.f), {0.f, 1.f, 0.f});
+    const glm::mat4 head0 = root0 * rig.modelJoints[TestRig::kHeadJoint];
+    const glm::mat4 head1 = root1 * rig.modelJoints[TestRig::kHeadJoint];
+
+    // Frame 0 with an outer clock pushes initial seed (reset) and tick 1 (step) before the first expand(alpha).
+    REQUIRE(driver.stepTick(rig.pose(root0, 0.f), wind, sim));
+    REQUIRE_FALSE(driver.stepTick(rig.pose(root1, 1.f / 60.f), wind, sim));
+
+    sim.expand(0.5f);
+    const glm::mat4 expectedMid = interpolateTransform(head0, head1, 0.5f);
+    const float posErrMm = glm::distance(glm::vec3(sim.headTransform()[3]), glm::vec3(expectedMid[3])) * 1000.f;
+    CHECK(posErrMm < 0.01f);
+    // Reset still invalidates motion history (prevDisplayHead == displayHead).
+    const float prevDiff = glm::distance(glm::vec3(sim.previousHeadTransform()[3]), glm::vec3(sim.headTransform()[3]));
+    CHECK(prevDiff < 1e-6f);
+}
+
+TEST_CASE("unclocked hair window path simulates 1.0 s across 144 frames at 144 Hz while fixed capture runs 1 tick/frame") {
+    const GroomAsset groom = makeCleanTestGroom(16u, 16u, 32u);
+    TestRig rig;
+    struct CountingSolver final : SimSolver {
+        uint32_t resets = 0u;
+        uint32_t steps = 0u;
+        float simTime = 0.f;
+        void reset(const SimPose& p) override {
+            ++resets;
+            simTime = p.seconds;
+        }
+        void step(float dt, const SimPose&, const SimPose&, const WindField&) override {
+            ++steps;
+            simTime += dt;
+        }
+    };
+    ScriptWind wind;
+
+    // Live window (fixedCapture = false) at 144 Hz for 1.0 s: 1 reset on frame 0 + 60 steps = 1.0 s simulated time (not 2.4 s).
+    {
+        FixedStepDriver driver;
+        CountingSolver solver;
+        constexpr uint32_t kFps = 144u;
+        constexpr float kDt = 1.f / static_cast<float>(kFps);
+        auto r0 = stepUnclockedHair(driver, kDt, false, rig.pose(glm::mat4(1.f), 0.f), wind, solver);
+        CHECK(r0.resetOccurred);
+        for (uint32_t f = 1u; f <= kFps; ++f) {
+            auto r = stepUnclockedHair(driver, kDt, false, rig.pose(glm::mat4(1.f), static_cast<float>(f) * kDt), wind, solver);
+            CHECK_FALSE(r.resetOccurred);
+            CHECK(r.displayAlpha >= 0.f);
+            CHECK(r.displayAlpha <= 1.f);
+        }
+        CHECK(solver.resets == 1u);
+        CHECK(solver.steps == 60u);
+        CHECK(solver.simTime == doctest::Approx(1.0f).epsilon(1e-3f));
+    }
+
+    // Fixed capture (fixedCapture = true): deterministic 1 tick per frame at alpha = 1.0 regardless of dt.
+    {
+        FixedStepDriver driver;
+        CountingSolver solver;
+        auto r0 = stepUnclockedHair(driver, 1.f / 60.f, true, rig.pose(glm::mat4(1.f), 0.f), wind, solver);
+        CHECK(r0.resetOccurred);
+        CHECK(r0.displayAlpha == doctest::Approx(1.f));
+        for (uint32_t f = 1u; f <= 10u; ++f) {
+            auto r = stepUnclockedHair(driver, 1.f / 60.f, true, rig.pose(glm::mat4(1.f), static_cast<float>(f) / 60.f), wind, solver);
+            CHECK_FALSE(r.resetOccurred);
+            CHECK(r.displayAlpha == doctest::Approx(1.f));
+        }
+        CHECK(solver.steps == 10u);
+    }
+}

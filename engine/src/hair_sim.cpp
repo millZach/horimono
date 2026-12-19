@@ -1053,7 +1053,7 @@ void HairSimCpu::step(float dt, const SimPose& start, const SimPose& end, const 
 void HairSimCpu::expand(float displayAlpha, uint32_t activeStrandCount) {
     const float alpha = std::clamp(displayAlpha, 0.0f, 1.0f);
     renderSlot_ = 1u - renderSlot_;
-    const glm::mat4 nextHead = resetRenderHistory_ ? currTickHead_ : interpolateTransform(prevTickHead_, currTickHead_, alpha);
+    const glm::mat4 nextHead = interpolateTransform(prevTickHead_, currTickHead_, alpha);
     prevDisplayHead_ = resetRenderHistory_ ? nextHead : displayHead_;
     displayHead_ = nextHead;
 
@@ -1882,4 +1882,14 @@ glm::mat4 HairSimGpu::nextHeadTransform(float displayAlpha) const {
 
 const HairSimConfig& HairSimGpu::config() const { return impl_->config; }
 void HairSimGpu::setConfig(HairSimConfig config) { impl_->config = config; }
+
+HairClockResult stepUnclockedHair(FixedStepDriver& driver, float dt, bool fixedCapture,
+                                  const SimPose& pose, const WindField& wind, SimSolver& solver) {
+    if (fixedCapture) {
+        const bool didReset = driver.stepTick(pose, wind, solver);
+        return {1.f, didReset};
+    }
+    const StepResult r = driver.advance(dt, pose, wind, solver);
+    return {r.alpha, r.resetOccurred};
+}
 } // namespace tatara

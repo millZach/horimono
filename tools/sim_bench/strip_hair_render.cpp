@@ -2395,18 +2395,28 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         cfgH.visible = false;
         rH.setHairConfig(cfgH);
         for (uint32_t f = 0; f < 10u; ++f) rH.draw(camH, nullptr, false, 1.0f / 60.0f);
+        const uint32_t blasOpsBeforeWait = rH.hairRenderer()->proxyRefitCount() + rH.hairRenderer()->proxyRebuildCount();
         cfgH.visible = true;
         rH.setHairConfig(cfgH);
         rH.draw(camH, nullptr, false, 1.0f / 60.0f);
         const bool waitedBeforeTick = simH.waitingForResetPose();
         const glm::uvec4 cropWhileWaiting = rH.hairRenderer()->lastCropRect();
-        if (!waitedBeforeTick || cropWhileWaiting.z != 0u || cropWhileWaiting.w != 0u) {
-            throw std::runtime_error("Re-shown paused hair drew at old pose before receiving a tick: waiting=" +
+        const size_t proxyCountWhileWaiting = rH.hairRenderer()->proxyInstances().size();
+        const uint32_t blasOpsWhileWaiting =
+            (rH.hairRenderer()->proxyRefitCount() + rH.hairRenderer()->proxyRebuildCount()) - blasOpsBeforeWait;
+        if (!waitedBeforeTick || cropWhileWaiting.z != 0u || cropWhileWaiting.w != 0u ||
+            proxyCountWhileWaiting != 0u || blasOpsWhileWaiting != 0u) {
+            throw std::runtime_error("Re-shown paused hair drew or published proxy at old pose before receiving a tick: waiting=" +
                                      std::to_string(waitedBeforeTick) + ", crop=" +
-                                     std::to_string(cropWhileWaiting.z) + "x" + std::to_string(cropWhileWaiting.w));
+                                     std::to_string(cropWhileWaiting.z) + "x" + std::to_string(cropWhileWaiting.w) +
+                                     ", proxyInstances=" + std::to_string(proxyCountWhileWaiting) +
+                                     ", blasOps=" + std::to_string(blasOpsWhileWaiting));
         }
         drvH.stepTick(rig.pose(poseA, 12.0f), gustWind, simH);
         rH.draw(camH, nullptr, false, 1.0f / 60.0f);
+        if (rH.hairRenderer()->proxyInstances().size() != 1u) {
+            throw std::runtime_error("Re-shown paused hair failed to restore proxy instance after receiving reset pose");
+        }
         hiddenSubmittedTicksB = simH.lastSubmittedSolveTicks();
         hiddenHeadMotionErrB = maxMatDiff(simH.previousHeadTransform(), simH.headTransform());
         hiddenResetErrMmB = maxRenderPosErrMm(simH, bundle.groom);

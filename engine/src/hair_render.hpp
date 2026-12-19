@@ -158,6 +158,8 @@ class HairRenderer {
 public:
     static constexpr uint32_t kProxyInstanceId = 0x00ffffffu;
     static constexpr uint32_t kProxyInstanceMask = 0x02u;
+    // Shared ~2 s at 60 Hz idle delay before shrinking oversized crop targets or omitting the empty composite.
+    static constexpr uint32_t kCropIdleDelayFrames = 120u;
 
     HairRenderer(Gpu& gpu, Programs& programs, HairSimGpu& sim, bool cookedShaders,
                  glm::vec3 localBoundsMin = {-0.26f, -0.34f, -0.26f},

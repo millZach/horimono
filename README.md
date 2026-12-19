@@ -151,8 +151,11 @@ Run these examples from the package or build output directory. The first needs a
 
 ```sh
 ./horimono --scene fixture --selftest window --validate
+./horimono --art ../horimono-art --scene yard --strand-hair --selftest hair-sync --validate
 ./horimono --scene fixture --capture card.png --frames 60 --size 960x540 --camera cutout --timings card.json --dump-graph graph.json
 ```
+
+Run `--selftest hair-sync --validate` by hand on a ray-tracing GPU with a cooked groom after any change to `Player::update`, `Scene::advance`, or the strand-hair controller (`SceneHairController`) to check 45/90/144 Hz sync, strand-root scalp alignment, and the far-limit card/strand round-trip.
 
 The fixture has `wide` and `cutout` cameras. With `--scene test` choose `wide`, `spheres`, `basin`, `gate`, `blade`, `drum` or `path`. Set `--time` in decimal hours from 0 to 24. Capture advances the scene in fixed 1/60 second steps and holds the chosen hour. The path takes ten seconds and loops. Use `--help` for intermediate views. The graph dump lists live passes, reads, writes, transitions and transient images.
 

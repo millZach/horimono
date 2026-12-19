@@ -466,7 +466,10 @@ glm::uvec4 computeHairScreenCrop(const glm::mat4& vp, const glm::mat4& headTrans
     if (width == 0u || height == 0u || !isFiniteVec3(localMin) || !isFiniteVec3(localMax)) return {0u, 0u, 0u, 0u};
     const float w = static_cast<float>(width);
     const float h = static_cast<float>(height);
-    float minX = w, minY = h, maxX = 0.0f, maxY = 0.0f;
+    float minX = std::numeric_limits<float>::infinity();
+    float minY = std::numeric_limits<float>::infinity();
+    float maxX = -std::numeric_limits<float>::infinity();
+    float maxY = -std::numeric_limits<float>::infinity();
     int inFront = 0;
     for (int ci = 0; ci < 8; ++ci) {
         const glm::vec3 lp{ci & 1 ? localMax.x : localMin.x,
@@ -867,7 +870,6 @@ struct HairRenderer::Impl {
         const VkExtent2D targetAlloc{std::min(wantW, std::max(1u, renderSize.width)),
                                      std::min(wantH, std::max(1u, renderSize.height))};
 
-        constexpr uint32_t kShrinkDelayFrames = 120u; // ~2 s at 60 Hz before releasing oversized crop targets
         const bool needGrow = !msaaId.image || sizeChanged ||
                               targetAlloc.width > cropAlloc.width || targetAlloc.height > cropAlloc.height;
         bool needShrink = false;
@@ -878,7 +880,7 @@ struct HairRenderer::Impl {
                                    (targetAlloc.width < cropAlloc.width || targetAlloc.height < cropAlloc.height);
             if (underHalf) {
                 ++smallCropFrames;
-                if (smallCropFrames >= kShrinkDelayFrames) {
+                if (smallCropFrames >= HairRenderer::kCropIdleDelayFrames) {
                     needShrink = true;
                     smallCropFrames = 0u;
                 }
@@ -1360,7 +1362,7 @@ void HairRenderer::recordDeform(VkCommandBuffer cmd) {
 void HairRenderer::recordProxyBlas(VkCommandBuffer cmd) {
     auto& d = *impl_;
     d.proxyInstActive = false;
-    if (!d.cfg.visible || !d.proxyBlas.valid) return;
+    if (!d.cfg.visible || d.sim.waitingForResetPose() || !d.proxyBlas.valid) return;
 
     const bool rebuild = d.rebuildTracker.shouldRebuild(d.lastMeasuredSurfaceArea, d.topologyKey);
     d.proxyBlas.record(cmd, rebuild);

@@ -2,8 +2,10 @@
 #include "player.hpp"
 #include "rig_view.hpp"
 #include "yard.hpp"
+#include <tatara/sim.hpp>
 #include <glm/gtc/constants.hpp>
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 
@@ -320,4 +322,141 @@ TEST_CASE("stand-in clips supply root trajectories and hold ref-front pose or bi
     yard::addStandInClips(rig2, "fixtures/figure.rig");
     REQUIRE(rig2.clips.size() == 11);
     CHECK(rig2.clips.at("idle").poses[armIdx].rotation.z == doctest::Approx(rig2.skeleton[armIdx].rest.rotation.z));
+}
+
+TEST_CASE("player tick stream matches drawn head at 45, 90 and 144 Hz and stays idle without strand hair") {
+    // Without strandHair attached, Scene::advance does not record tick poses.
+    {
+        Course off;
+        REQUIRE_FALSE(off.scene.strandHair.has_value());
+        for (int i = 0; i < 12; ++i) {
+            off.frame(walk(), 1.f / 90.f);
+            CHECK_FALSE(off.scene.simSteps.active);
+            CHECK(off.scene.simSteps.ticks.empty());
+        }
+    }
+
+    auto rotationOf = [](const glm::mat4& m) {
+        glm::vec3 c0 = glm::vec3(m[0]);
+        glm::vec3 c1 = glm::vec3(m[1]);
+        float l0 = glm::length(c0);
+        c0 = l0 > 1e-6f ? c0 / l0 : glm::vec3(1.f, 0.f, 0.f);
+        c1 = c1 - c0 * glm::dot(c0, c1);
+        float l1 = glm::length(c1);
+        c1 = l1 > 1e-6f ? c1 / l1 : glm::vec3(0.f, 1.f, 0.f);
+        return glm::normalize(glm::quat_cast(glm::mat3(c0, c1, glm::cross(c0, c1))));
+    };
+
+    for (float hz : {45.f, 90.f, 144.f}) {
+        Scene scene = loadScene("fixtures/playground.scene");
+        auto rig = loadRig(scene, "fixtures/figure.rig");
+        auto headIt = std::ranges::find(rig.skeleton, "head", &Joint::name);
+        REQUIRE(headIt != rig.skeleton.end());
+        const size_t headLocal = static_cast<size_t>(headIt - rig.skeleton.begin());
+        const size_t skelSize = rig.skeleton.size();
+        const size_t firstObj = rig.firstObject;
+        const size_t firstJoint = rig.firstJoint;
+        const glm::mat4 headBind = glm::inverse(headIt->inverseBind);
+
+        scene.strandHair = StrandHairAttachment{};
+        auto player = std::make_unique<yard::Player>(scene, std::move(rig), scene.markers.at(0));
+        scene.update = [&](Frame frame) { player->update(frame); };
+
+        const float baseDt = 1.f / hz;
+        float seconds = 0.f;
+        bool hitchInjected = false;
+        bool hasSeed = false;
+        glm::mat4 prevTickHead{1.f}, currTickHead{1.f};
+        float prevTickSeconds = 0.f;
+        double walkMaxMm = 0.0, turnMaxMm = 0.0, turnMaxDeg = 0.0, hitchMaxMm = 0.0, hitchMaxDeg = 0.0;
+        uint32_t walkFrames = 0u, turnFrames = 0u, hitchFrames = 0u;
+        uint32_t zeroTickFrames = 0u, multiTickFrames = 0u, hitchTicks = 0u;
+
+        while (seconds < 2.80f) {
+            float dt = baseDt;
+            bool isHitch = false;
+            if (!hitchInjected && seconds >= 2.20f) {
+                dt = 0.50f;
+                hitchInjected = true;
+                isHitch = true;
+            }
+            const float tStart = seconds;
+            seconds += dt;
+
+            Input input{};
+            input.digital = true;
+            if (tStart < 1.40f) input.move = {0.f, 1.f};
+            else if (tStart < 1.80f) input.move = {1.f, 0.f};
+            else if (tStart < 2.20f) input.move = {-1.f, 0.f};
+            else input.move = {0.f, 1.f};
+
+            scene.advance(dt, seconds, input);
+            REQUIRE(scene.simSteps.active);
+            CHECK(scene.simSteps.displayAlpha >= 0.f);
+            CHECK(scene.simSteps.displayAlpha <= 1.f);
+
+            const size_t nTicks = scene.simSteps.ticks.size();
+            if (isHitch) hitchTicks = static_cast<uint32_t>(nTicks);
+            if (hasSeed) {
+                if (nTicks == 0u) ++zeroTickFrames;
+                if (nTicks >= 2u) ++multiTickFrames;
+            }
+
+            for (const auto& tick : scene.simSteps.ticks) {
+                REQUIRE(tick.skinJoints.size() == skelSize);
+                const glm::mat4 headM = tick.root * (tick.skinJoints[headLocal] * headBind);
+                if (!hasSeed) {
+                    prevTickHead = currTickHead = headM;
+                    prevTickSeconds = tick.seconds;
+                    hasSeed = true;
+                } else {
+                    CHECK(tick.seconds == doctest::Approx(prevTickSeconds + physicsStep).epsilon(1e-4f));
+                    prevTickHead = currTickHead;
+                    currTickHead = headM;
+                    prevTickSeconds = tick.seconds;
+                }
+            }
+            REQUIRE(hasSeed);
+
+            const glm::mat4 blendedHead = interpolateTransform(prevTickHead, currTickHead, scene.simSteps.displayAlpha);
+            const glm::mat4 bodyHead =
+                scene.objects[firstObj].transform * (scene.joints[firstJoint + headLocal] * headBind);
+            const double posErrMm =
+                static_cast<double>(glm::length(glm::vec3(blendedHead[3]) - glm::vec3(bodyHead[3]))) * 1000.0;
+            const double dotQ = std::clamp(
+                std::abs(static_cast<double>(glm::dot(rotationOf(blendedHead), rotationOf(bodyHead)))), 0.0, 1.0);
+            const double rotErrDeg = glm::degrees(2.0 * std::acos(dotQ));
+
+            if (tStart < 1.40f) {
+                walkMaxMm = std::max(walkMaxMm, posErrMm);
+                ++walkFrames;
+            } else if (tStart < 2.20f) {
+                turnMaxMm = std::max(turnMaxMm, posErrMm);
+                turnMaxDeg = std::max(turnMaxDeg, rotErrDeg);
+                ++turnFrames;
+            } else {
+                hitchMaxMm = std::max(hitchMaxMm, posErrMm);
+                hitchMaxDeg = std::max(hitchMaxDeg, rotErrDeg);
+                ++hitchFrames;
+            }
+        }
+
+        CAPTURE(hz);
+        CAPTURE(walkMaxMm);
+        CAPTURE(turnMaxMm);
+        CAPTURE(turnMaxDeg);
+        CAPTURE(hitchMaxMm);
+        CAPTURE(hitchMaxDeg);
+        CHECK(walkFrames > 10u);
+        CHECK(turnFrames > 10u);
+        CHECK(hitchFrames >= 2u);
+        CHECK(hitchTicks == 15u);
+        if (hz > 60.f) CHECK(zeroTickFrames > 0u);
+        if (hz < 60.f) CHECK(multiTickFrames > 0u);
+        CHECK(walkMaxMm < 0.5);
+        CHECK(turnMaxMm < 1.0);
+        CHECK(turnMaxDeg < 1.5);
+        CHECK(hitchMaxMm < 1.0);
+        CHECK(hitchMaxDeg < 1.5);
+    }
 }

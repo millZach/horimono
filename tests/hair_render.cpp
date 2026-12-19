@@ -311,7 +311,7 @@ TEST_CASE("hair_render: screen crop is 8x8 aligned, tighter at follow distance, 
     CHECK(cFollow.w > 0u);
     CHECK(cFollow.z * cFollow.w < cClose.z * cClose.w / 4u);
 
-    // Camera looking away -> empty crop.
+    // Camera looking away -> empty crop (behind camera).
     Camera camAway;
     camAway.eye = {0.0f, 1.63f, 4.00f};
     camAway.verticalFov = 48.0f;
@@ -319,6 +319,22 @@ TEST_CASE("hair_render: screen crop is 8x8 aligned, tighter at follow distance, 
     const auto cAway = computeHairScreenCrop(camAway.viewProjection(16.0f / 9.0f), head, lo, hi, 1920u, 1080u);
     CHECK(cAway.z == 0u);
     CHECK(cAway.w == 0u);
+
+    // Off each of the four screen edges (left, right, top, bottom) while still in front of the camera -> empty crop.
+    const glm::mat4 vpFollow = camFollow.viewProjection(16.0f / 9.0f);
+    const glm::mat4 headOffLeft = glm::translate(glm::mat4(1.0f), glm::vec3(-6.0f, 1.655f, 0.0f));
+    const glm::mat4 headOffRight = glm::translate(glm::mat4(1.0f), glm::vec3(6.0f, 1.655f, 0.0f));
+    const glm::mat4 headOffTop = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 5.5f, 0.0f));
+    const glm::mat4 headOffBottom = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -2.5f, 0.0f));
+
+    const auto cLeft = computeHairScreenCrop(vpFollow, headOffLeft, lo, hi, 1920u, 1080u);
+    const auto cRight = computeHairScreenCrop(vpFollow, headOffRight, lo, hi, 1920u, 1080u);
+    const auto cTop = computeHairScreenCrop(vpFollow, headOffTop, lo, hi, 1920u, 1080u);
+    const auto cBottom = computeHairScreenCrop(vpFollow, headOffBottom, lo, hi, 1920u, 1080u);
+    CHECK(cLeft == glm::uvec4(0u, 0u, 0u, 0u));
+    CHECK(cRight == glm::uvec4(0u, 0u, 0u, 0u));
+    CHECK(cTop == glm::uvec4(0u, 0u, 0u, 0u));
+    CHECK(cBottom == glm::uvec4(0u, 0u, 0u, 0u));
 }
 
 TEST_CASE("hair_render: DOM radius quantization steps cleanly with shrink hysteresis") {

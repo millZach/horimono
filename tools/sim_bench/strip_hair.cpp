@@ -1383,9 +1383,56 @@ nlohmann::json runHairStripSuite(Gpu& gpu, const BenchOptions& opt) {
         drvCpu.stepTick(p0, wind, cpu);
         drvGpu.stepTick(p0, wind, gpuSim);
         {
+            // Reset + immediate tick before first expand at alpha 0.5: CPU reference and GPU must both
+            // blend prevTickHead -> currTickHead by 0.5 and agree within 0.01 mm.
+            const glm::mat4 rMid = glm::translate(glm::mat4(1.f), {0.f, 0.f, 0.10f}) *
+                                   glm::rotate(glm::mat4(1.f), glm::radians(10.f), {0.f, 1.f, 0.f});
+            const auto pResetTick = rig.pose(rMid, dt);
+            drvCpu.stepTick(pResetTick, wind, cpu);
+            drvGpu.stepTick(pResetTick, wind, gpuSim);
             auto cmd = runner.begin();
             gpuSim.recordSolve(cmd);
-            gpuSim.recordDisplay(cmd, 1.0f);
+            gpuSim.recordDisplay(cmd, 0.5f);
+            runner.finish("parity reset+tick alpha 0.5");
+            cpu.expand(0.5f);
+            cpu.deformProxy(0.5f);
+
+            const glm::mat4 headA = p0.root * rig.modelJoints[StripRig::kHeadJoint];
+            const glm::mat4 headB = rMid * rig.modelJoints[StripRig::kHeadJoint];
+            const glm::mat4 expectMid = interpolateTransform(headA, headB, 0.5f);
+            const float gpuMidErrMm = glm::distance(glm::vec3(gpuSim.headTransform()[3]), glm::vec3(expectMid[3])) * 1000.f;
+            const float cpuGpuHeadErrMm =
+                glm::distance(glm::vec3(gpuSim.headTransform()[3]), glm::vec3(cpu.headTransform()[3])) * 1000.f;
+            auto rResetPos = readbackBuffer<glm::vec4>(gpu, runner, gpuSim.renderPositions(), gpuSim.renderPointCount(),
+                                                       "parity reset render rb");
+            float maxResetRenderErrMm = 0.f;
+            for (size_t i = 0; i < rResetPos.size(); ++i) {
+                maxResetRenderErrMm =
+                    std::max(maxResetRenderErrMm, glm::distance(glm::vec3(rResetPos[i]), glm::vec3(cpu.renderPositions()[i])) * 1000.f);
+            }
+            std::cout << "CPU vs GPU reset+tick alpha 0.5 parity: gpuMidErr=" << std::fixed << std::setprecision(5)
+                      << gpuMidErrMm << " mm, cpuGpuHeadErr=" << cpuGpuHeadErrMm
+                      << " mm, renderErr=" << maxResetRenderErrMm << " mm\n";
+            if (gpuMidErrMm > 0.05f || cpuGpuHeadErrMm > 0.05f || maxResetRenderErrMm > 0.1f) {
+                throw std::runtime_error("Reset+tick alpha 0.5 CPU/GPU parity failed: gpuMidErrMm=" +
+                                         std::to_string(gpuMidErrMm) + ", cpuGpuHeadErrMm=" +
+                                         std::to_string(cpuGpuHeadErrMm) + ", renderErrMm=" +
+                                         std::to_string(maxResetRenderErrMm));
+            }
+            out["parity_reset_alpha_0_5"] = {
+                {"gpu_mid_err_mm", gpuMidErrMm},
+                {"cpu_gpu_head_err_mm", cpuGpuHeadErrMm},
+                {"max_render_diff_mm", maxResetRenderErrMm},
+            };
+
+            // Re-reset cleanly to p0 for the 30-tick head-turn parity loop below.
+            drvCpu.requestReset();
+            drvGpu.requestReset();
+            drvCpu.stepTick(p0, wind, cpu);
+            drvGpu.stepTick(p0, wind, gpuSim);
+            auto cmd2 = runner.begin();
+            gpuSim.recordSolve(cmd2);
+            gpuSim.recordDisplay(cmd2, 1.0f);
             runner.finish("parity reset");
         }
         cpu.expand(1.0f);

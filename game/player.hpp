@@ -37,10 +37,12 @@ private:
     float distance = 3.45f, followHeight{};
     bool inspecting{};
     bool simSeeded{};
+    bool simClockInitialized{};
+    double simTime{};
 
     void enter(State state);
     void step(const tatara::Input& input);
-    tatara::SimulationTickPose tickPose(const Pose& pose) const;
+    tatara::SimulationTickPose tickPose(const Pose& pose, float tickSeconds) const;
     tatara::Motion stride(float target);
     void follow(glm::vec3 feet, glm::vec3 focus, float dt);
 };

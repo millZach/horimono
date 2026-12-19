@@ -89,6 +89,7 @@ private:
     VkExtent2D previousRenderSize{};
     glm::vec2 previousJitterPx{0};
     uint32_t frameNumber{};
+    uint32_t hairEmptyCropFrames_{};
     bool copying = false, windowed_ = false, graphHasHair_ = false, graphHasHairComposite_ = false;
     bool hasLastHairShadowBox_ = false;
     glm::vec3 lastHairShadowLo_{0}, lastHairShadowHi_{0};

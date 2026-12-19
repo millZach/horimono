@@ -185,6 +185,7 @@ void Renderer::attachHair(HairSimGpu* sim, glm::vec3 localBoundsMin, glm::vec3 l
         scene_.objects[hairFallbackObject_].hidden = false;
     }
     hairFallbackObject_ = fallbackObjectIndex < scene_.objects.size() ? fallbackObjectIndex : UINT32_MAX;
+    hairEmptyCropFrames_ = 0u;
     hair_ = std::make_unique<HairRenderer>(gpu_, programs, *sim, world.compressedBytes != 0,
                                            localBoundsMin, localBoundsMax);
     hair_->setConfig(pendingHairConfig_);
@@ -201,6 +202,7 @@ void Renderer::detachHair() {
     }
     hair_.reset();
     hairFallbackObject_ = UINT32_MAX;
+    hairEmptyCropFrames_ = 0u;
     graphHasHair_ = false;
     graphHasHairComposite_ = false;
     programs.buffer(Binding::hairParams, hairDummyParams);
@@ -1073,8 +1075,25 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
                                 format != displayFormat;
     const bool hairVisible = hair_ && hair_->config().visible;
     const float cropAspect = size.height > 0u ? static_cast<float>(size.width) / static_cast<float>(size.height) : 1.0f;
-    const bool hairComposite = hairVisible &&
-                               hair_->predictScreenCropActive(camera.viewProjection(cropAspect), size.width, size.height);
+    const bool hairCropActive = hairVisible &&
+                                hair_->predictScreenCropActive(camera.viewProjection(cropAspect), size.width, size.height);
+    // Turn the hair composite on at once when hair enters view, and wait HairRenderer::kCropIdleDelayFrames
+    // of empty crops before tearing it down so crossing a screen edge does not trigger repeated graph rebuilds.
+    bool hairComposite = false;
+    if (!hairVisible) {
+        hairEmptyCropFrames_ = 0u;
+        hairComposite = false;
+    } else if (hairCropActive) {
+        hairEmptyCropFrames_ = 0u;
+        hairComposite = true;
+    } else if (graph && graphHasHairComposite_) {
+        ++hairEmptyCropFrames_;
+        hairComposite = hairEmptyCropFrames_ < HairRenderer::kCropIdleDelayFrames;
+        if (!hairComposite) hairEmptyCropFrames_ = 0u;
+    } else {
+        hairEmptyCropFrames_ = 0u;
+        hairComposite = false;
+    }
     const bool hairToggled = graph && (graphHasHair_ != hairVisible);
     const bool hairCompositeToggled = graph && (graphHasHairComposite_ != hairComposite);
     if (hairToggled) acceleration.invalidateTop();

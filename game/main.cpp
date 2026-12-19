@@ -111,6 +111,8 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--capture and --selftest window are mutually exclusive");
     if (options.testWindow && options.testHairSync)
         throw std::runtime_error("--selftest window and --selftest hair-sync are mutually exclusive");
+    if (options.testHairSyncHz > 0.f && !options.testHairSync)
+        throw std::runtime_error("--sync-hz needs --selftest hair-sync");
     if (!options.testHairSync && options.capture.empty() &&
         (!options.timings.empty() || options.warmup || options.referenceShadowSamples || options.poisonFrame))
         throw std::runtime_error("--timings, --warmup, --reference-shadows and --poison-history need --capture");
@@ -124,12 +126,14 @@ int main(int argc, char** argv) try {
         for (float hz : {45.f, 90.f, 144.f}) {
             tatara::Options runOpt = options;
             runOpt.testHairSyncHz = hz;
+            runOpt.hairSyncPlan = yard::hairSyncPlan();
             runOpt.capture = (hz == 90.f) ? baseCapture : std::string{};
             auto world = yard::open(runOpt, art, scene, timeSet, lightAzimuthDeg, strandHair);
             tatara::run(runOpt, std::move(world));
         }
         return 0;
     }
+    if (options.testHairSync) options.hairSyncPlan = yard::hairSyncPlan();
     auto world = yard::open(options, art, scene, timeSet, lightAzimuthDeg, strandHair);
     tatara::run(options, std::move(world));
     return 0;

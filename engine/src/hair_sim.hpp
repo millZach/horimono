@@ -170,4 +170,14 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Advance a hair solver when no outer character clock (Scene::simSteps) drives the rig:
+// fixed captures run exactly one tick per frame (alpha = 1) for deterministic outputs;
+// live windows advance by dt through FixedStepDriver::advance so simulated time tracks wall time at any FPS.
+struct HairClockResult {
+    float displayAlpha = 1.f;
+    bool resetOccurred = false;
+};
+HairClockResult stepUnclockedHair(FixedStepDriver& driver, float dt, bool fixedCapture,
+                                  const SimPose& pose, const WindField& wind, SimSolver& solver);
 } // namespace tatara

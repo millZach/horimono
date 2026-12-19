@@ -142,4 +142,79 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
     }
     return scene;
 }
+
+tatara::HairSyncPlan hairSyncPlan() {
+    tatara::HairSyncPlan plan{};
+    plan.endSeconds = 7.75f;
+    plan.hitchAtSeconds = 2.95f;
+    plan.hitchDt = 0.50f;
+    // Measure from frame 0 through the walk, fast turns, 0.5 s hitch, far-limit excursion out and back,
+    // and a follow-up walk after returning to strands.
+    plan.walk = {0.0f, 1.95f};
+    plan.turn = {1.95f, 2.95f};
+    plan.hitch = {2.95f, 3.65f};
+    plan.distance = {3.65f, 7.20f};
+    plan.postReturnWalk = {7.20f, 7.75f};
+    plan.walkCaptureStart = 1.00f;
+    plan.walkCaptureEnd = 1.90f;
+    plan.turnCaptureStart = 1.98f;
+    plan.turnCaptureEnd = 2.92f;
+    plan.captureInterval = 0.10f;
+    plan.maxCapturesPerPhase = 8u;
+
+    struct ScriptState {
+        bool detached = false;
+        bool reattached = false;
+    };
+    auto state = std::make_shared<ScriptState>();
+    plan.inputAt = [state](float seconds, float dt, uint32_t) -> tatara::Input {
+        tatara::Input input{};
+        if (seconds < 3.65f) {
+            input.secondary = true;
+            if (seconds < 0.45f) {
+                input.look = {-2.2f * dt, 0.f};
+            } else if (seconds < 1.95f) {
+                input.move = {0.f, 1.f};
+                input.digital = true;
+            } else if (seconds < 2.30f) {
+                input.move = {1.f, 0.f};
+                input.digital = true;
+            } else if (seconds < 2.65f) {
+                input.move = {-1.f, 0.f};
+                input.digital = true;
+            } else if (seconds < 2.95f) {
+                input.move = {0.f, -1.f};
+                input.digital = true;
+            } else {
+                input.move = {0.f, 1.f};
+                input.digital = true;
+            }
+        } else if (seconds < 4.25f) {
+            // Release close-look so the camera smoothly returns to follow distance (~3.45 m, 48 deg FOV).
+            input.secondary = false;
+        } else if (seconds < 5.70f) {
+            // Detach free camera once and pull out past the 12.6 m effective far limit (~22 m) into cards.
+            if (!state->detached) {
+                input.toggleCamera = true;
+                state->detached = true;
+            }
+            input.move = {0.f, -1.f};
+            input.flyFast = true;
+        } else if (seconds < 7.15f) {
+            // Fly back inside the far limit (~3.4 m) so strands return cleanly.
+            input.move = {0.f, 1.f};
+            input.flyFast = true;
+        } else {
+            // Re-attach follow camera once and resume walking.
+            if (!state->reattached) {
+                input.toggleCamera = true;
+                state->reattached = true;
+            }
+            input.move = {0.f, 1.f};
+            input.digital = true;
+        }
+        return input;
+    };
+    return plan;
+}
 } // namespace yard

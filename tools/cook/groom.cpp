@@ -862,12 +862,13 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
                 "fallbackMeshIndex can name only one mesh so the solid cards would stay drawn under strands "
                 "(keep hair cards in one mesh, or rename non-card materials to m.hair-tie* / m.hair-brow* / m.hair-lash*)");
 
-        // L2: print one line whenever a separate fallback_part holds any non-m.hair- material.
+        // Print one line whenever a separate fallback_part holds any non-hair material
+        // (neither m.hair-* nor matching fallback_material_prefix).
         if (fallbackPart != assembledPart) {
             std::vector<std::string> nonHairMats;
             auto collectNonHair = [&](const std::vector<std::string>& mats) {
                 for (const auto& m : mats) {
-                    if (!m.starts_with("m.hair-") &&
+                    if (!m.starts_with("m.hair-") && !isHairCardMaterial(m, prefix) &&
                         std::ranges::find(nonHairMats, m) == nonHairMats.end()) {
                         nonHairMats.push_back(m);
                     }

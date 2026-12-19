@@ -7,6 +7,7 @@ namespace yard {
 std::function<tatara::Input(uint32_t)> readScript(const std::filesystem::path& path);
 tatara::Scene open(tatara::Options& options, std::filesystem::path art, std::string name, bool timeSet,
                    std::optional<float> lightAzimuthDeg = std::nullopt, bool strandHair = false);
+tatara::HairSyncPlan hairSyncPlan();
 tatara::Scene create(const std::string& camera);
 void lightYard(tatara::Scene& scene);
 } // namespace yard

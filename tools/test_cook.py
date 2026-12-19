@@ -1439,7 +1439,8 @@ class Cooker(unittest.TestCase):
         self.assertNotIn("check fallback_material_prefix", out3)
 
         # Layout 4: custom prefix (m.wig-) across two separate parts with fallback_part naming the first:
-        # m.wig-back sits outside fallbackMeshIndex and must still emit the notice with one-mesh/rename advice.
+        # m.wig-back sits outside fallbackMeshIndex and must still emit the notice with one-mesh/rename advice,
+        # and b-hair.glb's own custom-prefix hair-card material must NOT be called a non-hair material.
         self.set_figure_materials(hair_b, [("m.wig-front", "MASK")])
         self.set_figure_materials(hair_c, [("m.wig-back", "MASK")])
         self.write_minimal_groom(export, fallback_part="b-hair.glb", fallback_material_prefix="m.wig-")
@@ -1448,6 +1449,14 @@ class Cooker(unittest.TestCase):
         self.assertIn("c-hair.glb", out4)
         self.assertIn("put the cards in one mesh or rename the material out of the card names", out4)
         self.assertNotIn("check fallback_material_prefix", out4)
+        self.assertNotIn("holds non-hair material(s)", out4)
+
+        # A genuine non-hair material in a custom-prefix fallback_part still triggers the non-hair notice
+        # without misclassifying the custom-prefix hair-card material.
+        self.set_figure_materials(hair_b, [("m.wig-front", "MASK"), ("m.cloth-cord", "OPAQUE")])
+        out4_nonhair = self.cook()
+        self.assertIn("holds non-hair material(s) (m.cloth-cord)", out4_nonhair)
+        self.assertNotIn("(m.wig-front", out4_nonhair)
 
         # Clean cook with no unhidden cards prints no notice.
         hair_c.unlink()

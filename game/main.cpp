@@ -158,6 +158,9 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("--selftest window and --selftest hair-sync are mutually exclusive");
     if (testHairSyncHz > 0.f && !testHairSync)
         throw std::runtime_error("--sync-hz needs --selftest hair-sync");
+    if (testHairSync &&
+        (!options.timings.empty() || options.warmup || !options.scaleSwitches.empty() || !options.viewSwitches.empty()))
+        throw std::runtime_error("--timings, --warmup, --switch-scale and --switch-view are not supported with --selftest hair-sync");
     if (!headless && !testHairSync &&
         (!options.timings.empty() || options.warmup || options.referenceShadowSamples ||
          options.poisonFrame || options.poisonMargin != tatara::MarginPoison::none ||

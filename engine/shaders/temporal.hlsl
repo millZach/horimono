@@ -267,9 +267,11 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     if (hairComposite) {
         // Keep multi-frame stochastic strand coverage intact when still or slow;
         // tighten back to the 3x3 neighbourhood clamp during motion to avoid trails.
-        // The moving-shadow cut below still runs on this path; the 3x3 clamp is
-        // skipped when still and the newly-revealed depth test is always skipped
-        // here because stochastic hair alternates depth with the background.
+        // Because this branch does not exit early, the indirect-light age ramp
+        // below, the extra motion weight for polished pixels, and the moving-shadow
+        // cut all run on hairComposite; the 3x3 clamp is skipped when still and the
+        // newly-revealed depth test is always skipped here because stochastic hair
+        // alternates depth with the background.
         float clampAmt = smoothstep(0.05, 0.45, moving);
         prior = historyValid ? lerp(prior, clampedPrior, clampAmt) : current.rgb;
     } else

@@ -1,6 +1,6 @@
-# Render scale keeps one backing allocation (Draft)
+# Render scale keeps one backing allocation
 
-*Status: Draft — extends `docs/adr/0007-the-picture-has-its-own-resolution.md`; pending review with verification evidence.*
+*Status: Accepted 2026-12-18. Extends ADR 0007.*
 
 Decision record 0007 decouples internal render resolution from display resolution so automatic scaling can hold frame time under load. Until now, every render-scale step destroyed and rebuilt the `FrameGraph`, all transient render targets, all double-buffered temporal history images (`History`, `Indirect`, `Shadow history`, `Shadow guide`), and the timestamp query pool. On an RTX 4060, each reallocation stalls the CPU for `4.8–5.9 ms` (`8–10` times per run), pushing frame time spikes past `16.6 ms` and contributing directly to the two failing official night close-look runs (`18.343–18.501 ms` p99 at `1920×1080` and `18.489–18.594 ms` p99 at `2560×1600` against the `16.6 ms` limit).
 

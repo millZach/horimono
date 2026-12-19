@@ -93,6 +93,25 @@ def check_scale_mode_switch(exe, compare, out, env):
                 "--size", size_str, "--render-scale", "auto",
                 "--frames", str(frame_count), "--capture", ref_img, env=env, timeout=180)
             run(compare, ref_img, sw_img, "--mode-switch", env=env, timeout=60)
+    # Also exercise the half-resolution indirect-light history path under a
+    # moving camera and repeated backing-size switches above 1080p so a wrong
+    # previous-allocation size in indirect.hlsli fails the check clearly.
+    ind_sub = out / "mode-switch-indirect-1600p"
+    ind_sub.mkdir(exist_ok=True)
+    rapid_switches = []
+    for i in range(26):
+        rapid_switches += ["--switch-scale", f"{10 + i}:{'1.0' if i % 2 == 0 else 'auto'}"]
+    ind_sw = ind_sub / "sw-f36.png"
+    ind_ref = ind_sub / "ref-f36.png"
+    run(exe, "--scene", "playground", "--camera", "follow",
+        "--script", ROOT / "tests/scripts/wall.json", "--view", "indirect", "--validate",
+        "--size", "2560x1600", "--render-scale", "auto", *rapid_switches,
+        "--frames", "36", "--capture", ind_sw, env=env, timeout=180)
+    run(exe, "--scene", "playground", "--camera", "follow",
+        "--script", ROOT / "tests/scripts/wall.json", "--view", "indirect", "--validate",
+        "--size", "2560x1600", "--render-scale", "auto",
+        "--frames", "36", "--capture", ind_ref, env=env, timeout=180)
+    run(compare, ind_ref, ind_sw, "--mode-switch", env=env, timeout=60)
 
 
 def check_poison_margin(exe, out, env):

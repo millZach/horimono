@@ -1,6 +1,6 @@
 # Far local-light shadow reach cap (Draft)
 
-*Status: Draft — milestone 2 yard cost measure, not a general shadow rule.*
+*Status: Draft — milestone 2 yard cost measure, not a general shadow rule; waiting on the specialist's review of the reach value.*
 
 ## Context
 

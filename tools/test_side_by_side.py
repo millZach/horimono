@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -299,14 +300,15 @@ class SideBySideTests(unittest.TestCase):
         # 1. Missing private file leaves public behaviour unchanged (no extra flags).
         out_pub = self.root / "out-public-only"
         self.assertIsNone(sbs.resolve_private_views(art))
-        self.assertEqual(sbs.run_views(art, public_views, out_pub, exe, frames=4, use_pil=False), 0)
+        with unittest.mock.patch.object(sbs, "DEFAULT_VIEWS", public_views):
+            self.assertEqual(sbs.run_views(art, public_views, out_pub, exe, frames=4, use_pil=False), 0)
         pub_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(pub_calls, [
             {"camera": "cam-yard", "time": "7.5", "exposure": None, "pos": None, "yaw": None},
             {"camera": "cam-hero", "time": "15.5", "exposure": None, "pos": None, "yaw": None},
         ])
 
-        # 2. Private file at <art>/refs/reference_views.json merges by name with invented coordinates.
+        # 2. Private file at <art>/refs/reference_views.json auto-merges when --views is the default file.
         calls_log.unlink()
         private_file = art / "refs" / "reference_views.json"
         private_file.write_text(json.dumps([
@@ -314,12 +316,44 @@ class SideBySideTests(unittest.TestCase):
              "subject_position": [1.25, 0.5, -3.5], "subject_yaw_degrees": 45.0},
         ]), encoding="utf-8")
         out_priv = self.root / "out-with-private"
-        self.assertEqual(sbs.resolve_private_views(art), private_file)
-        self.assertEqual(sbs.run_views(art, public_views, out_priv, exe, frames=4, use_pil=False), 0)
+        with unittest.mock.patch.object(sbs, "DEFAULT_VIEWS", public_views):
+            self.assertEqual(sbs.run_views(art, public_views, out_priv, exe, frames=4, use_pil=False), 0)
         priv_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(priv_calls, [
             {"camera": "cam-yard", "time": "7.5", "exposure": None, "pos": None, "yaw": None},
             {"camera": "cam-hero", "time": "9.25", "exposure": "1.75", "pos": "1.25,0.5,-3.5", "yaw": "45.0"},
+        ])
+
+        # 2b. Custom --views file does NOT auto-pick <art>/refs/reference_views.json (even if it exists
+        # with different view names), while an explicit --private-views still merges into a custom --views file.
+        custom_views = self.root / "custom-views.json"
+        custom_views.write_text(json.dumps([
+            {"name": "v-custom", "scene": "fixture", "camera": "cam-custom", "hour": 14.0,
+             "size": [64, 48], "reference": "refs/wide.png", "crop": None},
+        ]), encoding="utf-8")
+        calls_log.unlink()
+        out_custom = self.root / "out-custom-no-auto"
+        with unittest.mock.patch.object(sbs, "DEFAULT_VIEWS", public_views):
+            self.assertEqual(sbs.run_views(art, custom_views, out_custom, exe, frames=4, use_pil=False), 0)
+        custom_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(custom_calls, [
+            {"camera": "cam-custom", "time": "14.0", "exposure": None, "pos": None, "yaw": None},
+        ])
+
+        custom_priv = self.root / "custom-private.json"
+        custom_priv.write_text(json.dumps([
+            {"name": "v-custom", "hour": 10.5, "exposure_stops": 1.25},
+        ]), encoding="utf-8")
+        calls_log.unlink()
+        out_custom_priv = self.root / "out-custom-explicit-priv"
+        with unittest.mock.patch.object(sbs, "DEFAULT_VIEWS", public_views):
+            self.assertEqual(
+                sbs.run_views(art, custom_views, out_custom_priv, exe, private_views=custom_priv, frames=4, use_pil=False),
+                0,
+            )
+        custom_priv_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(custom_priv_calls, [
+            {"camera": "cam-custom", "time": "10.5", "exposure": "1.25", "pos": None, "yaw": None},
         ])
 
         # 3a. Unknown key in a private entry is refused with a clear message.
@@ -341,6 +375,33 @@ class SideBySideTests(unittest.TestCase):
             sbs.load_views(public_views, bad_name)
         self.assertIn("v-missing", str(ctx.exception))
         self.assertIn("absent from public views", str(ctx.exception))
+
+    def test_private_views_refuses_null_hour(self):
+        public_views = self.root / "public-hour.json"
+        public_views.write_text(json.dumps([
+            {"name": "v-hero", "scene": "fixture", "camera": "cam-hero", "hour": 15.5,
+             "size": [48, 64], "reference": "refs/hero.png", "crop": None},
+        ]), encoding="utf-8")
+
+        # "hour": null in a private entry is refused clearly (cannot strip a view's hour).
+        null_hour = self.root / "private-null-hour.json"
+        null_hour.write_text(json.dumps([
+            {"name": "v-hero", "hour": None},
+        ]), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            sbs.load_views(public_views, null_hour)
+        self.assertIn("hour", str(ctx.exception))
+        self.assertIn("null", str(ctx.exception).lower())
+
+        # Optional override keys still clear cleanly when set to null.
+        clear_opt = self.root / "private-clear-opt.json"
+        clear_opt.write_text(json.dumps([
+            {"name": "v-hero", "exposure_stops": None},
+        ]), encoding="utf-8")
+        merged_opt = sbs.load_views(public_views, clear_opt)
+        hero = next(v for v in merged_opt if v["name"] == "v-hero")
+        self.assertEqual(hero["hour"], 15.5)
+        self.assertNotIn("exposure_stops", hero)
 
     def _run_light_sheet_suite(self, use_pil):
         # Verify --light-sheet on the public playground/figure camera with recorded CLI invocations.

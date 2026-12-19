@@ -229,6 +229,19 @@ def main():
     assert h1 == h2, f"Repeatability failed: {h1} != {h2}"
     print(f"PASS repeatability (sha256={h1[:16]}...)", flush=True)
 
+    # 6. Non-lit debug views hold exposure without metering the debug picture.
+    for view_name, hour in (("indirect", "12"), ("base", "22")):
+        dbg_png = out / f"debug-hold-{view_name}.png"
+        dbg_json = out / f"debug-hold-{view_name}.json"
+        run([exe, "--scene", "fixture", "--camera", "wide", "--time", hour, "--view", view_name,
+             "--eye-adapt", "--validate", "--size", "640x360", "--frames", "8",
+             "--capture", dbg_png, "--timings", dbg_json], timeout=180)
+        dbg_frames = json.loads(dbg_json.read_text())["frames"]
+        for idx, f in enumerate(dbg_frames):
+            assert abs(f["eye_adapted_stops"] - 0.9) < 1e-4, \
+                f"Debug view {view_name!r} drifted exposure at f{idx}: got {f['eye_adapted_stops']:.5f}, expected held 0.90000"
+        print(f"PASS debug view {view_name!r} holds exposure at 0.90000 across {len(dbg_frames)} frames", flush=True)
+
 
 if __name__ == "__main__":
     main()

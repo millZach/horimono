@@ -317,6 +317,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed, bool with
         graph->add("Eye histogram", {{"Camera", Access::buffer}, {"Resolved", Access::sample},
             {"Depth", Access::depthRead}, {"Eye histogram", Access::bufferWrite}},
             [this](auto cmd) {
+                if (settings.view != View::lit) return;
                 programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, eyeHistogramPass);
                 const uint32_t tile = 64u * eyeMeterStride;
                 vkCmdDispatch(cmd, (renderSize.width + tile - 1u) / tile,
@@ -663,8 +664,9 @@ void Renderer::parameters(const Camera& camera, float dt) {
         ? scene_.eyeAnchorLog2
         : eyeDefaultAnchorLog2(scene_.exposureStops);
     const float eyeDt = (dt > 0.f && std::isfinite(dt)) ? std::clamp(dt, 1e-5f, 0.25f) : (1.f / 60.f);
+    const bool eyeHold = settings.view != View::lit;
     data.eyeParams0 = {scene_.exposureStops, eyeAnchor, scene_.exposureRangeStops.x, scene_.exposureRangeStops.y};
-    data.eyeParams1 = {eyeAdaptActive() ? 1.f : 0.f, eyeDt, cameraCut_ ? 1.f : 0.f, 0.f};
+    data.eyeParams1 = {eyeAdaptActive() ? 1.f : 0.f, eyeDt, cameraCut_ ? 1.f : 0.f, eyeHold ? 1.f : 0.f};
     previousSettings = settings;
     previousEye = camera.eye;
     previousForward = forward;
@@ -1104,7 +1106,9 @@ void Renderer::poisonMargins(VkExtent2D prevRender,
             break;
         }
         case VK_FORMAT_D32_SFLOAT: {
-            const uint32_t p = isNan ? 0x7fc00000u : 0x3f800000u; // qNaN or near-plane depth 1.0f
+            // Vulkan requires buffer-to-depth copies to lie in [0, 1]. Use 1.0f
+            // (near-plane reverse-Z) in both modes: maximally unlike real scene depth.
+            const uint32_t p = 0x3f800000u;
             makeBuffer(&p, sizeof(p));
             break;
         }

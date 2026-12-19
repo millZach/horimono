@@ -27,7 +27,7 @@ struct Frame {
     float4 projInfo; // fy_px, fx_px, nearPlane, windTime
     uint4 clearBounds; // minX, minY, maxX, maxY (empty when minX >= maxX)
     float4 eyeParams0; // baseStops, anchorLog2, minOffsetStops, maxOffsetStops
-    float4 eyeParams1; // enabled (0/1), dtFixed, snapExposure (0/1), reserved
+    float4 eyeParams1; // enabled (0/1), dtFixed, snapExposure (0/1), holdExposure (0/1)
     WindField wind;
 };
 struct Vertex {

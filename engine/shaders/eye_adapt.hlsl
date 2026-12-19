@@ -60,6 +60,8 @@ void eyeAdaptCS(uint groupIndex : SV_GroupIndex) {
     eyeHistogram[groupIndex] = 0u;
 
     if (groupIndex != 0u) return;
+    // Hold the last lit exposure while any non-lit debug view is open.
+    if (frame.eyeParams1.w != 0.0) return;
 
     uint totalMass = 0u;
     for (uint i = 0u; i < eyeHistogramBins; ++i) totalMass += localHist[i];

@@ -584,6 +584,8 @@ def merge_private_views(views, private_path: Path, public_path: Path | None = No
                 continue
             val = entry[key]
             if val is None:
+                if key == "hour":
+                    raise ValueError(f"Expected number for 'hour' on view {name!r} in {private_path} (null is not allowed)")
                 merged.pop(key, None)
             elif key == "subject_position":
                 if (not isinstance(val, list) or len(val) != 3
@@ -598,11 +600,14 @@ def merge_private_views(views, private_path: Path, public_path: Path | None = No
     return [by_name[v["name"]] for v in views]
 
 
-def resolve_private_views(art: Path | None, private_views: Path | None = None) -> Path | None:
+def resolve_private_views(art: Path | None, private_views: Path | None = None,
+                          views_path: Path | None = None) -> Path | None:
     if private_views is not None:
         if not private_views.is_file():
             raise FileNotFoundError(f"Private views file not found: {private_views}")
         return private_views
+    if views_path is not None and views_path.resolve() != DEFAULT_VIEWS.resolve():
+        return None
     if art is not None:
         candidate = art / "refs" / "reference_views.json"
         if candidate.is_file():
@@ -644,7 +649,7 @@ def clear_stale_outputs(out_dir: Path):
 def run_views(art: Path, views_path: Path, out_dir: Path, exe: Path, *,
               private_views: Path | None = None,
               frames=64, validate=False, timeout=180, use_pil=None):
-    resolved_private = resolve_private_views(art, private_views)
+    resolved_private = resolve_private_views(art, private_views, views_path)
     views = load_views(views_path, resolved_private)
     if not art.is_dir():
         print(f"No art folder at {art}; skipping side-by-side capture.")

@@ -84,3 +84,32 @@ TEST_CASE("navigation marks fly-camera toggles as explicit camera cuts even at z
     CHECK(exitFly.cut);
     CHECK_FALSE(nav.advance(scene, steady, 1.f / 60.f, 4.f / 60.f, false, 12.f).cut);
 }
+
+TEST_CASE("navigation preserves a game-flagged camera cut when not flying") {
+    tatara::Scene scene;
+    scene.followCamera = true;
+    bool flagCut = false;
+    scene.camera = [&](float) {
+        tatara::Camera c{};
+        c.eye = {1.f, 2.f, 3.f};
+        c.cut = flagCut;
+        return c;
+    };
+    tatara::Navigation nav{scene.camera(0.f)};
+    tatara::Input steady{};
+    CHECK_FALSE(nav.advance(scene, steady, 1.f / 60.f, 0.f, false, 12.f).cut);
+
+    // Game flags a short teleport/cut while following: Navigation must keep cut=true.
+    flagCut = true;
+    CHECK(nav.advance(scene, steady, 1.f / 60.f, 1.f / 60.f, false, 12.f).cut);
+    flagCut = false;
+    CHECK_FALSE(nav.advance(scene, steady, 1.f / 60.f, 2.f / 60.f, false, 12.f).cut);
+
+    // Entering fly mode still reports a cut on toggle, then clears it while flying
+    // even if the underlying scene callback would have flagged one.
+    tatara::Input toggle{};
+    toggle.toggleCamera = true;
+    flagCut = true;
+    CHECK(nav.advance(scene, toggle, 1.f / 60.f, 3.f / 60.f, false, 12.f).cut);
+    CHECK_FALSE(nav.advance(scene, steady, 1.f / 60.f, 4.f / 60.f, false, 12.f).cut);
+}

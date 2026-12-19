@@ -115,7 +115,7 @@ Camera Navigation::advance(Scene& scene, Input input, float dt, float seconds, b
         Flight::fly(camera, input, dt);
         scene.wind.focus = camera.eye;
     } else camera = scene.camera(seconds);
-    camera.cut = toggled;
+    camera.cut = flying ? toggled : (camera.cut || toggled);
     return camera;
 }
 } // namespace tatara

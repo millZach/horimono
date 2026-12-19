@@ -7,6 +7,7 @@
 #include "wind_pool.hpp"
 #include <tatara/wind.h>
 #include <glm/gtc/matrix_transform.hpp>
+#include <limits>
 
 TEST_CASE("a camera turn fades light slots between two sets of visible sources") {
     tatara::Scene scene;
@@ -267,7 +268,7 @@ TEST_CASE("ShadowDirtyList coalesces ranges, sorts fast-first and prevents slow 
     CHECK(fastFull.boxes[1].maxPos.w <= 0.f);
 }
 
-TEST_CASE("WindPool handles slot enter, settle-before-release, budgets, easing, 14 m/s cap and long-jump snap") {
+TEST_CASE("WindPool handles slot enter, settle-before-release, easing, 14 m/s cap, NaN recovery and long-jump snap") {
     constexpr float dt = 1.f / 60.f;
     tatara::Scene scene;
     scene.wind = {glm::normalize(glm::vec3(1.f, 0.f, 0.f)), 0.75f, {0.f, 0.f, 0.f}, 35.6f, 29.f, 36.5f};
@@ -319,10 +320,34 @@ TEST_CASE("WindPool handles slot enter, settle-before-release, budgets, easing, 
     for (int f = 0; f < 180; ++f) pool.update(scene, {3.5f, 0.f, 0.f}, dt);
     CHECK(glm::distance(pool.focusCurrent, glm::vec3(3.5f, 0.f, 0.f)) < 0.02f);
 
-    // 4. Medium 8.0 m step (<= 10 m snap threshold) hits the 14 m/s speed cap through update(..., dt).
+    // 4. Medium 8.0 m step and exact 10.0 m threshold ease at the 14 m/s cap; 10.1 m snaps immediately.
     pool.focusCurrent = {0.f, 0.f, 0.f};
     pool.update(scene, {8.0f, 0.f, 0.f}, dt);
     CHECK(pool.focusCurrent.x == doctest::Approx(14.f * dt).epsilon(1e-4f));
+
+    pool.focusCurrent = {0.f, 0.f, 0.f};
+    pool.update(scene, {10.0f, 0.f, 0.f}, dt);
+    CHECK(pool.focusCurrent.x == doctest::Approx(14.f * dt).epsilon(1e-4f));
+
+    pool.focusCurrent = {0.f, 0.f, 0.f};
+    pool.update(scene, {10.1f, 0.f, 0.f}, dt);
+    CHECK(pool.focusCurrent == glm::vec3(10.1f, 0.f, 0.f));
+
+    // Explicit dt = 0 snaps intentionally even for a small step.
+    pool.focusCurrent = {0.f, 0.f, 0.f};
+    pool.update(scene, {3.5f, 0.f, 0.f}, 0.f); // intentional snap (dt = 0)
+    CHECK(pool.focusCurrent == glm::vec3(3.5f, 0.f, 0.f));
+
+    // A NaN target cannot poison focusCurrent permanently: the next valid target snaps focus back and restores sway.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    pool.update(scene, {qnan, 0.f, 0.f}, dt);
+    CHECK(pool.update(scene, {0.f, 0.f, 0.f}, dt));
+    CHECK(pool.focusCurrent == glm::vec3(0.f, 0.f, 0.f));
+    for (uint32_t i = 0; i < 3; ++i) {
+        REQUIRE(pool.candidates[i].slot >= 0);
+        CHECK(pool.slotActive[static_cast<size_t>(pool.candidates[i].slot)] == 1u);
+        CHECK(pool.placementsCpu[static_cast<size_t>(pool.candidates[i].slot)].anchorFade.w > 0.f);
+    }
 
     // 5. Fast flight (13 m/s as in Flight::fly / fly-forward.json) trails by ~5.2 m and never trips the 10 m snap.
     pool.focusCurrent = {0.f, 0.f, 0.f};
@@ -340,11 +365,11 @@ TEST_CASE("WindPool handles slot enter, settle-before-release, budgets, easing, 
 
     // 6. Long jump (> 10 m) snaps immediately on frame 1 (fails without snap): far trees bind at x=100,
     //    then jumping 100 m back to origin reclaims leaving slots so near trees sway on the very first frame.
-    pool.update(scene, {100.f, 0.f, 0.f}, dt); // snaps to 100 m; near trees settle, far trees reclaim slots
+    pool.update(scene, {100.f, 0.f, 0.f}, dt); // snaps to 100 m; slots are free after flight, so far trees bind immediately
     CHECK(pool.focusCurrent == glm::vec3(100.f, 0.f, 0.f));
     CHECK(pool.candidates[5].slot >= 0);
     CHECK(pool.candidates[6].slot >= 0);
-    // Run one more frame at 100 m so any third near slot finishes releasing.
+    // Run one more frame at 100 m (near trees remain unbound).
     pool.update(scene, {100.f, 0.f, 0.f}, dt);
     CHECK(pool.candidates[0].slot == -1);
     CHECK(pool.candidates[1].slot == -1);

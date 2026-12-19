@@ -84,7 +84,7 @@ struct WindPool {
         const glm::vec3 delta = target - focusCurrent;
         const float dist = glm::length(delta);
         if (dist <= 1e-5f) return focusCurrent;
-        if (dist > focusSnapDistance) {
+        if (!(dist <= focusSnapDistance)) {
             focusCurrent = target;
             return focusCurrent;
         }
@@ -106,9 +106,9 @@ struct WindPool {
     }
 
     // Updates slot assignments around focus without mutating scene.objects.
-    // Pass dt > 0 to ease the focus smoothly across sudden focus jumps (e.g. F2).
+    // Pass dt > 0 to ease the focus smoothly across sudden focus jumps (e.g. F2), or 0 to snap.
     // Returns true when placementsCpu changed and should be uploaded to the GPU.
-    bool update(const Scene& scene, glm::vec3 targetFocus, float dt = 0.f) {
+    bool update(const Scene& scene, glm::vec3 targetFocus, float dt) {
         if (slots.empty()) return false;
         const glm::vec3 focus = stepFocus(targetFocus, dt);
         std::fill(slotActive.begin(), slotActive.end(), 0u);
@@ -256,7 +256,7 @@ struct WindPool {
                 }
             }
             if (chosen < 0) {
-                // Focus snap/jump: reclaim a leaving/settling slot immediately so newly near trees sway at once.
+                // No free slot (long focus snap, or template full in ordinary flight): reclaim a leaving/settling slot immediately.
                 for (uint32_t s = tmpl.firstSlot; s < tmpl.firstSlot + tmpl.slotCount; ++s) {
                     const int32_t owner = slots[s].candidate;
                     if (owner >= 0 && desiredFade[static_cast<size_t>(owner)] <= 0.f) {

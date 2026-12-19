@@ -233,6 +233,10 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
         color += brdf(s, -direction, frame.sun.xyz) * frame.sunTint.rgb * (sun * frame.sun.w);
     }
     bool skinned = isHitCharacter(hit.instance);
+    bool hitGlobe = false;
+#ifdef TATARA_COOKED
+    hitGlobe = isEyeGlobeProfile(s.profile);
+#endif
 #else
 #ifdef TATARA_COOKED
     if (isHairProfile(s.profile)) {
@@ -253,13 +257,11 @@ float3 incoming(float3 p, float3 n, float3 direction, float3 v, float baseBias =
         color += brdf(s, -direction, frame.sun.xyz) * frame.sunTint.rgb * (sun * frame.sun.w);
     }
     bool skinned = false;
-#ifdef TATARA_COOKED
-    skinned = isCharacterHistory(objects[hit.instance]);
-#endif
-#endif
     bool hitGlobe = false;
 #ifdef TATARA_COOKED
+    skinned = isCharacterHistory(objects[hit.instance]);
     hitGlobe = isEyeGlobeProfile(s.profile);
+#endif
 #endif
     color += indirectDiffuse(s, previousLight(at + previousDelta, s.normal, skinned, hitGlobe).rgb, -direction);
     return color;

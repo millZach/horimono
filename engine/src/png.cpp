@@ -31,13 +31,18 @@ void Renderer::save(const std::string& path) {
     file.close();
     if (!file || !ok) throw std::runtime_error("Cannot write PNG: " + path);
 
-    const size_t badHdr = countNonFiniteHalf4(static_cast<const uint16_t*>(hdrPixels.read()),
-                                              size_t(hdrExtent.width) * hdrExtent.height);
+    const size_t badHdr = countNonFiniteHdr();
     const size_t badIndirect = countNonFiniteHalf4(static_cast<const uint16_t*>(indirectPixels.read()),
                                                    size_t(indirectExtent.width) * indirectExtent.height);
     std::cout << "Non-finite pixels: HDR " << badHdr << ", Indirect " << badIndirect << '\n';
     if (badHdr || badIndirect)
         throw std::runtime_error("Non-finite pixels in capture: HDR " + std::to_string(badHdr) +
                                  ", Indirect " + std::to_string(badIndirect));
+}
+
+size_t Renderer::countNonFiniteHdr() {
+    if (!hdrPixels.handle || hdrExtent.width == 0u || hdrExtent.height == 0u) return 0u;
+    return countNonFiniteHalf4(static_cast<const uint16_t*>(hdrPixels.read()),
+                               size_t(hdrExtent.width) * hdrExtent.height);
 }
 } // namespace tatara

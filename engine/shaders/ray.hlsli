@@ -28,7 +28,8 @@ static const uint HAIR_PROXY_INSTANCE_ID = 0x00ffffffu;
 static const float HAIR_DOM_TAU_SCALE = 1024.0;
 
 bool hairDomActive() {
-    return (hairParams.proxyCounts.w & 4u) != 0u && hairParams.counts.z > 0u;
+    return (frame.controls.y & Effect::shadows) != 0u &&
+           (hairParams.proxyCounts.w & 4u) != 0u && hairParams.counts.z > 0u;
 }
 
 bool inHairDomBox(float3 worldPos, out float2 uv, out float zP) {
@@ -277,8 +278,8 @@ Hit trace(RayDesc ray, uint flags) {
     // Opaque BLAS geometry commits in hardware. Only MASK triangles
     // become candidates, so transparent samples continue to the next hit.
     while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
 #ifdef TATARA_HAIR
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint inst = q.CandidateInstanceID();
             uint prim = q.CandidatePrimitiveIndex();
             float2 bary = q.CandidateTriangleBarycentrics();
@@ -286,11 +287,12 @@ Hit trace(RayDesc ray, uint flags) {
                          ? (hairProxyAlpha(prim, bary) >= 0.5)
                          : covered(inst, prim, bary);
             if (hitMask) q.CommitNonOpaqueTriangleHit();
-#else
-            if (covered(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
-                q.CommitNonOpaqueTriangleHit();
-#endif
         }
+#else
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            covered(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+            q.CommitNonOpaqueTriangleHit();
+#endif
     }
 #else
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;

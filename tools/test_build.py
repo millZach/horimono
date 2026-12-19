@@ -157,14 +157,25 @@ class BuildGoldenTests(unittest.TestCase):
 
     def test_unrelated_json_error_keeps_traceback(self):
         # Catching ValueError only around yard_golden_views must not hide tracebacks
-        # from unrelated JSON errors (such as a damaged vcpkg.json).
+        # from unrelated JSON errors (such as a damaged vcpkg.json). Guard subprocess.run
+        # so that if bootstrap ever skips Path.read_text('vcpkg.json'), the test fails
+        # immediately instead of launching git/cmake/ctest recursively.
         runner = (
-            "import pathlib, runpy, sys\n"
+            "import pathlib, runpy, subprocess, sys\n"
             "orig = pathlib.Path.read_text\n"
             "def fake_read(self, *a, **kw):\n"
             "    if self.name == 'vcpkg.json': return '{broken'\n"
             "    return orig(self, *a, **kw)\n"
             "pathlib.Path.read_text = fake_read\n"
+            "real_run = subprocess.run\n"
+            "blocked = {'git', 'git.exe', 'cmake', 'cmake.exe', 'ctest', 'ctest.exe',\n"
+            "           'bootstrap-vcpkg.sh', 'bootstrap-vcpkg.bat'}\n"
+            "def guarded(args, *a, **kw):\n"
+            "    prog = str(args[0]) if isinstance(args, (list, tuple)) else str(args)\n"
+            "    if pathlib.Path(prog).name.lower() in blocked:\n"
+            "        sys.exit(f'Refused to start {prog!r} past the damaged vcpkg.json')\n"
+            "    return real_run(args, *a, **kw)\n"
+            "subprocess.run = guarded\n"
             f"sys.argv = [{str(TOOLS / 'build.py')!r}]\n"
             f"runpy.run_path({str(TOOLS / 'build.py')!r}, run_name='__main__')\n"
         )

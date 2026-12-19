@@ -282,11 +282,14 @@ def main():
     f46 = rt_frames[46]
     assert abs(f46["eye_target_stops"] - held) > 0.4, \
         f"No-cut return needs target well separated from held (>0.4 stops): held={held:.4f}, tgt={f46['eye_target_stops']:.4f}"
-    tau46 = 0.25 if f46["eye_target_stops"] < held else 1.20
-    exp46 = f46["eye_target_stops"] + (held - f46["eye_target_stops"]) * math.exp(-(1.0 / 60.0) / tau46)
-    assert abs(f46["eye_adapted_stops"] - exp46) < 0.005, \
-        f"Return from debug without cut did not continue from held {held:.5f}: got {f46['eye_adapted_stops']:.5f}, exp {exp46:.5f} (tgt {f46['eye_target_stops']:.5f})"
-    print(f"PASS lit->debug->lit (no cut): held {held:.4f} across f6..f45, resumed smoothly at f46={f46['eye_adapted_stops']:.4f} (tgt {f46['eye_target_stops']:.4f})", flush=True)
+    prev = held
+    for idx in range(46, len(rt_frames)):
+        got, tgt = rt_frames[idx]["eye_adapted_stops"], rt_frames[idx]["eye_target_stops"]
+        exp = tgt + (prev - tgt) * math.exp(-(1.0 / 60.0) / (0.25 if tgt < prev else 1.20))
+        assert abs(got - exp) < 0.005, \
+            f"Return from debug without cut did not continue from held {held:.5f} at f{idx}: got {got:.5f}, exp {exp:.5f} (tgt {tgt:.5f})"
+        prev = got
+    print(f"PASS lit->debug->lit (no cut): held {held:.4f} across f6..f45, resumed smoothly across f46..f{len(rt_frames) - 1} (f46={f46['eye_adapted_stops']:.4f}, tgt {f46['eye_target_stops']:.4f})", flush=True)
 
     # 6c. Start in debug view at night, then switch to lit: the pending frame-0 snap
     #     must fire on the first lit frame instead of drifting slowly from base 0.9.

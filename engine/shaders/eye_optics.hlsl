@@ -284,7 +284,7 @@ EyeOut eyePS(EyeVaryings v) {
                                     dLdx, dLdy, mat.roughness, angR, ior, fGain);
         float3 unshadowed = frame.intensity[i].rgb * (cutoff * cutoff / (0.16 + r2) * spec);
         if (all(unshadowed < 0.0004)) continue;
-        float reach = dist - frame.intensity[i].w;
+        float reach = localLightShadowReach(dist, frame.intensity[i].w);
         float vis = 1.0;
         if ((frame.controls.y & Effect::shadows) && reach > 0.002)
             if (occluded(outerOrigin, L, reach)) vis = 0.0;

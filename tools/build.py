@@ -75,8 +75,18 @@ def check_scale_change(exe, compare, out, env):
 
 def yard_golden_views():
     views = json.loads((ROOT / "tools" / "reference_views.json").read_text(encoding="utf-8"))
-    entries = [(f"yard-{v['name']}", v["camera"], v["hour"], []) for v in views]
-    entries.append(("yard-night", "ref-yard", 22, ["--night"]))
+    entries = []
+    for v in views:
+        extra = []
+        if v.get("exposure_stops") is not None:
+            extra.extend(["--exposure-stops", str(float(v["exposure_stops"]))])
+        if v.get("subject_position") is not None:
+            sp = v["subject_position"]
+            extra.extend(["--subject-position", f"{float(sp[0])},{float(sp[1])},{float(sp[2])}"])
+        if v.get("subject_yaw_degrees") is not None:
+            extra.extend(["--subject-yaw", str(float(v["subject_yaw_degrees"]))])
+        entries.append((f"yard-{v['name']}", v["camera"], v["hour"], extra, []))
+    entries.append(("yard-night", "ref-yard", 22, [], ["--night"]))
     return entries
 
 
@@ -106,9 +116,9 @@ def write_yard_goldens(build, art: Path, env):
     views = yard_golden_views()
     failed = []
     try:
-        for name, cam, hour, flags in views:
+        for name, cam, hour, extra, flags in views:
             target = stage / f"{name}.png"
-            cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
+            cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour), *extra,
                    "--validate", "--size", "960x540", "--frames", "64", "--capture", target]
             print("+", *cmd, flush=True)
             cap = subprocess.run(cmd, cwd=ROOT, env=env, timeout=180)
@@ -171,14 +181,14 @@ def check_yard_goldens(build, art: Path, env, explicit_art: bool):
     out = build / "frames" / "yard"
     out.mkdir(parents=True, exist_ok=True)
     failed = []
-    for name, cam, hour, flags in yard_golden_views():
+    for name, cam, hour, extra, flags in yard_golden_views():
         golden = goldens / f"{name}.png"
         if not golden.is_file():
             print(f"FAIL {name}: missing golden {golden}", flush=True)
             failed.append(name)
             continue
         actual = out / f"{name}.png"
-        cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
+        cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour), *extra,
                "--validate", "--size", "960x540", "--frames", "64", "--capture", actual]
         print("+", *cmd, flush=True)
         cap = subprocess.run(cmd, cwd=ROOT, env=env, timeout=180)

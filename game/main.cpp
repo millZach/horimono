@@ -22,7 +22,8 @@ int main(int argc, char** argv) try {
     tatara::Options options{"Horimono"};
     std::filesystem::path art, script;
     std::string scene;
-    std::optional<float> lightAzimuthDeg;
+    std::optional<float> lightAzimuthDeg, subjectYawDeg;
+    std::optional<glm::vec3> subjectPosition;
     bool requestedScale = false, timeSet = false, framesSet = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
@@ -32,10 +33,11 @@ int main(int argc, char** argv) try {
         };
         if (arg == "--help") {
             std::cout << "Horimono [--validate] [--selftest window] [--dump-graph FILE]\n"
-                      << "  [--capture PNG --size WIDTHxHEIGHT --timings JSON --warmup N] [--script FILE --frames N]\n"
+                      << "  [--capture PNG | --capture-sequence DIR] [--size WIDTHxHEIGHT --timings JSON --warmup N] [--script FILE --frames N]\n"
                       << "  [--reference-shadows N --reference-seed S]\n"
                       << "  [--render-scale auto|0.5..1] [--frame-budget MS] [--eye-adapt] [--exposure-stops STOPS]\n"
-                      << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME] [--light-azimuth DEG]\n"
+                      << "  [--art FOLDER] [--scene NAME] [--time HOURS] [--camera NAME]\n"
+                      << "  [--light-azimuth DEG] [--subject-position X,Y,Z] [--subject-yaw DEG]\n"
                       << "  --scene yard: follow or authored camera (ref-yard, ref-face, ref-front, ref-side, ref-back).\n"
                       << "  --scene playground: follow|stride|side. --scene fixture: wide|cutout.\n"
                       << "  --scene test: wide|spheres|gate|basin|blade|drum|path\n"
@@ -61,6 +63,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--scene") scene = value();
         else if (arg == "--dump-graph") options.dumpGraph = value();
         else if (arg == "--capture") options.capture = value();
+        else if (arg == "--capture-sequence") options.captureSequence = value();
         else if (arg == "--script") script = value();
         else if (arg == "--timings") options.timings = value();
         else if (arg == "--camera") options.camera = value();
@@ -79,6 +82,18 @@ int main(int argc, char** argv) try {
             timeSet = true;
         } else if (arg == "--light-azimuth") {
             lightAzimuthDeg = number(value(), -180.f, 180.f);
+        } else if (arg == "--subject-position") {
+            auto text = value();
+            auto c1 = text.find(',');
+            auto c2 = c1 == text.npos ? text.npos : text.find(',', c1 + 1);
+            if (c1 == text.npos || c2 == text.npos || text.find(',', c2 + 1) != text.npos)
+                throw std::runtime_error("Expected --subject-position X,Y,Z");
+            subjectPosition = glm::vec3(
+                number(text.substr(0, c1), -100000.f, 100000.f),
+                number(text.substr(c1 + 1, c2 - c1 - 1), -100000.f, 100000.f),
+                number(text.substr(c2 + 1), -100000.f, 100000.f));
+        } else if (arg == "--subject-yaw") {
+            subjectYawDeg = number(value(), -360.f, 360.f);
         } else if (arg == "--frames") {
             options.frames = number(value(), 1u, 1'000'000u);
             framesSet = true;
@@ -107,16 +122,17 @@ int main(int argc, char** argv) try {
         } else if (arg == "--selftest" && value() == "window") options.testWindow = true;
         else throw std::runtime_error("Unknown argument: " + std::string(arg));
     }
-    if (!options.capture.empty() && options.testWindow)
-        throw std::runtime_error("--capture and --selftest window are mutually exclusive");
-    if (options.capture.empty() && (!options.timings.empty() || options.warmup || options.referenceShadowSamples || options.poisonFrame))
-        throw std::runtime_error("--timings, --warmup, --reference-shadows and --poison-history need --capture");
+    const bool headless = !options.capture.empty() || !options.captureSequence.empty();
+    if (headless && options.testWindow)
+        throw std::runtime_error("--capture/--capture-sequence and --selftest window are mutually exclusive");
+    if (!headless && (!options.timings.empty() || options.warmup || options.referenceShadowSamples || options.poisonFrame))
+        throw std::runtime_error("--timings, --warmup, --reference-shadows and --poison-history need --capture or --capture-sequence");
     if (options.referenceShadowSeed && !options.referenceShadowSamples)
         throw std::runtime_error("--reference-seed needs --reference-shadows");
     if (!script.empty()) options.script = yard::readScript(script);
-    if (options.capture.empty() && framesSet) options.maxWindowFrames = options.frames;
-    if (!options.capture.empty() && !requestedScale) options.renderScale.automatic = false;
-    auto world = yard::open(options, art, scene, timeSet, lightAzimuthDeg);
+    if (!headless && framesSet) options.maxWindowFrames = options.frames;
+    if (headless && !requestedScale) options.renderScale.automatic = false;
+    auto world = yard::open(options, art, scene, timeSet, lightAzimuthDeg, subjectPosition, subjectYawDeg);
     tatara::run(options, std::move(world));
     return 0;
 } catch (const std::exception& e) {

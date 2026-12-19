@@ -37,7 +37,7 @@ struct Options {
     std::string title;
     bool validate = false;
     bool testWindow = false;
-    std::string dumpGraph{}, capture{}, timings{}, camera{};
+    std::string dumpGraph{}, capture{}, captureSequence{}, timings{}, camera{};
     uint32_t width = 1920, height = 1080, frames = 64, maxWindowFrames = 0, warmup = 0, poisonFrame = 0;
     MarginPoison poisonMargin = MarginPoison::none;
     bool eyeAdapt = false;

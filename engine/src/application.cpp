@@ -3,6 +3,7 @@
 #include "flight.hpp"
 #include <SDL3/SDL.h>
 #include <chrono>
+#include <cstdio>
 #include <iostream>
 #include <memory>
 
@@ -104,6 +105,8 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
     Navigation navigation{scene.camera(0)};
     std::vector<FrameTime> samples;
     if (!options.timings.empty()) samples.reserve(options.frames);
+    const bool saveSequence = !options.captureSequence.empty();
+    if (saveSequence) std::filesystem::create_directories(options.captureSequence);
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     for (uint32_t i = 0; i < options.warmup + options.frames; ++i) {
@@ -113,8 +116,15 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
             renderer.settings.hours = std::fmod(renderer.settings.hours + input.timeChange + 24.f, 24.f);
         auto camera = navigation.advance(scene, input, 1.f / 60, seconds, false, renderer.settings.hours);
         const auto prepared = Clock::now();
-        renderer.draw(camera, nullptr, i + 1 == options.warmup + options.frames);
+        const bool isLast = i + 1 == options.warmup + options.frames;
+        const bool wantReadback = (saveSequence && i >= options.warmup) || (!options.capture.empty() && isLast);
+        renderer.draw(camera, nullptr, wantReadback);
         validation.check();
+        if (saveSequence && i >= options.warmup) {
+            char name[32];
+            std::snprintf(name, sizeof(name), "f-%04u.png", i - options.warmup + 1);
+            renderer.save((std::filesystem::path(options.captureSequence) / name).string(), !isLast);
+        }
         if (!options.timings.empty() && i >= options.warmup) {
             samples.push_back(renderer.timing);
             samples.back().cpuMs += std::chrono::duration<double, std::milli>(prepared - start).count();
@@ -127,7 +137,7 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
         auto finalPos = scene.subjectPosition ? std::optional(scene.subjectPosition()) : std::nullopt;
         saveTimings(options, gpu, samples, finalPos);
     }
-    renderer.save(options.capture);
+    if (!options.capture.empty()) renderer.save(options.capture);
     if (renderer.timing.eyeAdapt) {
         std::cout << "Eye adapt: mean_log2=" << renderer.timing.eyeMeanLog2
                   << " target_stops=" << renderer.timing.eyeTargetStops
@@ -135,7 +145,7 @@ void capture(const Options& options, Scene& scene, Validation& validation) {
                   << " (base=" << scene.exposureStops << ")\n";
     }
     std::cout << "Captured " << options.frames << " frames at " << options.width << 'x' << options.height
-              << " -> " << options.capture << '\n';
+              << " -> " << (saveSequence ? options.captureSequence : options.capture) << '\n';
 }
 
 void desktop(const Options& options, Scene& scene, Validation& validation) {
@@ -231,7 +241,7 @@ void run(const Options& options, Scene scene) {
     struct Shutdown {
         ~Shutdown() { SDL_Quit(); }
     } shutdown;
-    if (options.capture.empty()) desktop(options, scene, validation);
+    if (options.capture.empty() && options.captureSequence.empty()) desktop(options, scene, validation);
     else capture(options, scene, validation);
     validation.check();
     if (options.testWindow) std::cout << "Window self-test passed" << std::endl;

@@ -11,7 +11,7 @@ public:
     Renderer(Gpu& gpu, Scene& scene, const Options& options);
     void draw(const Camera& camera, Swapchain* target, bool readPixels, float dt = 1.f / 60);
     Overlay& overlay() { return *inspector; }
-    void save(const std::string& path);
+    void save(const std::string& path, bool quiet = false);
 
     Settings settings;
     FrameTime timing;

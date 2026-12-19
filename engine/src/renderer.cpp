@@ -645,9 +645,10 @@ void Renderer::parameters(const Camera& camera, float dt) {
     const float eyeJump = frameNumber ? glm::length(camera.eye - previousEye) : 0.f;
     const float cosTurn = frameNumber ? glm::clamp(glm::dot(forward, previousForward), -1.f, 1.f) : 1.f;
     // Shared camera-cut signal (ADR 0022): first frame, settings/time jump,
-    // displacement > 5 m in one frame, or view turn > 60 deg in one frame.
+    // displacement > 5 m in one frame, or view turn > 120 deg in one frame
+    // (preserving reprojected history across ordinary fast orbit swings).
     const bool settingsValid = frameNumber && previousSettings == settings && std::min(delta, 24 - delta) < .125f;
-    cameraCut_ = !settingsValid || eyeJump > 5.f || cosTurn < 0.5f;
+    cameraCut_ = !settingsValid || eyeJump > 5.f || cosTurn < -0.5f;
     const bool valid = !cameraCut_;
     data.controls = {frameNumber, effects, static_cast<uint32_t>(settings.view), valid ? 1u : 0u};
     data.jitter.z = delta > 0 ? .32f : 0.f;

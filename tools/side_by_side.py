@@ -622,6 +622,13 @@ def run_views(art: Path, views_path: Path, out_dir: Path, exe: Path, *,
         ]
         if hour is not None:
             cmd.extend(["--time", str(float(hour))])
+        if v.get("exposure_stops") is not None:
+            cmd.extend(["--exposure-stops", str(float(v["exposure_stops"]))])
+        if v.get("subject_position") is not None:
+            sp = v["subject_position"]
+            cmd.extend(["--subject-position", f"{float(sp[0])},{float(sp[1])},{float(sp[2])}"])
+        if v.get("subject_yaw_degrees") is not None:
+            cmd.extend(["--subject-yaw", str(float(v["subject_yaw_degrees"]))])
         if validate:
             cmd.append("--validate")
         print("+", *cmd, flush=True)

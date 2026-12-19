@@ -246,6 +246,13 @@ class SideBySideTests(unittest.TestCase):
         views = sbs.load_views(sbs.DEFAULT_VIEWS)
         self.assertEqual([v["name"] for v in views],
                          ["ref-yard", "ref-face", "ref-front", "ref-side", "ref-back"])
+        self.assertIsNone(views[0].get("exposure_stops"))
+        expected_yaws = {"ref-face": 0.0, "ref-front": 0.0, "ref-side": -90.0, "ref-back": 180.0}
+        for v in views[1:]:
+            self.assertEqual(v["hour"], 7.5)
+            self.assertEqual(v["exposure_stops"], 2.4)
+            self.assertEqual(v["subject_position"], [13.5, 0.7, -20.15])
+            self.assertEqual(v["subject_yaw_degrees"], expected_yaws[v["name"]])
 
     def _run_light_sheet_suite(self, use_pil):
         # Verify --light-sheet on the public playground/figure camera with recorded CLI invocations.

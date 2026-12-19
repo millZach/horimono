@@ -139,13 +139,13 @@ float3 directResponse(Surface s, float3 v, float3 l) {
     return brdf(s, v, l);
 }
 
-// Milestone 2 yard cost measure (ADR 0024): a local emitter farther than
+// Scene cost measure (ADR 0024): a local emitter farther than
 // farLocalLightDistance (1000 m) is shadowed only by casters within
-// farLocalLightShadowReach (500 m) of the shaded point. This keeps local yard,
-// roof, wall, tree and near-hill shadows intact while avoiding long shadow-ray
-// traversal through distant valley and mountain geometry; the trade-off is that
-// terrain farther than 500 m from a shaded point can no longer hide a distant
-// emitter from it.
+// farLocalLightShadowReach (500 m) of the shaded point. This keeps local
+// structures, walls, foliage and near-hill shadows intact while avoiding long
+// shadow-ray traversal through distant valley and mountain geometry; the
+// trade-off is that terrain farther than 500 m from a shaded point can no
+// longer hide a distant emitter from it.
 static const float farLocalLightDistance = 1000.0;
 static const float farLocalLightShadowReach = 500.0;
 

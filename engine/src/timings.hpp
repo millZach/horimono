@@ -9,6 +9,8 @@ struct FrameTime {
     double frameMs{}, cpuMs{}, gpuMs{};
     VkExtent2D renderSize{};
     std::vector<PassTime> passes;
+    bool eyeAdapt{};
+    float eyeMeanLog2{}, eyeTargetStops{}, eyeAdaptedStops{};
 };
 
 void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTime> samples,

@@ -10,8 +10,7 @@ float3 accumulate(int2 cell, int2 pixel, float3 value, bool eyeGlobe, out uint a
     if (frame.controls.w == 0 || (frame.controls.y & Effect::filter) == 0) return value;
     float3 motion = motionMap[pixel].xyz;
     if (!all(isfinite(motion))) return value;
-    uint2 dimensions;
-    previousIndirect.GetDimensions(dimensions.x, dimensions.y);
+    uint2 dimensions = (uint2(frame.prevSize.xy) + 1u) / 2u;
     float2 uv = (cell + .5) / ceil(frame.size.xy * .5) + motion.xy;
     // A small rotating sub-texel offset widens the temporal footprint.
     // Its zero-mean cycle shares samples on flat surfaces, never across depth steps.

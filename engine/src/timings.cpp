@@ -39,10 +39,16 @@ void saveTimings(const Options& options, const Gpu& gpu, std::span<const FrameTi
     };
     if (finalPosition)
         output["final_position"] = {finalPosition->x, finalPosition->y, finalPosition->z};
+    if (!samples.empty() && samples.front().eyeAdapt) output["eye_adapt"] = true;
     auto& frames = output["frames"];
     for (const auto& time : samples) {
         json row{{"frame_ms", time.frameMs}, {"cpu_ms", time.cpuMs}, {"gpu_ms", time.gpuMs},
                  {"render_width", time.renderSize.width}, {"render_height", time.renderSize.height}};
+        if (time.eyeAdapt) {
+            row["eye_mean_log2"] = time.eyeMeanLog2;
+            row["eye_target_stops"] = time.eyeTargetStops;
+            row["eye_adapted_stops"] = time.eyeAdaptedStops;
+        }
         for (const auto& pass : time.passes) {
             row["gpu_pass_ms"][pass.name] = pass.gpuMs;
             row["cpu_pass_ms"][pass.name] = pass.cpuMs;

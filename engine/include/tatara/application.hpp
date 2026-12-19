@@ -3,6 +3,7 @@
 #include <tatara/scene.hpp>
 #include <array>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -30,15 +31,28 @@ struct RenderScale {
     float budgetMs = 13.3f;
 };
 
+struct ScaleSwitch {
+    uint32_t frame{};
+    bool automatic = true;
+    float fixed = 1.f;
+};
+
+enum class MarginPoison : uint8_t { none = 0, nan = 1, magenta = 2 };
+
 struct Options {
     std::string title;
     bool validate = false;
     bool testWindow = false;
-    std::string dumpGraph{}, capture{}, timings{}, camera{};
+    std::string dumpGraph{}, capture{}, captureSequence{}, timings{}, camera{};
     uint32_t width = 1920, height = 1080, frames = 64, maxWindowFrames = 0, warmup = 0, poisonFrame = 0;
+    float stepHz = 60.f;
+    MarginPoison poisonMargin = MarginPoison::none;
+    bool eyeAdapt = false;
+    std::optional<float> exposureStops{};
     uint32_t referenceShadowSamples = 0, referenceShadowSeed = 0;
     Settings settings{};
     RenderScale renderScale{};
+    std::vector<ScaleSwitch> scaleSwitches{};
     std::function<Input(uint32_t)> script{};
 };
 std::filesystem::path executableDirectory();

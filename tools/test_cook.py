@@ -95,6 +95,34 @@ class Cooker(unittest.TestCase):
         self.update("scene", exposure_stops=-.25, sun=sun, air=air)
         self.assertIn("Built 0 meshes, 0 textures", self.cook())
         self.assertNotEqual(old, scene.read_bytes())
+        # Optional eye-adaptation scene fields validate cleanly without rebuilding meshes/textures.
+        before_eye = scene.read_bytes()
+        self.update("scene", exposure_stops=-.25, sun=sun, air=air,
+                    eye_adaptation=True, eye_anchor_log2=-3.5, exposure_range_stops=[-1.0, 2.5])
+        self.assertIn("Built 0 meshes, 0 textures", self.cook())
+        self.assertNotEqual(before_eye, scene.read_bytes())
+        self.update("scene", exposure_stops=-.25, sun=sun, air=air, eye_adaptation="yes")
+        self.cook("eye_adaptation")
+        for bad_anchor in ("bad", 500.0, -500.0):
+            self.update("scene", exposure_stops=-.25, sun=sun, air=air, eye_adaptation=False,
+                        eye_anchor_log2=bad_anchor)
+            self.cook("eye_anchor_log2")
+        for bad_range in ([1.0], [2.0, 1.0], ["a", 1.0], [500.0, 500.0], [-500.0, -500.0], [-1.0, 200.0]):
+            self.update("scene", exposure_stops=-.25, sun=sun, air=air, eye_adaptation=False,
+                        eye_anchor_log2=-3.0, exposure_range_stops=bad_range)
+            self.cook("exposure_range_stops")
+        self.update("scene", exposure_stops=126.0, sun=sun, air=air, eye_adaptation=False,
+                    eye_anchor_log2=-3.0, exposure_range_stops=[-1.0, 4.0])
+        self.cook("exposure_range_stops")
+        # Raw NaN in JSON is rejected instead of producing an invalid cooked file.
+        scene_json = self.source / "fixture.scene.json"
+        raw_doc = json.loads(scene_json.read_text())
+        raw_doc.update(exposure_stops=-.25, sun=sun, air=air, eye_adaptation=False,
+                       eye_anchor_log2=-3.0, exposure_range_stops=[-1.5, 4.0])
+        valid_text = json.dumps(raw_doc)
+        scene_json.write_text(valid_text.replace("[-1.5, 4.0]", "[NaN, 4.0]", 1))
+        self.cook("fixture.scene.json")
+        scene_json.write_text(valid_text)
         for field, value in (("color", [1, -1, 1]), ("strength", -1), ("angle_degrees", 180)):
             self.update("scene", sun={**sun, field: value})
             self.cook(field)
@@ -263,7 +291,7 @@ class Cooker(unittest.TestCase):
                 return v
             magic, ver = take("<2I")
             self.assertEqual(magic, 0x48534D54)
-            self.assertEqual(ver, 8)
+            self.assertEqual(ver, 9)
             tex_n = take("<I")[0]
             texs = [take("<2Q2I") for _ in range(tex_n)]
             mat_n = take("<I")[0]
@@ -295,7 +323,7 @@ class Cooker(unittest.TestCase):
         self.assertTrue(hair_flags & 16)       # MaterialFlag::stochasticAlpha
         hair_albedo_key = hair_mesh[0][struct.unpack_from("<I", hair_mesh[1][0], 32)[0]][:2]
 
-        # Rename same card to m.hair-brow -> deterministic maskCoverage key, different from hairCoverage!
+        # Rename same card to m.hair-brow -> deterministic hairShort with hairCoverage (never maskCoverage inflation).
         change_glb(self.card, lambda doc, _: doc["materials"][0].update(name="m.hair-brow"))
         self.cook()
         meshes2 = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
@@ -304,7 +332,15 @@ class Cooker(unittest.TestCase):
         self.assertEqual(brow_flags & 15, 7)   # SurfaceKind::hairShort
         self.assertFalse(brow_flags & 16)      # deterministic alpha (no stochasticAlpha)
         brow_albedo_key = brow_mesh[0][struct.unpack_from("<I", brow_mesh[1][0], 32)[0]][:2]
-        self.assertNotEqual(hair_albedo_key, brow_albedo_key)
+        self.assertEqual(hair_albedo_key, brow_albedo_key)
+
+        # Rename same card to ordinary foliage MASK -> maskCoverage key, distinct from hairCoverage.
+        change_glb(self.card, lambda doc, _: doc["materials"][0].update(name="m.foliage-leaf"))
+        self.cook()
+        meshes_fol = {p.name: read_mesh(p) for p in self.out.glob("*.mesh")}
+        fol_mesh = next(v for v in meshes_fol.values() if "m.foliage-leaf" in v[2])
+        fol_albedo_key = fol_mesh[0][struct.unpack_from("<I", fol_mesh[1][0], 32)[0]][:2]
+        self.assertNotEqual(hair_albedo_key, fol_albedo_key)
 
         # 2. Clear cornea routes its triangles to clear mesh while keeping beacon's opaque m.lens (12 tris) in solid.
         change_glb(beacon, lambda doc, _: doc["materials"][0].update(name="m.eye-cornea"))
@@ -499,6 +535,7 @@ class Cooker(unittest.TestCase):
                     "pose": "portrait",
                     "hour": 10.5,
                     "light_azimuth_degrees": 38.0,
+                    "exposure_stops": 1.9,
                 },
                 {
                     "name": "ref-front",
@@ -521,6 +558,7 @@ class Cooker(unittest.TestCase):
             ({**valid, "cameras": [valid["cameras"][0], valid["cameras"][0]]}, "Duplicate camera"),
             ({**valid, "cameras": [{**valid["cameras"][0], "vertical_fov_degrees": 0.0}]}, "field of view"),
             ({**valid, "cameras": [{**valid["cameras"][0], "hour": 25.0}]}, "hour"),
+            ({**valid, "cameras": [{**valid["cameras"][0], "exposure_stops": "bright"}]}, "exposure_stops"),
         ):
             cam_path.write_text(json.dumps(bad_doc))
             self.cook("figure.cameras.json", needle)

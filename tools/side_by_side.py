@@ -1,4 +1,4 @@
-# Usage: python tools/side_by_side.py [--art <art>] [--views <file>] [--out <folder>] [--exe <horimono>] [--frames 64] [--validate]
+# Usage: python tools/side_by_side.py [--art <art>] [--views <file>] [--private-views <file>] [--out <folder>] [--exe <horimono>] [--frames 64] [--validate]
 #        python tools/side_by_side.py --art <art> --light-sheet <camera> --azimuths 62 --hours 17.02,16.57,16.10 [--out <folder>]
 """Capture reference views beside their paintings, or sweep sun hours and azimuths onto a light comparison sheet."""
 import argparse
@@ -551,7 +551,66 @@ def make_sheet(pairs, row_height=540, margin=16, use_pil=None):
     return canvas
 
 
-def load_views(path: Path):
+PRIVATE_VIEW_KEYS = frozenset(("hour", "exposure_stops", "subject_position", "subject_yaw_degrees"))
+
+
+def merge_private_views(views, private_path: Path, public_path: Path | None = None):
+    """Merge optional per-view overrides (hour, exposure_stops, subject_position, subject_yaw_degrees) by name."""
+    raw = json.loads(private_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"Expected a JSON list of view overrides in {private_path}")
+    by_name = {v["name"]: dict(v) for v in views}
+    seen = set()
+    allowed = PRIVATE_VIEW_KEYS | {"name"}
+    for entry in raw:
+        if not isinstance(entry, dict) or "name" not in entry or not isinstance(entry["name"], str):
+            raise ValueError(f"Private view override missing string 'name' in {private_path}: {entry}")
+        name = entry["name"]
+        if name in seen:
+            raise ValueError(f"Duplicate view {name!r} in private views file {private_path}")
+        seen.add(name)
+        if name not in by_name:
+            src = f" {public_path}" if public_path is not None else ""
+            raise ValueError(f"Private view {name!r} in {private_path} is absent from public views file{src}")
+        unknown = sorted(set(entry.keys()) - allowed)
+        if unknown:
+            raise ValueError(
+                f"Unknown key(s) {', '.join(repr(k) for k in unknown)} for view {name!r} in {private_path}; "
+                f"allowed override keys: {', '.join(sorted(PRIVATE_VIEW_KEYS))}"
+            )
+        merged = by_name[name]
+        for key in PRIVATE_VIEW_KEYS:
+            if key not in entry:
+                continue
+            val = entry[key]
+            if val is None:
+                merged.pop(key, None)
+            elif key == "subject_position":
+                if (not isinstance(val, list) or len(val) != 3
+                        or any(isinstance(c, bool) or not isinstance(c, (int, float)) for c in val)):
+                    raise ValueError(f"Expected 3 numbers for 'subject_position' on view {name!r} in {private_path}")
+                merged[key] = [float(c) for c in val]
+            else:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(f"Expected number for {key!r} on view {name!r} in {private_path}")
+                merged[key] = float(val)
+        by_name[name] = merged
+    return [by_name[v["name"]] for v in views]
+
+
+def resolve_private_views(art: Path | None, private_views: Path | None = None) -> Path | None:
+    if private_views is not None:
+        if not private_views.is_file():
+            raise FileNotFoundError(f"Private views file not found: {private_views}")
+        return private_views
+    if art is not None:
+        candidate = art / "refs" / "reference_views.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_views(path: Path, private_path: Path | None = None):
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, list) or not data:
         raise ValueError(f"Expected a non-empty JSON list of views in {path}")
@@ -559,6 +618,8 @@ def load_views(path: Path):
         for key in ("name", "camera", "reference"):
             if key not in entry:
                 raise ValueError(f"View missing {key!r} in {path}: {entry}")
+    if private_path is not None:
+        return merge_private_views(data, private_path, public_path=path)
     return data
 
 
@@ -581,8 +642,10 @@ def clear_stale_outputs(out_dir: Path):
 
 
 def run_views(art: Path, views_path: Path, out_dir: Path, exe: Path, *,
+              private_views: Path | None = None,
               frames=64, validate=False, timeout=180, use_pil=None):
-    views = load_views(views_path)
+    resolved_private = resolve_private_views(art, private_views)
+    views = load_views(views_path, resolved_private)
     if not art.is_dir():
         print(f"No art folder at {art}; skipping side-by-side capture.")
         return 0
@@ -622,6 +685,13 @@ def run_views(art: Path, views_path: Path, out_dir: Path, exe: Path, *,
         ]
         if hour is not None:
             cmd.extend(["--time", str(float(hour))])
+        if v.get("exposure_stops") is not None:
+            cmd.extend(["--exposure-stops", str(float(v["exposure_stops"]))])
+        if v.get("subject_position") is not None:
+            sp = v["subject_position"]
+            cmd.extend(["--subject-position", f"{float(sp[0])},{float(sp[1])},{float(sp[2])}"])
+        if v.get("subject_yaw_degrees") is not None:
+            cmd.extend(["--subject-yaw", str(float(v["subject_yaw_degrees"]))])
         if validate:
             cmd.append("--validate")
         print("+", *cmd, flush=True)
@@ -786,6 +856,8 @@ def main():
                         help="Art root holding cooked/ and refs/ (default: ../horimono-art)")
     parser.add_argument("--views", type=Path, default=DEFAULT_VIEWS,
                         help="JSON list of views to capture and compare")
+    parser.add_argument("--private-views", type=Path, default=None,
+                        help="Optional JSON overrides merged by name (default: <art>/refs/reference_views.json if present)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT,
                         help="Output folder for pairs, quarter-size pairs, and sheet")
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE,
@@ -823,6 +895,7 @@ def main():
             frames=args.frames, validate=args.validate, timeout=args.timeout,
         )
     return run_views(args.art, args.views, args.out, args.exe,
+                     private_views=args.private_views,
                      frames=args.frames, validate=args.validate, timeout=args.timeout)
 
 

@@ -1,12 +1,16 @@
 #include "scene.hlsli"
 [[vk::binding(22)]] Texture2D<float4> resolved;
 [[vk::binding(25)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> bloomOut;
+[[vk::binding(61)]] StructuredBuffer<EyeExposure> eyeExposure;
 #ifdef TATARA_COOKED
 [[vk::binding(47)]] Texture2D<float4> opticsGlint;
 #endif
 
 float3 highlightColor(float3 c) {
-    c = all(isfinite(c)) ? clamp(c, 0, 8) : 0;
+    c = all(isfinite(c)) ? c : 0;
+    if (frame.eyeParams1.x != 0.0)
+        c = clamp(c, 0, maxHalf) * (eyeExposure[0].exposure / max(frame.jitter.w, 1e-6));
+    c = clamp(c, 0, 8);
     // Use the brightest channel so an amber light keeps its colour.
     float peak = max(max(c.r,c.g),c.b);
     return c * smoothstep(.98,2.8,peak);

@@ -246,6 +246,101 @@ class SideBySideTests(unittest.TestCase):
         views = sbs.load_views(sbs.DEFAULT_VIEWS)
         self.assertEqual([v["name"] for v in views],
                          ["ref-yard", "ref-face", "ref-front", "ref-side", "ref-back"])
+        for v in views:
+            for key in ("exposure_stops", "subject_position", "subject_yaw_degrees"):
+                self.assertNotIn(key, v)
+
+    def test_private_views_merge_missing_and_validation(self):
+        art = self.root / "art-merge"
+        (art / "cooked").mkdir(parents=True)
+        (art / "cooked" / "fixture.scene").write_bytes(b"stub")
+        write_solid_png(art / "refs" / "wide.png", 64, 48, (180, 140, 100))
+        write_solid_png(art / "refs" / "hero.png", 48, 64, (140, 160, 190))
+
+        public_views = self.root / "public-views.json"
+        public_views.write_text(json.dumps([
+            {"name": "v-yard", "scene": "fixture", "camera": "cam-yard", "hour": 7.5,
+             "size": [64, 48], "reference": "refs/wide.png", "crop": None},
+            {"name": "v-hero", "scene": "fixture", "camera": "cam-hero", "hour": 15.5,
+             "size": [48, 64], "reference": "refs/hero.png", "crop": None},
+        ]), encoding="utf-8")
+
+        calls_log = self.root / "merge-calls.jsonl"
+        mock_py = self.root / "mock_merge.py"
+        mock_py.write_text(
+            "import json, struct, sys, zlib\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "def opt(flag):\n"
+            "    return args[args.index(flag) + 1] if flag in args else None\n"
+            "w, h = (int(v) for v in opt('--size').split('x'))\n"
+            f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'camera': opt('--camera'), 'time': opt('--time'),\n"
+            "                        'exposure': opt('--exposure-stops'),\n"
+            "                        'pos': opt('--subject-position'),\n"
+            "                        'yaw': opt('--subject-yaw')}) + '\\n')\n"
+            "out = Path(opt('--capture'))\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "def chunk(tag, data):\n"
+            "    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)\n"
+            "rows = (b'\\x00' + bytes((90, 120, 150)) * w) * h\n"
+            "ihdr = struct.pack('>2I5B', w, h, 8, 2, 0, 0, 0)\n"
+            "out.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            exe = self.root / "mock_merge.cmd"
+            exe.write_text(f'@"{sys.executable}" "{mock_py}" %*\r\n', encoding="utf-8")
+        else:
+            exe = self.root / "mock_merge.sh"
+            exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{mock_py}" "$@"\n', encoding="utf-8")
+            exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+
+        # 1. Missing private file leaves public behaviour unchanged (no extra flags).
+        out_pub = self.root / "out-public-only"
+        self.assertIsNone(sbs.resolve_private_views(art))
+        self.assertEqual(sbs.run_views(art, public_views, out_pub, exe, frames=4, use_pil=False), 0)
+        pub_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(pub_calls, [
+            {"camera": "cam-yard", "time": "7.5", "exposure": None, "pos": None, "yaw": None},
+            {"camera": "cam-hero", "time": "15.5", "exposure": None, "pos": None, "yaw": None},
+        ])
+
+        # 2. Private file at <art>/refs/reference_views.json merges by name with invented coordinates.
+        calls_log.unlink()
+        private_file = art / "refs" / "reference_views.json"
+        private_file.write_text(json.dumps([
+            {"name": "v-hero", "hour": 9.25, "exposure_stops": 1.75,
+             "subject_position": [1.25, 0.5, -3.5], "subject_yaw_degrees": 45.0},
+        ]), encoding="utf-8")
+        out_priv = self.root / "out-with-private"
+        self.assertEqual(sbs.resolve_private_views(art), private_file)
+        self.assertEqual(sbs.run_views(art, public_views, out_priv, exe, frames=4, use_pil=False), 0)
+        priv_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(priv_calls, [
+            {"camera": "cam-yard", "time": "7.5", "exposure": None, "pos": None, "yaw": None},
+            {"camera": "cam-hero", "time": "9.25", "exposure": "1.75", "pos": "1.25,0.5,-3.5", "yaw": "45.0"},
+        ])
+
+        # 3a. Unknown key in a private entry is refused with a clear message.
+        bad_key = self.root / "private-bad-key.json"
+        bad_key.write_text(json.dumps([
+            {"name": "v-hero", "hour": 8.0, "palette": "warm"},
+        ]), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            sbs.load_views(public_views, bad_key)
+        self.assertIn("Unknown key", str(ctx.exception))
+        self.assertIn("palette", str(ctx.exception))
+
+        # 3b. View name absent from the public file is refused with a clear message.
+        bad_name = self.root / "private-bad-name.json"
+        bad_name.write_text(json.dumps([
+            {"name": "v-missing", "hour": 8.0},
+        ]), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            sbs.load_views(public_views, bad_name)
+        self.assertIn("v-missing", str(ctx.exception))
+        self.assertIn("absent from public views", str(ctx.exception))
 
     def _run_light_sheet_suite(self, use_pil):
         # Verify --light-sheet on the public playground/figure camera with recorded CLI invocations.

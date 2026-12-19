@@ -139,6 +139,22 @@ float3 directResponse(Surface s, float3 v, float3 l) {
     return brdf(s, v, l);
 }
 
+// Scene cost measure (ADR 0024): a local emitter farther than
+// farLocalLightDistance (1000 m) is shadowed only by casters within
+// farLocalLightShadowReach (500 m) of the shaded point. This keeps local
+// structures, walls, foliage and nearby terrain shadows intact while avoiding
+// long shadow-ray traversal through distant outer-terrain geometry; the
+// trade-off is that terrain farther than 500 m from a shaded point can no
+// longer hide a distant emitter from it.
+static const float farLocalLightDistance = 1000.0;
+static const float farLocalLightShadowReach = 500.0;
+
+float localLightShadowReach(float distance, float emitterRadius) {
+    float reach = distance - emitterRadius;
+    if (distance > farLocalLightDistance) reach = min(reach, farLocalLightShadowReach);
+    return reach;
+}
+
 float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
     float3 sum = 0;
 #ifdef TATARA_COOKED
@@ -161,9 +177,8 @@ float3 localLights(float3 p, Surface s, float3 v, uint2 pixel) {
             // Testing after the BRDF protects small, bright specular glints.
             float3 unshadowed = frame.intensity[i].rgb * (cutoff * cutoff / (.16 + r2)) * directResponse(s, v, l);
             if (all(unshadowed < .0004)) continue;
-            // Stop at the emitter's surface. Its housing and any geometry
-            // between the emitter and this point remain shadow casters.
-            float reach = distance - frame.intensity[i].w;
+            // Stop at the emitter's surface (or the far-emitter reach cap).
+            float reach = localLightShadowReach(distance, frame.intensity[i].w);
             float visible = 1;
             if ((frame.controls.y & Effect::shadows) && reach > .002) {
                 float3 n = dot(s.normal,l) < 0 ? -s.normal : s.normal;

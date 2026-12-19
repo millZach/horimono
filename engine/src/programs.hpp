@@ -16,7 +16,7 @@ enum class Binding : uint32_t {
     opticsTrans, opticsGlint, windRest, windPlacements,
     shadowRawWrite, shadowRaw, shadowGuideWrite, shadowGuide,
     previousShadowGuide, previousShadowHistory, shadowHistoryWrite, shadowHistory,
-    shadowState, shadowDirty, count
+    shadowState, shadowDirty, eyeHistogram, eyeExposure, count
 };
 
 class Programs {

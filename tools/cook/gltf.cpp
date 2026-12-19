@@ -314,7 +314,7 @@ struct Importer {
         classifyMaterial(matName, masked, source.double_sided != 0, m);
         const uint32_t kind = m.flags & MaterialFlag::kindMask;
         MipPolicy policy = MipPolicy::standard;
-        if (kind == SurfaceKind::hair) policy = MipPolicy::hairCoverage;
+        if (kind == SurfaceKind::hair || kind == SurfaceKind::hairShort) policy = MipPolicy::hairCoverage;
         else if (masked) policy = MipPolicy::maskCoverage;
         const float alphaRef = m.opacity > 0.f ? 0.5f / m.opacity : 0.5f;
         m.albedoMap = texture(pbr.base_color_texture, "base colour", TextureFormat::bc7Srgb, nullptr, policy, alphaRef);

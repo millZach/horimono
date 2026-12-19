@@ -63,3 +63,24 @@ TEST_CASE("mouse deltas apply once and the time keys wrap at midnight") {
     CHECK(camera.yaw == yaw);
     CHECK(hours == doctest::Approx(0));
 }
+
+TEST_CASE("navigation marks fly-camera toggles as explicit camera cuts even at zero displacement") {
+    tatara::Scene scene;
+    scene.followCamera = true;
+    scene.camera = [](float) {
+        tatara::Camera c{};
+        c.eye = {1.f, 2.f, 3.f};
+        return c;
+    };
+    tatara::Navigation nav{scene.camera(0.f)};
+    tatara::Input steady{};
+    CHECK_FALSE(nav.advance(scene, steady, 1.f / 60.f, 0.f, false, 12.f).cut);
+    tatara::Input toggle{};
+    toggle.toggleCamera = true;
+    auto enterFly = nav.advance(scene, toggle, 1.f / 60.f, 1.f / 60.f, false, 12.f);
+    CHECK(enterFly.cut);
+    CHECK_FALSE(nav.advance(scene, steady, 1.f / 60.f, 2.f / 60.f, false, 12.f).cut);
+    auto exitFly = nav.advance(scene, toggle, 1.f / 60.f, 3.f / 60.f, false, 12.f);
+    CHECK(exitFly.cut);
+    CHECK_FALSE(nav.advance(scene, steady, 1.f / 60.f, 4.f / 60.f, false, 12.f).cut);
+}

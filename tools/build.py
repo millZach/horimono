@@ -1,6 +1,7 @@
 # Usage: python tools/build.py [--jobs 4] [--debug] [--frame-check] [--package] [--art DIR] [--write-yard-goldens] [--no-build]
 """The same configure, shader, compile and test path on both desktops."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -73,10 +74,67 @@ def check_scale_change(exe, compare, out, env):
     run(compare, settled, first, "--scale-change", env=env)
 
 
-def yard_golden_views():
-    views = json.loads((ROOT / "tools" / "reference_views.json").read_text(encoding="utf-8"))
-    entries = [(f"yard-{v['name']}", v["camera"], v["hour"], []) for v in views]
-    entries.append(("yard-night", "ref-yard", 22, ["--night"]))
+def check_scale_mode_switch(exe, compare, out, env):
+    # Switching Auto <-> Fixed 100% mid-run rebuilds the FrameGraph (and above
+    # 1080p also changes the backing allocation size). Carried-over history and
+    # tracked layouts must keep validation clean and the output within tolerance.
+    for tag, size_str, frames_check in (("720p", "1280x720", (11, 23, 43)),
+                                        ("1600p", "2560x1600", (11, 23, 43))):
+        sub = out / f"mode-switch-{tag}"
+        sub.mkdir(exist_ok=True)
+        for frame_count in frames_check:
+            sw_img = sub / f"sw-f{frame_count}.png"
+            ref_img = sub / f"ref-f{frame_count}.png"
+            run(exe, "--scene", "test", "--camera", "wide", "--time", "12", "--validate",
+                "--size", size_str, "--render-scale", "auto",
+                "--switch-scale", "10:1.0", "--switch-scale", "22:auto",
+                "--frames", str(frame_count), "--capture", sw_img, env=env, timeout=180)
+            run(exe, "--scene", "test", "--camera", "wide", "--time", "12", "--validate",
+                "--size", size_str, "--render-scale", "auto",
+                "--frames", str(frame_count), "--capture", ref_img, env=env, timeout=180)
+            run(compare, ref_img, sw_img, "--mode-switch", env=env, timeout=60)
+
+
+def check_poison_margin(exe, out, env):
+    # Fill every render-sized transient and history margin outside the active
+    # 0.75-scale corner with NaN/Inf and bright magenta every frame; output must
+    # stay byte-identical to the unpoisoned 0.75-scale render with validation on.
+    sub = out / "poison-margin"
+    sub.mkdir(exist_ok=True)
+    for tag, scene, cam, size_str in (("test-1080p", "test", "wide", "1920x1080"),
+                                      ("materials-eye", "materials", "eye", "960x540")):
+        clean = sub / f"{tag}-clean.png"
+        run(exe, "--scene", scene, "--camera", cam, "--time", "12", "--validate",
+            "--size", size_str, "--render-scale", "0.75", "--frames", "12",
+            "--capture", clean, env=env, timeout=180)
+        clean_hash = hashlib.sha256(clean.read_bytes()).hexdigest()
+        for mode in ("nan", "magenta"):
+            poisoned = sub / f"{tag}-{mode}.png"
+            run(exe, "--scene", scene, "--camera", cam, "--time", "12", "--validate",
+                "--size", size_str, "--render-scale", "0.75", "--poison-margin", mode,
+                "--frames", "12", "--capture", poisoned, env=env, timeout=180)
+            got_hash = hashlib.sha256(poisoned.read_bytes()).hexdigest()
+            if got_hash != clean_hash:
+                sys.exit(f"Margin poison ({mode}) changed output for {tag}: {got_hash} != {clean_hash}")
+            print(f"PASS poison-margin {tag} ({mode}): byte-identical ({got_hash[:16]}...)", flush=True)
+
+
+def yard_golden_views(art: Path | None = None):
+    import side_by_side as sbs
+    private_path = sbs.resolve_private_views(art)
+    views = sbs.load_views(ROOT / "tools" / "reference_views.json", private_path)
+    entries = []
+    for v in views:
+        extra = []
+        if v.get("exposure_stops") is not None:
+            extra.extend(["--exposure-stops", str(float(v["exposure_stops"]))])
+        if v.get("subject_position") is not None:
+            sp = v["subject_position"]
+            extra.extend(["--subject-position", f"{float(sp[0])},{float(sp[1])},{float(sp[2])}"])
+        if v.get("subject_yaw_degrees") is not None:
+            extra.extend(["--subject-yaw", str(float(v["subject_yaw_degrees"]))])
+        entries.append((f"yard-{v['name']}", v["camera"], v["hour"], extra, []))
+    entries.append(("yard-night", "ref-yard", 22, [], ["--night"]))
     return entries
 
 
@@ -103,12 +161,12 @@ def write_yard_goldens(build, art: Path, env):
     compare = build / "bin" / ("compare_frames" + SUFFIX)
     dest.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp.", dir=dest.parent))
-    views = yard_golden_views()
+    views = yard_golden_views(art)
     failed = []
     try:
-        for name, cam, hour, flags in views:
+        for name, cam, hour, extra, flags in views:
             target = stage / f"{name}.png"
-            cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
+            cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour), *extra,
                    "--validate", "--size", "960x540", "--frames", "64", "--capture", target]
             print("+", *cmd, flush=True)
             cap = subprocess.run(cmd, cwd=ROOT, env=env, timeout=180)
@@ -171,14 +229,14 @@ def check_yard_goldens(build, art: Path, env, explicit_art: bool):
     out = build / "frames" / "yard"
     out.mkdir(parents=True, exist_ok=True)
     failed = []
-    for name, cam, hour, flags in yard_golden_views():
+    for name, cam, hour, extra, flags in yard_golden_views(art):
         golden = goldens / f"{name}.png"
         if not golden.is_file():
             print(f"FAIL {name}: missing golden {golden}", flush=True)
             failed.append(name)
             continue
         actual = out / f"{name}.png"
-        cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour),
+        cmd = [exe, "--art", art, "--scene", "yard", "--camera", cam, "--time", str(hour), *extra,
                "--validate", "--size", "960x540", "--frames", "64", "--capture", actual]
         print("+", *cmd, flush=True)
         cap = subprocess.run(cmd, cwd=ROOT, env=env, timeout=180)
@@ -223,6 +281,8 @@ def check_frames(build, env, art=None, explicit_art=False):
             run(*args, "--capture", next_frame, "--frames", "61", env=env, timeout=180)
             run(compare, image, next_frame, "--stability", env=env, timeout=60)
     check_scale_change(exe, compare, out, env)
+    check_scale_mode_switch(exe, compare, out, env)
+    check_poison_margin(exe, out, env)
     for script, camera, frames in (("walk", "stride", 52), ("jump", "follow", 73),
                                    ("wall", "follow", 142), ("close", "follow", 60)):
         image = out / f"playground-{script}.png"
@@ -237,6 +297,9 @@ def check_frames(build, env, art=None, explicit_art=False):
         run(compare, ROOT / "tests/golden" / image.name, image, env=env, timeout=60)
     run(sys.executable, ROOT / "tools/check_invalid_numbers.py", exe, compare, build / "bin/fixtures",
         out / "invalid-numbers", env=env, timeout=300)
+    cooker = build / "bin" / ("tatara-cook" + SUFFIX)
+    run(sys.executable, ROOT / "tools/check_eye_adapt.py", exe, cooker, compare, ROOT / "tests/assets",
+        out / "eye-adapt", env=env, timeout=300)
     if art is not None:
         check_yard_goldens(build, art, env, explicit_art)
 

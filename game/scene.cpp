@@ -42,7 +42,9 @@ tatara::Camera camera(const tatara::Scene& scene, std::string& name) {
 } // namespace
 
 tatara::Scene open(tatara::Options& options, fs::path art, std::string name, bool timeSet,
-                   std::optional<float> lightAzimuthDeg) {
+                   std::optional<float> lightAzimuthDeg,
+                   std::optional<glm::vec3> subjectPosition,
+                   std::optional<float> subjectYawDeg) {
     if (name == "test") {
         if (options.camera.empty()) options.camera = "wide";
         return create(options.camera);
@@ -79,13 +81,21 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
                 activeCam.lightAzimuth = glm::radians(*lightAzimuthDeg);
             }
             if (!timeSet && activeCam.hour >= 0.f) options.settings.hours = activeCam.hour;
-            glm::quat rigRot = rigCameraRotation(scene, activeCam, *start, options.settings.hours);
+            if (activeCam.hasExposure) scene.exposureStops = activeCam.exposureStops;
+            tatara::Pose stand = *start;
+            if (subjectPosition) stand.position = *subjectPosition;
+            glm::quat rigRot{};
+            if (subjectYawDeg && !lightAzimuthDeg) {
+                rigRot = glm::angleAxis(glm::radians(*subjectYawDeg), glm::vec3(0.f, 1.f, 0.f));
+            } else {
+                rigRot = rigCameraRotation(scene, activeCam, stand, options.settings.hours);
+            }
             glm::mat4 rigTransform = glm::mat4_cast(rigRot);
-            rigTransform[3] = glm::vec4(start->position, 1.f);
+            rigTransform[3] = glm::vec4(stand.position, 1.f);
             for (size_t i = 0; i < rig.objectCount; ++i)
                 scene.objects.at(rig.firstObject + i).transform =
                     scene.objects.at(rig.firstObject + i).previous = rigTransform;
-            auto worldPose = rigCameraWorldPose(activeCam, *start, rigRot);
+            auto worldPose = rigCameraWorldPose(activeCam, stand, rigRot);
             auto view = cameraFromPose(worldPose, activeCam.view.verticalFov);
             auto staticPose = activeCam.pose.empty() ? restPose(rig.skeleton) : activeCam.pose;
             auto sharedRig = std::make_shared<tatara::Rig>(std::move(rig));
@@ -115,6 +125,7 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
             }
         }
     }
+    if (options.exposureStops) scene.exposureStops = *options.exposureStops;
     if (!scene.camera) scene.camera = [view = camera(scene, options.camera)](float) { return view; };
     if (name != "fixture" && name != "playground") {
         auto start = std::ranges::find(scene.markers, "player-start", &tatara::Pose::name);

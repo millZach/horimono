@@ -11,6 +11,16 @@ struct PassTime {
     double cpuMs{}, gpuMs{};
 };
 
+struct TransientInfo {
+    std::string name;
+    ImageView view;
+    VkExtent2D extent{};
+    uint32_t divisor = 1;
+    bool fixed = false;
+};
+
+VkImageLayout accessLayout(Access use);
+
 class FrameGraph {
 public:
     explicit FrameGraph(Gpu& gpu) : gpu_(gpu) {}
@@ -18,12 +28,16 @@ public:
     FrameGraph(const FrameGraph&) = delete;
     FrameGraph& operator=(const FrameGraph&) = delete;
 
-    void transient(std::string name, VkFormat format, uint32_t divisor = 1, VkExtent2D fixed = {});
+    void transient(std::string name, VkFormat format, uint32_t divisor = 1, VkExtent2D fixed = {},
+                   VkImageUsageFlags extraUsage = 0);
     void input(std::string name, Access state);
     void bind(const std::string& name, ImageView image, Access initial = Access::undefined);
+    void setInitialAccess(const std::string& name, Access initial);
+    Access finalAccess(const std::string& name) const;
     ImageView image(const std::string& name) const;
+    std::vector<TransientInfo> transients() const;
     void add(std::string name, std::vector<Use> uses, std::function<void(VkCommandBuffer)> record);
-    void compile(const std::string& outputPass, VkExtent2D size);
+    void compile(const std::string& outputPass, VkExtent2D size, VkImageUsageFlags extraTransientUsage = 0);
     void record(VkCommandBuffer cmd);
     void collect();
     VkExtent2D size() const { return extent; }
@@ -42,6 +56,8 @@ private:
         VkFormat format;
         uint32_t divisor;
         VkExtent2D extent;
+        VkImageUsageFlags extraUsage;
+        bool fixed;
     };
     std::map<std::string, ImageSpec> formats;
     std::map<std::string, ImageView> images;

@@ -63,3 +63,63 @@ TEST_CASE("default automatic budget matches the 13.3 ms frame-time target") {
     }
     CHECK(resolution.select(output, defaults).width < output.width);
 }
+
+TEST_CASE("maximum backing extent respects cap and fixed overrides") {
+    Resolution resolution;
+    RenderScale autoMode{};
+    auto cap1080 = resolution.maximum({1920, 1080}, autoMode);
+    CHECK(cap1080.width == 1920);
+    CHECK(cap1080.height == 1080);
+    auto cap1600 = resolution.maximum({2560, 1600}, autoMode);
+    CHECK(cap1600.width * cap1600.height <= 2'073'600);
+    CHECK(cap1600.width >= 1820);
+    auto fixed75 = resolution.maximum({1920, 1080}, {false, .75f});
+    CHECK(fixed75.width == 1920);
+    CHECK(fixed75.height == 1080);
+}
+
+TEST_CASE("select never exceeds maximum across outputs, scales, budgets and transitions") {
+    const VkExtent2D outputs[] = {
+        {1, 1}, {640, 360}, {960, 540}, {1280, 720}, {1366, 768},
+        {1920, 1080}, {2560, 1440}, {2560, 1600}, {3840, 2160},
+    };
+    const float fixedScales[] = {0.5f, 0.6f, 0.75f, 0.85f, 0.99f, 1.0f};
+    const float budgets[] = {0.001f, 0.5f, 8.0f, 13.3f, 16.6f, 100.0f};
+
+    for (VkExtent2D output : outputs) {
+        for (float s : fixedScales) {
+            Resolution res;
+            RenderScale mode{false, s, 13.3f};
+            VkExtent2D lim = res.maximum(output, mode);
+            for (int f = 0; f < 40; ++f) {
+                VkExtent2D sel = res.select(output, mode);
+                REQUIRE(sel.width >= 1);
+                REQUIRE(sel.height >= 1);
+                REQUIRE(sel.width <= lim.width);
+                REQUIRE(sel.height <= lim.height);
+                res.observe(f < 20 ? 40.0 : 2.0);
+            }
+        }
+        for (float budget : budgets) {
+            Resolution res;
+            RenderScale mode{true, 1.0f, budget};
+            VkExtent2D lim = res.maximum(output, mode);
+            for (int f = 0; f < 220; ++f) {
+                VkExtent2D sel = res.select(output, mode);
+                REQUIRE(sel.width >= 1);
+                REQUIRE(sel.height >= 1);
+                REQUIRE(sel.width <= lim.width);
+                REQUIRE(sel.height <= lim.height);
+                res.observe(f < 80 ? 40.0 : 1.0);
+            }
+            // Also verify switching between Auto and Fixed 100% mid-stream.
+            for (bool automatic : {false, true}) {
+                RenderScale switched{automatic, 1.0f, budget};
+                VkExtent2D sel = res.select(output, switched);
+                VkExtent2D limSw = res.maximum(output, switched);
+                REQUIRE(sel.width <= limSw.width);
+                REQUIRE(sel.height <= limSw.height);
+            }
+        }
+    }
+}

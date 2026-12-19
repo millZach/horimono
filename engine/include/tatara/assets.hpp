@@ -29,6 +29,8 @@ struct RigCamera {
     float hour = -1.f; // Negative uses the scene's own default hour.
     bool alignLight{};
     float lightAzimuth{}; // Radians to viewer's left of the camera axis.
+    bool hasExposure{};
+    float exposureStops{}; // Overrides scene exposure_stops for this camera when hasExposure is true.
 };
 
 // A rig can consist of several skinned meshes sharing one palette.

@@ -12,8 +12,10 @@ namespace {
 struct TestWind final : WindField {
     glm::vec3 velocity{};
     mutable uint32_t queries{};
-    WindSample sample(glm::vec3, float) const override {
+    mutable std::vector<float> queryTimes;
+    WindSample sample(glm::vec3, float seconds) const override {
         ++queries;
+        queryTimes.push_back(seconds);
         return {velocity, 1.225f};
     }
 };
@@ -176,6 +178,44 @@ TEST_CASE("fixed-step driver preserves constant velocity at 90 Hz, supports dire
                                        wind, solver);
     CHECK(didExplicit);
     CHECK(solver.resets == 4);
+}
+
+TEST_CASE("FixedStepDriver::stepTick advances tick time itself across multi-tick frames and default-zero timestamps") {
+    std::vector<glm::mat4> joints{glm::mat4(1.f)};
+    constexpr float step = 1.f / 60.f;
+
+    // Case A: several ticks in one frame passing the same frame timestamp must still receive distinct increasing tick times.
+    {
+        FixedStepDriver driver;
+        TestWind wind;
+        RecordingSolver solver;
+        REQUIRE(driver.stepTick({glm::mat4(1.f), joints, joints, 0u, 1.0f}, wind, solver));
+        for (int k = 1; k <= 4; ++k) {
+            const glm::mat4 root = glm::translate(glm::mat4(1.f), {0.02f * static_cast<float>(k), 0.f, 0.f});
+            REQUIRE_FALSE(driver.stepTick({root, joints, joints, 0u, 1.0f}, wind, solver));
+        }
+        REQUIRE(wind.queryTimes.size() == 4u);
+        for (size_t i = 0; i < wind.queryTimes.size(); ++i) {
+            CHECK(wind.queryTimes[i] == doctest::Approx(1.0f + static_cast<float>(i + 1u) * step).epsilon(1e-4f));
+            if (i > 0u) CHECK(wind.queryTimes[i] > wind.queryTimes[i - 1u] + 0.5f * step);
+        }
+    }
+
+    // Case B: a caller leaving SimPose::seconds at its default 0.f must not freeze wind sampling time at zero.
+    {
+        FixedStepDriver driver;
+        TestWind wind;
+        RecordingSolver solver;
+        REQUIRE(driver.stepTick({glm::mat4(1.f), joints, joints, 0u}, wind, solver));
+        for (int k = 1; k <= 4; ++k) {
+            const glm::mat4 root = glm::translate(glm::mat4(1.f), {0.02f * static_cast<float>(k), 0.f, 0.f});
+            REQUIRE_FALSE(driver.stepTick({root, joints, joints, 0u}, wind, solver));
+        }
+        REQUIRE(wind.queryTimes.size() == 4u);
+        for (size_t i = 0; i < wind.queryTimes.size(); ++i) {
+            CHECK(wind.queryTimes[i] == doctest::Approx(static_cast<float>(i + 1u) * step).epsilon(1e-4f));
+        }
+    }
 }
 
 TEST_CASE("skeleton compatibility key detects joint name and hierarchy changes") {

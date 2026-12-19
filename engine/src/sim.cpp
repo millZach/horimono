@@ -187,7 +187,7 @@ bool FixedStepDriver::stepTick(const SimPose& tickPose, const WindField& wind, S
     }
 
     const SimPose start{prevTickRoot_, prevSkinJoints_, prevModelJoints_, prevFirstJoint_, simSeconds_};
-    const float nextSeconds = std::isfinite(tickPose.seconds) ? tickPose.seconds : (simSeconds_ + config_.stepSeconds);
+    const float nextSeconds = simSeconds_ + config_.stepSeconds;
     const SimPose end{tickPose.root, tickPose.skinJoints, tickPose.modelJoints, tickPose.firstJoint, nextSeconds};
     solver.step(config_.stepSeconds, start, end, wind);
     capturePose(end);

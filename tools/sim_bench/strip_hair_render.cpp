@@ -2433,6 +2433,121 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
             hiddenSubmittedTicksB > 1u || hiddenResetErrMmB > 0.05 || hiddenHeadMotionErrB > 1e-5) {
             throw std::runtime_error("Hidden-hair 600-tick solver reset check failed");
         }
+
+        // Path C: hide and immediately re-show strands BETWEEN two draws (no draw while hidden) on a scene
+        // with clear eyes. While waitingForResetPose() is true, the hair composite must turn off at once
+        // (never leaving Bloom/Display reading an unwritten Composited glint image) and match a clean
+        // hidden frame bit-for-bit, plus reset temporal state.
+        {
+            const glm::vec3 glintSun = glm::normalize(glm::vec3(-0.18f, 0.58f, 0.79f));
+            auto makeEyeScene = [&]() {
+                Scene sc = buildHairTestScene(glintSun, false, nullptr, false, {}, 0.0f, true);
+                sc.sun.strength = 6.5f;
+                Light eyeKey{};
+                eyeKey.position = {-0.12f, kHeadBindY + 0.14f, 0.45f};
+                eyeKey.intensity = {4.5f, 4.2f, 3.8f};
+                eyeKey.range = 3.0f;
+                eyeKey.radius = 0.018f;
+                sc.lights.push_back(eyeKey);
+                return sc;
+            };
+            Options optE = makeCaptureOptions(640u, 360u);
+            Camera camE;
+            camE.eye = {0.0f, kHeadBindY + 0.008f, 0.42f};
+            camE.verticalFov = 30.0f;
+            camE.aimAt({0.0f, kHeadBindY + 0.008f, 0.072f});
+
+            auto hasHairTaaPass = [](const FrameTime& ft) {
+                for (const auto& p : ft.passes) if (p.name == "Hair TAA") return true;
+                return false;
+            };
+
+            // Reference: same 6 frames with hair visible, then hidden cleanly on frame 6 (no unwritten glint).
+            std::vector<uint8_t> hiddenEyeRgba;
+            {
+                Scene scHid = makeEyeScene();
+                Renderer rHid(gpu, scHid, optE);
+                HairSimGpu simHid(gpu, bundle.groom);
+                FixedStepDriver drvHid;
+                ScriptWind wZeroHid;
+                drvHid.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wZeroHid, simHid);
+                rHid.attachHair(&simHid, bundle.localMin, bundle.localMax);
+                HairFrameConfig cfgHid{};
+                cfgHid.activeStrandCount = 10000u;
+                cfgHid.domSize = 256u;
+                cfgHid.visible = true;
+                rHid.setHairConfig(cfgHid);
+                for (uint32_t f = 0; f < 6u; ++f) {
+                    drvHid.stepTick(rig.pose(glm::mat4(1.0f), static_cast<float>(f + 1u) / 60.0f), wZeroHid, simHid);
+                    rHid.draw(camE, nullptr, false, 1.0f / 60.0f);
+                }
+                cfgHid.visible = false;
+                rHid.setHairConfig(cfgHid);
+                rHid.draw(camE, nullptr, true, 1.0f / 60.0f);
+                rHid.copyCapturedRgba(hiddenEyeRgba);
+            }
+
+            Scene scE = makeEyeScene();
+            Renderer rE(gpu, scE, optE);
+            HairSimGpu simE(gpu, bundle.groom);
+            FixedStepDriver drvE;
+            ScriptWind wZeroE;
+            drvE.stepTick(rig.pose(glm::mat4(1.0f), 0.0f), wZeroE, simE);
+            rE.attachHair(&simE, bundle.localMin, bundle.localMax);
+            HairFrameConfig cfgE{};
+            cfgE.activeStrandCount = 10000u;
+            cfgE.domSize = 256u;
+            cfgE.visible = true;
+            rE.setHairConfig(cfgE);
+
+            for (uint32_t f = 0; f < 6u; ++f) {
+                drvE.stepTick(rig.pose(glm::mat4(1.0f), static_cast<float>(f + 1u) / 60.0f), wZeroE, simE);
+                rE.draw(camE, nullptr, false, 1.0f / 60.0f);
+            }
+            if (!hasHairTaaPass(rE.timing)) {
+                throw std::runtime_error("Clear-eye hide/show-between-draws test did not activate Hair TAA before toggle");
+            }
+
+            // Hide then re-show with NO draw in between -> simE enters waitingForResetPose() while graph had composite on.
+            cfgE.visible = false;
+            rE.setHairConfig(cfgE);
+            cfgE.visible = true;
+            rE.setHairConfig(cfgE);
+            rE.draw(camE, nullptr, true, 1.0f / 60.0f);
+
+            const bool waitFlag = simE.waitingForResetPose();
+            const bool taaStillOn = hasHairTaaPass(rE.timing);
+            const size_t waitProxies = rE.hairRenderer()->proxyInstances().size();
+            const size_t waitNonFinite = rE.countNonFiniteHdr();
+            std::vector<uint8_t> waitEyeRgba;
+            rE.copyCapturedRgba(waitEyeRgba);
+            uint64_t glintDiffPx = 0u;
+            uint32_t glintMaxDiff = 0u;
+            for (size_t i = 0; i < waitEyeRgba.size(); i += 4u) {
+                const uint32_t d = std::max({static_cast<uint32_t>(std::abs(int(waitEyeRgba[i]) - int(hiddenEyeRgba[i]))),
+                                             static_cast<uint32_t>(std::abs(int(waitEyeRgba[i + 1]) - int(hiddenEyeRgba[i + 1]))),
+                                             static_cast<uint32_t>(std::abs(int(waitEyeRgba[i + 2]) - int(hiddenEyeRgba[i + 2])))});
+                if (d > 0u) ++glintDiffPx;
+                glintMaxDiff = std::max(glintMaxDiff, d);
+            }
+            std::cout << "Hide/show between draws (clear eyes, waitingForResetPose vs hidden): waiting=" << waitFlag
+                      << ", hairTaaOn=" << taaStillOn << ", proxyInstances=" << waitProxies
+                      << ", nonFiniteHdr=" << waitNonFinite << ", diffPx=" << glintDiffPx
+                      << ", maxDiff=" << glintMaxDiff << "/255\n";
+            if (!waitFlag || taaStillOn || waitProxies != 0u || waitNonFinite != 0u || glintDiffPx != 0u) {
+                throw std::runtime_error("Hide/show between draws failed: waiting=" + std::to_string(waitFlag) +
+                                         ", hairTaaOn=" + std::to_string(taaStillOn) +
+                                         ", proxyInstances=" + std::to_string(waitProxies) +
+                                         ", nonFiniteHdr=" + std::to_string(waitNonFinite) +
+                                         ", diffPx=" + std::to_string(glintDiffPx) +
+                                         ", maxDiff=" + std::to_string(glintMaxDiff));
+            }
+            drvE.stepTick(rig.pose(glm::mat4(1.0f), 8.0f / 60.0f), wZeroE, simE);
+            rE.draw(camE, nullptr, false, 1.0f / 60.0f);
+            if (!hasHairTaaPass(rE.timing) || rE.hairRenderer()->proxyInstances().size() != 1u) {
+                throw std::runtime_error("Hide/show between draws did not restore Hair TAA and proxy after pose arrived");
+            }
+        }
     }
 
     // 10. Shadows-off DOM skip + pixel parity, and crop-image shrinking after ~2 s under half allocated extent.

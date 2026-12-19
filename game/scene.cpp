@@ -83,6 +83,7 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
                 binding.bindMatrices.reserve(rig.skeleton.size());
                 for (const auto& j : rig.skeleton) binding.bindMatrices.push_back(glm::inverse(j.inverseBind));
                 scene.strandHair = std::move(binding);
+                scene.wantsSimSteps = true;
             } else {
                 std::cout << "No cooked groom beside " << model.string() << "; using hair cards\n";
             }
@@ -143,24 +144,28 @@ tatara::Scene open(tatara::Options& options, fs::path art, std::string name, boo
     return scene;
 }
 
-tatara::HairSyncPlan hairSyncPlan() {
-    tatara::HairSyncPlan plan{};
+tatara::SyncCheckPlan hairSyncPlan(float hz) {
+    tatara::SyncCheckPlan plan{};
+    plan.hz = hz;
     plan.endSeconds = 7.75f;
     plan.hitchAtSeconds = 2.95f;
     plan.hitchDt = 0.50f;
-    // Measure from frame 0 through the walk, fast turns, 0.5 s hitch, far-limit excursion out and back,
-    // and a follow-up walk after returning to strands.
-    plan.walk = {0.0f, 1.95f};
-    plan.turn = {1.95f, 2.95f};
-    plan.hitch = {2.95f, 3.65f};
-    plan.distance = {3.65f, 7.20f};
-    plan.postReturnWalk = {7.20f, 7.75f};
-    plan.walkCaptureStart = 1.00f;
-    plan.walkCaptureEnd = 1.90f;
-    plan.turnCaptureStart = 1.98f;
-    plan.turnCaptureEnd = 2.92f;
-    plan.captureInterval = 0.10f;
-    plan.maxCapturesPerPhase = 8u;
+    plan.requireFallbackCheck = true;
+    plan.requireRootProbe = true;
+
+    // Measure from frame 0 through walking, fast turns, a 0.5 s hitch, a far-limit round-trip out
+    // into cards and back into strands, and a follow-up walk.
+    plan.windows = {
+        {"walk", 0.0f, 1.95f, 10u, true, false, -1, 0.5, 0.5, 0.5, -1.0, 1.0, 0.0},
+        {"turn", 1.95f, 2.95f, 10u, true, false, -1, 1.0, 1.0, 1.0, 1.5, 0.0, 60.0},
+        {"hitch", 2.95f, 3.65f, 2u, true, false, 0, 1.0, 1.0, 1.0, 1.5, 0.0, 0.0},
+        {"distance", 3.65f, 7.20f, 10u, false, true, 1, 1.0, 1.0, 1.0, 1.5, 0.0, 0.0},
+        {"post-walk", 7.20f, 7.75f, 5u, true, false, -1, 0.5, 0.5, 0.5, -1.0, 0.25, 0.0},
+    };
+    plan.captures = {
+        {"_walk_", 1.00f, 1.90f, 0.10f, 8u},
+        {"_turn_", 1.98f, 2.92f, 0.10f, 8u},
+    };
 
     struct ScriptState {
         bool detached = false;

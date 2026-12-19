@@ -1883,6 +1883,32 @@ glm::mat4 HairSimGpu::nextHeadTransform(float displayAlpha) const {
 const HairSimConfig& HairSimGpu::config() const { return impl_->config; }
 void HairSimGpu::setConfig(HairSimConfig config) { impl_->config = config; }
 
+HairClockResult stepClockedHair(FixedStepDriver& driver, const SimulationStepStream& stream,
+                                std::span<const glm::mat4> bindMatrices,
+                                const SimPose& displayPose, bool visible, bool waitingForResetPose,
+                                const WindField& wind, SimSolver& solver,
+                                std::vector<glm::mat4>& tickModelJoints) {
+    const size_t jointCount = bindMatrices.size();
+    if (tickModelJoints.size() < jointCount) tickModelJoints.resize(jointCount, glm::mat4(1.f));
+    bool resetHistory = false;
+    for (const auto& tick : stream.ticks) {
+        if (tick.skinJoints.size() != jointCount) {
+            throw std::runtime_error("SimulationTickPose joint count does not match strand-hair rig");
+        }
+        for (size_t j = 0; j < jointCount; ++j)
+            tickModelJoints[j] = tick.skinJoints[j] * bindMatrices[j];
+        const SimPose tickPose{tick.root, tick.skinJoints, tickModelJoints, 0u, displayPose.seconds};
+        if (driver.stepTick(tickPose, wind, solver) && visible) resetHistory = true;
+    }
+    if (visible && waitingForResetPose) {
+        // Returned to visible on a zero-tick frame with no pose cached while hidden:
+        // reset immediately to the current display pose so strands do not skip a frame.
+        driver.requestReset();
+        if (driver.stepTick(displayPose, wind, solver)) resetHistory = true;
+    }
+    return {stream.displayAlpha, resetHistory};
+}
+
 HairClockResult stepUnclockedHair(FixedStepDriver& driver, float dt, bool fixedCapture,
                                   const SimPose& pose, const WindField& wind, SimSolver& solver) {
     if (fixedCapture) {

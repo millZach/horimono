@@ -210,6 +210,7 @@ public:
         cfg.domStride = decision.domStride;
         cfg.visible = decision.visible;
 
+        const SimPose displayPose{root, skin, modelJoints_, 0u, seconds};
         if (scene.simSteps.active) {
             cfg.displayAlpha = scene.simSteps.displayAlpha;
             const bool becomingVisible = cfg.visible && !wasVisible_;
@@ -219,30 +220,18 @@ public:
             } else if (!cfg.visible && wasVisible_) {
                 renderer_.setHairConfig(cfg);
             }
-            for (const auto& tick : scene.simSteps.ticks) {
-                if (tick.skinJoints.size() != jointCount) {
-                    throw std::runtime_error("SimulationTickPose joint count does not match strand-hair rig");
-                }
-                for (size_t j = 0; j < jointCount; ++j)
-                    tickModelJoints_[j] = tick.skinJoints[j] * binding_.bindMatrices[j];
-                const SimPose tickPose{tick.root, tick.skinJoints, tickModelJoints_, 0u, tick.seconds};
-                if (driver_.stepTick(tickPose, wind_, *sim_) && cfg.visible) cfg.resetHistory = true;
-            }
-            if (cfg.visible && sim_->waitingForResetPose()) {
-                // Returned to visible on a zero-tick frame with no pose cached while hidden:
-                // reset immediately to the current display pose so strands do not skip a frame.
-                const SimPose displayPose{root, skin, modelJoints_, 0u, seconds};
-                driver_.requestReset();
-                if (driver_.stepTick(displayPose, wind_, *sim_)) cfg.resetHistory = true;
-            }
+            const auto clk = stepClockedHair(driver_, scene.simSteps, binding_.bindMatrices,
+                                             displayPose, cfg.visible, sim_->waitingForResetPose(),
+                                             wind_, *sim_, tickModelJoints_);
+            if (clk.resetOccurred) cfg.resetHistory = true;
+            cfg.displayAlpha = clk.displayAlpha;
         } else if (cfg.visible) {
-            const SimPose pose{root, skin, modelJoints_, 0u, seconds};
             if (!wasVisible_) {
                 cfg.resetHistory = true;
                 renderer_.setHairConfig(cfg);
                 driver_.requestReset();
             }
-            const auto clk = stepUnclockedHair(driver_, dt, fixedCapture, pose, wind_, *sim_);
+            const auto clk = stepUnclockedHair(driver_, dt, fixedCapture, displayPose, wind_, *sim_);
             if (clk.resetOccurred) cfg.resetHistory = true;
             cfg.displayAlpha = clk.displayAlpha;
         }
@@ -252,6 +241,7 @@ public:
     }
 
     glm::mat4 drawnHeadTransform() const { return sim_->headTransform(); }
+    glm::mat4 previousDrawnHeadTransform() const { return sim_->previousHeadTransform(); }
     glm::mat4 bodyHeadTransform(const Scene& scene) const {
         const glm::mat4 root = scene.objects[binding_.firstObject].transform;
         const glm::mat4 skin = scene.joints[binding_.firstJoint + rootJoint_];
@@ -262,8 +252,8 @@ public:
     bool lastResetHistory() const { return lastResetHistory_; }
     bool hasProbeStrand() const { return hasProbeStrand_; }
 
-    // Compare the GPU-expanded world position of one always-active strand root with the scalp point
-    // it is bound to on the drawn body. Requires renderer.draw() to have completed on the GPU.
+    // Read back one always-active strand root from the GPU render-position buffer to confirm the buffer
+    // holds a sane value for the drawn frame. Requires renderer.draw() to have completed on the GPU.
     bool readProbeStrandRootErrorMm(Gpu& gpu, Buffer& staging, const Scene& scene, double& outErrMm) const {
         if (!hasProbeStrand_ || !wasVisible_ || sim_->renderPointCount() <= probePointIdx_) return false;
         VkCommandBuffer cmd = gpu.begin();
@@ -323,15 +313,14 @@ glm::quat extractRotationMatrix(const glm::mat4& m) {
     return glm::normalize(glm::quat_cast(glm::mat3(c0, c1, c2)));
 }
 
-void testHairSync(const Options& options, Scene& scene, Validation& validation) {
+void testHairSync(const Options& options, Scene& scene, const SyncCheckPlan& plan, Validation& validation) {
     if (!scene.strandHair) {
         throw std::runtime_error("hair-sync selftest requires a scene with strandHair attached (--strand-hair)");
     }
-    const auto& plan = options.hairSyncPlan;
-    if (!plan.inputAt || plan.endSeconds <= 0.f) {
-        throw std::runtime_error("hair-sync selftest requires Options::hairSyncPlan from the caller");
+    if (!plan.inputAt || plan.endSeconds <= 0.f || plan.windows.empty()) {
+        throw std::runtime_error("hair-sync selftest requires a SyncCheckPlan with inputAt, endSeconds, and windows");
     }
-    const float hz = options.testHairSyncHz > 0.f ? options.testHairSyncHz : 90.f;
+    const float hz = plan.hz > 0.f ? plan.hz : 90.f;
     const float baseDt = 1.f / hz;
     Options runOpt = options;
     runOpt.width = options.width ? options.width : 960u;
@@ -343,32 +332,53 @@ void testHairSync(const Options& options, Scene& scene, Validation& validation) 
     SceneHairController hair(gpu, renderer, scene);
     Navigation navigation{scene.camera(0)};
 
+    const uint32_t fallbackObj = hair.fallbackObjectIndex();
+    if (fallbackObj == UINT32_MAX) {
+        std::cout << "Hair sync note: groom has no fallback mesh; skipping fallback/strand exclusivity check\n";
+        if (plan.requireFallbackCheck) {
+            throw std::runtime_error("Hair sync selftest requires a groom with a fallback mesh");
+        }
+    }
     Buffer probeStaging;
     if (hair.hasProbeStrand()) {
         probeStaging.create(gpu, sizeof(glm::vec4), VK_BUFFER_USAGE_TRANSFER_DST_BIT, Memory::readback);
+    } else {
+        std::cout << "Hair sync note: groom has no render strands; skipping GPU root buffer probe\n";
+        if (plan.requireRootProbe) {
+            throw std::runtime_error("Hair sync selftest requires a groom with render strands for root buffer probe");
+        }
     }
 
-    auto inWindow = [](float t, const HairSyncWindow& w) {
-        return w.endSeconds > w.startSeconds && t >= w.startSeconds && t < w.endSeconds;
+    struct WindowStats {
+        uint32_t visibleFrames{};
+        uint32_t hiddenFrames{};
+        uint32_t resets{};
+        double maxPosMm{};
+        double sumPosMm{};
+        double maxPrevPosMm{};
+        double maxRootProbeMm{};
+        double maxRotDeg{};
+        double sumRotDeg{};
+        bool sawVisible{};
+        bool sawHiddenAfterVisible{};
+        bool sawVisibleAfterHidden{};
+        bool hasMotionStart{};
+        glm::vec3 startPos{};
+        glm::vec3 endPos{};
+        glm::quat lastRot{1.f, 0.f, 0.f, 0.f};
+        double accumTurnDeg{};
     };
+    std::vector<WindowStats> stats(plan.windows.size());
+    std::vector<uint32_t> capSaved(plan.captures.size(), 0u);
+    std::vector<float> capNext(plan.captures.size(), 0.f);
+    for (size_t i = 0; i < plan.captures.size(); ++i) capNext[i] = plan.captures[i].startSeconds;
 
-    double walkMaxMm = 0.0, walkSumMm = 0.0, walkRootMaxMm = 0.0;
-    double turnMaxMm = 0.0, turnRootMaxMm = 0.0, turnMaxDeg = 0.0, turnSumDeg = 0.0;
-    double hitchMaxMm = 0.0, hitchRootMaxMm = 0.0, hitchMaxDeg = 0.0;
-    double postWalkMaxMm = 0.0, postWalkRootMaxMm = 0.0;
-    uint32_t walkFrames = 0u, turnFrames = 0u, hitchFrames = 0u, hitchResets = 0u;
-    uint32_t distanceFrames = 0u, distanceResets = 0u, postWalkFrames = 0u;
     uint32_t neitherFrames = 0u, bothFrames = 0u;
-    bool sawStrandsInDistance = false, sawCardsReturn = false, sawStrandsReturn = false;
     bool hitchInjected = false;
-    uint32_t walkSaved = 0u, turnSaved = 0u;
-    float nextWalkCapture = plan.walkCaptureStart;
-    float nextTurnCapture = plan.turnCaptureStart;
+    bool prevFrameHadStrands = false;
+    glm::mat4 prevBodyHead{1.f};
     float seconds = 0.f;
     uint32_t frameIndex = 0u;
-    const uint32_t fallbackObj = hair.fallbackObjectIndex();
-    const bool hasDistancePhase = plan.distance.endSeconds > plan.distance.startSeconds;
-    const bool hasPostWalkPhase = plan.postReturnWalk.endSeconds > plan.postReturnWalk.startSeconds;
 
     while (seconds < plan.endSeconds) {
         float dt = baseDt;
@@ -381,13 +391,18 @@ void testHairSync(const Options& options, Scene& scene, Validation& validation) 
 
         const Input input = plan.inputAt(frameTime, dt, frameIndex);
 
-        const bool wantWalkSave = !runOpt.capture.empty() && plan.walkCaptureEnd > plan.walkCaptureStart &&
-                                  walkSaved < plan.maxCapturesPerPhase &&
-                                  seconds >= nextWalkCapture && seconds < plan.walkCaptureEnd;
-        const bool wantTurnSave = !runOpt.capture.empty() && plan.turnCaptureEnd > plan.turnCaptureStart &&
-                                  turnSaved < plan.maxCapturesPerPhase &&
-                                  seconds >= nextTurnCapture && seconds < plan.turnCaptureEnd;
-        const bool wantSave = wantWalkSave || wantTurnSave;
+        size_t saveCaptureIdx = plan.captures.size();
+        if (!runOpt.capture.empty()) {
+            for (size_t ci = 0; ci < plan.captures.size(); ++ci) {
+                const auto& c = plan.captures[ci];
+                if (c.endSeconds > c.startSeconds && capSaved[ci] < c.maxFrames &&
+                    seconds >= capNext[ci] && seconds < c.endSeconds) {
+                    saveCaptureIdx = ci;
+                    break;
+                }
+            }
+        }
+        const bool wantSave = saveCaptureIdx < plan.captures.size();
 
         auto camera = navigation.advance(scene, input, dt, seconds, false, renderer.settings.hours);
         hair.update(scene, camera, dt, seconds, false);
@@ -396,111 +411,127 @@ void testHairSync(const Options& options, Scene& scene, Validation& validation) 
 
         const bool strandsVisible = hair.visible();
         if (fallbackObj != UINT32_MAX) {
-            const bool cardsVisible = !scene.objects.at(fallbackObj).hidden;
-            if (!strandsVisible && !cardsVisible) ++neitherFrames;
-            if (strandsVisible && cardsVisible) ++bothFrames;
+            const bool fallbackVisible = !scene.objects.at(fallbackObj).hidden;
+            if (!strandsVisible && !fallbackVisible) ++neitherFrames;
+            if (strandsVisible && fallbackVisible) ++bothFrames;
         }
 
-        double posErrMm = 0.0, rotErrDeg = 0.0, rootErrMm = 0.0;
+        const glm::mat4 bodyHead = hair.bodyHeadTransform(scene);
+        const glm::vec3 bodyPos = glm::vec3(bodyHead[3]);
+        const glm::quat bodyRot = extractRotationMatrix(bodyHead);
+
+        double posErrMm = 0.0, prevPosErrMm = 0.0, rotErrDeg = 0.0, rootErrMm = 0.0;
+        const bool checkPrevHead = strandsVisible && prevFrameHadStrands && !hair.lastResetHistory();
         if (strandsVisible) {
             const glm::mat4 hairHead = hair.drawnHeadTransform();
-            const glm::mat4 bodyHead = hair.bodyHeadTransform(scene);
-            posErrMm = static_cast<double>(glm::length(glm::vec3(hairHead[3]) - glm::vec3(bodyHead[3]))) * 1000.0;
+            posErrMm = static_cast<double>(glm::length(glm::vec3(hairHead[3]) - bodyPos)) * 1000.0;
             const glm::quat qHair = extractRotationMatrix(hairHead);
-            const glm::quat qBody = extractRotationMatrix(bodyHead);
-            const double dotQ = std::clamp(std::abs(static_cast<double>(glm::dot(qHair, qBody))), 0.0, 1.0);
+            const double dotQ = std::clamp(std::abs(static_cast<double>(glm::dot(qHair, bodyRot))), 0.0, 1.0);
             rotErrDeg = glm::degrees(2.0 * std::acos(dotQ));
+            if (checkPrevHead) {
+                const glm::mat4 hairPrevHead = hair.previousDrawnHeadTransform();
+                prevPosErrMm = static_cast<double>(glm::length(glm::vec3(hairPrevHead[3]) - glm::vec3(prevBodyHead[3]))) * 1000.0;
+            }
             if (hair.hasProbeStrand()) {
                 hair.readProbeStrandRootErrorMm(gpu, probeStaging, scene, rootErrMm);
             }
         }
 
-        if (inWindow(frameTime, plan.walk)) {
-            walkMaxMm = std::max(walkMaxMm, posErrMm);
-            walkRootMaxMm = std::max(walkRootMaxMm, rootErrMm);
-            walkSumMm += posErrMm;
-            ++walkFrames;
-        } else if (inWindow(frameTime, plan.turn)) {
-            turnMaxMm = std::max(turnMaxMm, posErrMm);
-            turnRootMaxMm = std::max(turnRootMaxMm, rootErrMm);
-            turnMaxDeg = std::max(turnMaxDeg, rotErrDeg);
-            turnSumDeg += rotErrDeg;
-            ++turnFrames;
-        } else if (inWindow(frameTime, plan.hitch) && hitchInjected) {
-            hitchMaxMm = std::max(hitchMaxMm, posErrMm);
-            hitchRootMaxMm = std::max(hitchRootMaxMm, rootErrMm);
-            hitchMaxDeg = std::max(hitchMaxDeg, rotErrDeg);
-            if (hair.lastResetHistory()) ++hitchResets;
-            ++hitchFrames;
-        } else if (inWindow(frameTime, plan.distance)) {
-            if (strandsVisible) {
-                sawStrandsInDistance = true;
-                if (sawCardsReturn) sawStrandsReturn = true;
-            } else if (sawStrandsInDistance) {
-                sawCardsReturn = true;
+        for (size_t wi = 0; wi < plan.windows.size(); ++wi) {
+            const auto& w = plan.windows[wi];
+            if (!(w.endSeconds > w.startSeconds && frameTime >= w.startSeconds && frameTime < w.endSeconds)) continue;
+            auto& st = stats[wi];
+            if (!st.hasMotionStart) {
+                st.startPos = st.endPos = bodyPos;
+                st.lastRot = bodyRot;
+                st.hasMotionStart = true;
+            } else {
+                st.endPos = bodyPos;
+                const double stepDot = std::clamp(std::abs(static_cast<double>(glm::dot(st.lastRot, bodyRot))), 0.0, 1.0);
+                st.accumTurnDeg += glm::degrees(2.0 * std::acos(stepDot));
+                st.lastRot = bodyRot;
             }
-            if (hair.lastResetHistory()) ++distanceResets;
-            ++distanceFrames;
-        } else if (inWindow(frameTime, plan.postReturnWalk)) {
-            postWalkMaxMm = std::max(postWalkMaxMm, posErrMm);
-            postWalkRootMaxMm = std::max(postWalkRootMaxMm, rootErrMm);
-            ++postWalkFrames;
+            if (hair.lastResetHistory()) ++st.resets;
+            if (strandsVisible) {
+                ++st.visibleFrames;
+                st.maxPosMm = std::max(st.maxPosMm, posErrMm);
+                st.sumPosMm += posErrMm;
+                if (checkPrevHead) st.maxPrevPosMm = std::max(st.maxPrevPosMm, prevPosErrMm);
+                st.maxRootProbeMm = std::max(st.maxRootProbeMm, rootErrMm);
+                st.maxRotDeg = std::max(st.maxRotDeg, rotErrDeg);
+                st.sumRotDeg += rotErrDeg;
+                st.sawVisible = true;
+                if (st.sawHiddenAfterVisible) st.sawVisibleAfterHidden = true;
+            } else {
+                ++st.hiddenFrames;
+                if (st.sawVisible) st.sawHiddenAfterVisible = true;
+            }
         }
 
-        if (wantWalkSave) {
-            renderer.save(runOpt.capture + "_walk_" + std::to_string(walkSaved) + ".png");
-            ++walkSaved;
-            nextWalkCapture += plan.captureInterval;
-        } else if (wantTurnSave) {
-            renderer.save(runOpt.capture + "_turn_" + std::to_string(turnSaved) + ".png");
-            ++turnSaved;
-            nextTurnCapture += plan.captureInterval;
+        prevFrameHadStrands = strandsVisible;
+        prevBodyHead = bodyHead;
+
+        if (wantSave) {
+            const auto& c = plan.captures[saveCaptureIdx];
+            renderer.save(runOpt.capture + c.suffix + std::to_string(capSaved[saveCaptureIdx]) + ".png");
+            ++capSaved[saveCaptureIdx];
+            capNext[saveCaptureIdx] += c.intervalSeconds;
         }
         ++frameIndex;
     }
 
-    const double walkMeanMm = walkFrames ? walkSumMm / double(walkFrames) : 0.0;
-    const double turnMeanDeg = turnFrames ? turnSumDeg / double(turnFrames) : 0.0;
-    std::cout << "Hair sync (" << hz << " Hz, window-like frame times, no window): "
-              << "walk(n=" << walkFrames << ", mean=" << walkMeanMm << " mm, max=" << walkMaxMm
-              << " mm, rootMax=" << walkRootMaxMm << " mm), "
-              << "turn(n=" << turnFrames << ", maxPos=" << turnMaxMm << " mm, rootMax=" << turnRootMaxMm
-              << " mm, meanRot=" << turnMeanDeg << " deg, maxRot=" << turnMaxDeg << " deg), "
-              << "hitch(n=" << hitchFrames << ", maxPos=" << hitchMaxMm << " mm, rootMax=" << hitchRootMaxMm
-              << " mm, maxRot=" << hitchMaxDeg << " deg, resets=" << hitchResets << "), "
-              << "distance(n=" << distanceFrames << ", cardsReturn=" << sawCardsReturn
-              << ", strandsReturn=" << sawStrandsReturn << ", resets=" << distanceResets
-              << ", neither=" << neitherFrames << ", both=" << bothFrames << "), "
-              << "postWalk(n=" << postWalkFrames << ", maxPos=" << postWalkMaxMm
-              << " mm, rootMax=" << postWalkRootMaxMm << " mm)\n";
+    std::cout << "Hair sync (" << hz << " Hz, window-like frame times, no window):";
+    std::string failure;
+    auto addFail = [&](const std::string& msg) {
+        if (!failure.empty()) failure += "; ";
+        failure += msg;
+    };
+    if (neitherFrames > 0u || bothFrames > 0u) {
+        addFail("exclusivity(neither=" + std::to_string(neitherFrames) + ", both=" + std::to_string(bothFrames) + ")");
+    }
+    for (size_t wi = 0; wi < plan.windows.size(); ++wi) {
+        const auto& w = plan.windows[wi];
+        const auto& st = stats[wi];
+        const double meanPos = st.visibleFrames ? st.sumPosMm / double(st.visibleFrames) : 0.0;
+        const double travelM = st.hasMotionStart ? static_cast<double>(glm::length(st.endPos - st.startPos)) : 0.0;
+        std::cout << " " << w.name << "(vis=" << st.visibleFrames << ", hid=" << st.hiddenFrames
+                  << ", meanPos=" << meanPos << " mm, maxPos=" << st.maxPosMm << " mm, prevMax=" << st.maxPrevPosMm
+                  << " mm, rootMax=" << st.maxRootProbeMm << " mm, maxRot=" << st.maxRotDeg << " deg, resets="
+                  << st.resets << ", travel=" << travelM << " m, turn=" << st.accumTurnDeg << " deg";
+        if (w.requireHiddenAndReturn) {
+            std::cout << ", hiddenReturn=" << st.sawHiddenAfterVisible << ", visReturn=" << st.sawVisibleAfterHidden;
+        }
+        std::cout << ")";
 
-    const bool failed =
-        walkFrames < 10u || turnFrames < 10u || hitchFrames < 2u ||
-        walkMaxMm > 0.5 || walkRootMaxMm > 0.5 ||
-        turnMaxMm > 1.0 || turnRootMaxMm > 1.0 || turnMaxDeg > 1.5 ||
-        hitchMaxMm > 1.0 || hitchRootMaxMm > 1.0 || hitchMaxDeg > 1.5 || hitchResets > 0u ||
-        neitherFrames > 0u || bothFrames > 0u ||
-        (hasDistancePhase && (distanceFrames < 10u || !sawCardsReturn || !sawStrandsReturn || distanceResets != 1u)) ||
-        (hasPostWalkPhase && (postWalkFrames < 5u || postWalkMaxMm > 0.5 || postWalkRootMaxMm > 0.5));
-    if (failed) {
-        throw std::runtime_error(
-            "Hair sync selftest failed at " + std::to_string(hz) + " Hz: "
-            "walkMaxMm=" + std::to_string(walkMaxMm) +
-            ", walkRootMaxMm=" + std::to_string(walkRootMaxMm) +
-            ", turnMaxMm=" + std::to_string(turnMaxMm) +
-            ", turnRootMaxMm=" + std::to_string(turnRootMaxMm) +
-            ", turnMaxDeg=" + std::to_string(turnMaxDeg) +
-            ", hitchMaxMm=" + std::to_string(hitchMaxMm) +
-            ", hitchRootMaxMm=" + std::to_string(hitchRootMaxMm) +
-            ", hitchMaxDeg=" + std::to_string(hitchMaxDeg) +
-            ", hitchResets=" + std::to_string(hitchResets) +
-            ", cardsReturn=" + std::to_string(sawCardsReturn) +
-            ", strandsReturn=" + std::to_string(sawStrandsReturn) +
-            ", distanceResets=" + std::to_string(distanceResets) +
-            ", neitherFrames=" + std::to_string(neitherFrames) +
-            ", bothFrames=" + std::to_string(bothFrames) +
-            ", postWalkMaxMm=" + std::to_string(postWalkMaxMm) +
-            ", postWalkRootMaxMm=" + std::to_string(postWalkRootMaxMm));
+        const bool winFail =
+            st.visibleFrames < w.minVisibleFrames ||
+            (w.requireAllVisible && st.hiddenFrames > 0u) ||
+            (w.requireHiddenAndReturn && (!st.sawHiddenAfterVisible || !st.sawVisibleAfterHidden)) ||
+            (w.expectedResets >= 0 && static_cast<int>(st.resets) != w.expectedResets) ||
+            (w.maxPosMm > 0.0 && st.maxPosMm > w.maxPosMm) ||
+            (w.maxPrevPosMm > 0.0 && st.maxPrevPosMm > w.maxPrevPosMm) ||
+            (w.maxRootProbeMm > 0.0 && st.maxRootProbeMm > w.maxRootProbeMm) ||
+            (w.maxRotDeg > 0.0 && st.maxRotDeg > w.maxRotDeg) ||
+            (w.minTravelMeters > 0.0 && travelM < w.minTravelMeters) ||
+            (w.minTurnDegrees > 0.0 && st.accumTurnDeg < w.minTurnDegrees);
+        if (winFail) {
+            addFail(w.name + "(vis=" + std::to_string(st.visibleFrames) +
+                    ", hid=" + std::to_string(st.hiddenFrames) +
+                    ", maxPosMm=" + std::to_string(st.maxPosMm) +
+                    ", maxPrevPosMm=" + std::to_string(st.maxPrevPosMm) +
+                    ", maxRootProbeMm=" + std::to_string(st.maxRootProbeMm) +
+                    ", maxRotDeg=" + std::to_string(st.maxRotDeg) +
+                    ", resets=" + std::to_string(st.resets) +
+                    ", travelM=" + std::to_string(travelM) +
+                    ", turnDeg=" + std::to_string(st.accumTurnDeg) +
+                    ", hidRet=" + std::to_string(st.sawHiddenAfterVisible) +
+                    ", visRet=" + std::to_string(st.sawVisibleAfterHidden) + ")");
+        }
+    }
+    std::cout << " [exclusivity: neither=" << neitherFrames << ", both=" << bothFrames << "]\n";
+
+    if (!failure.empty()) {
+        throw std::runtime_error("Hair sync selftest failed at " + std::to_string(hz) + " Hz: " + failure);
     }
 }
 
@@ -638,10 +669,18 @@ void run(const Options& options, Scene scene) {
     struct Shutdown {
         ~Shutdown() { SDL_Quit(); }
     } shutdown;
-    if (options.testHairSync) testHairSync(options, scene, validation);
-    else if (options.capture.empty()) desktop(options, scene, validation);
+    if (options.capture.empty()) desktop(options, scene, validation);
     else capture(options, scene, validation);
     validation.check();
     if (options.testWindow) std::cout << "Window self-test passed" << std::endl;
+}
+
+void runHairSyncCheck(const Options& options, Scene scene, const SyncCheckPlan& plan) {
+    Validation validation;
+    struct Shutdown {
+        ~Shutdown() { SDL_Quit(); }
+    } shutdown;
+    testHairSync(options, scene, plan, validation);
+    validation.check();
 }
 } // namespace tatara

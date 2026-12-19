@@ -193,6 +193,7 @@ public:
     };
     // Predict whether any hair screen crop is visible for the upcoming frame (reads back live bounds).
     bool predictScreenCropActive(const glm::mat4& vp, uint32_t renderWidth, uint32_t renderHeight);
+    bool waitingForResetPose() const;
     void prepare(const FrameView& view);
 
     // Conservative world-space AABB(s) for shadow dirty boxes: includes the previous drawn world box

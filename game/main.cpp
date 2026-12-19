@@ -23,7 +23,8 @@ int main(int argc, char** argv) try {
     std::filesystem::path art, script;
     std::string scene;
     std::optional<float> lightAzimuthDeg;
-    bool requestedScale = false, timeSet = false, framesSet = false, strandHair = false;
+    bool requestedScale = false, timeSet = false, framesSet = false, strandHair = false, testHairSync = false;
+    float testHairSyncHz = 0.f;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         auto value = [&]() -> std::string_view {
@@ -101,41 +102,39 @@ int main(int argc, char** argv) try {
         } else if (arg == "--selftest") {
             auto mode = value();
             if (mode == "window") options.testWindow = true;
-            else if (mode == "hair-sync") options.testHairSync = true;
+            else if (mode == "hair-sync") testHairSync = true;
             else throw std::runtime_error("Unknown selftest: " + std::string(mode));
         } else if (arg == "--sync-hz") {
-            options.testHairSyncHz = number(value(), 15.f, 240.f);
+            testHairSyncHz = number(value(), 15.f, 240.f);
         } else throw std::runtime_error("Unknown argument: " + std::string(arg));
     }
     if (!options.capture.empty() && options.testWindow)
         throw std::runtime_error("--capture and --selftest window are mutually exclusive");
-    if (options.testWindow && options.testHairSync)
+    if (options.testWindow && testHairSync)
         throw std::runtime_error("--selftest window and --selftest hair-sync are mutually exclusive");
-    if (options.testHairSyncHz > 0.f && !options.testHairSync)
+    if (testHairSyncHz > 0.f && !testHairSync)
         throw std::runtime_error("--sync-hz needs --selftest hair-sync");
-    if (!options.testHairSync && options.capture.empty() &&
+    if (!testHairSync && options.capture.empty() &&
         (!options.timings.empty() || options.warmup || options.referenceShadowSamples || options.poisonFrame))
         throw std::runtime_error("--timings, --warmup, --reference-shadows and --poison-history need --capture");
     if (options.referenceShadowSeed && !options.referenceShadowSamples)
         throw std::runtime_error("--reference-seed needs --reference-shadows");
     if (!script.empty()) options.script = yard::readScript(script);
-    if (options.capture.empty() && !options.testHairSync && framesSet) options.maxWindowFrames = options.frames;
-    if ((!options.capture.empty() || options.testHairSync) && !requestedScale) options.renderScale.automatic = false;
-    if (options.testHairSync && options.testHairSyncHz == 0.f) {
+    if (options.capture.empty() && !testHairSync && framesSet) options.maxWindowFrames = options.frames;
+    if ((!options.capture.empty() || testHairSync) && !requestedScale) options.renderScale.automatic = false;
+    if (testHairSync && testHairSyncHz == 0.f) {
         const std::string baseCapture = options.capture;
         for (float hz : {45.f, 90.f, 144.f}) {
             tatara::Options runOpt = options;
-            runOpt.testHairSyncHz = hz;
-            runOpt.hairSyncPlan = yard::hairSyncPlan();
             runOpt.capture = (hz == 90.f) ? baseCapture : std::string{};
             auto world = yard::open(runOpt, art, scene, timeSet, lightAzimuthDeg, strandHair);
-            tatara::run(runOpt, std::move(world));
+            tatara::runHairSyncCheck(runOpt, std::move(world), yard::hairSyncPlan(hz));
         }
         return 0;
     }
-    if (options.testHairSync) options.hairSyncPlan = yard::hairSyncPlan();
     auto world = yard::open(options, art, scene, timeSet, lightAzimuthDeg, strandHair);
-    tatara::run(options, std::move(world));
+    if (testHairSync) tatara::runHairSyncCheck(options, std::move(world), yard::hairSyncPlan(testHairSyncHz));
+    else tatara::run(options, std::move(world));
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "Horimono: " << e.what() << '\n';

@@ -1128,6 +1128,10 @@ bool HairRenderer::predictScreenCropActive(const glm::mat4& vp, uint32_t renderW
     return crop.z > 0u && crop.w > 0u;
 }
 
+bool HairRenderer::waitingForResetPose() const {
+    return impl_->sim.waitingForResetPose();
+}
+
 void HairRenderer::prepare(const FrameView& view) {
     impl_->view = view;
     impl_->readBackLiveBounds();

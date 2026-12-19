@@ -103,7 +103,6 @@ struct Object {
 struct SimulationTickPose {
     glm::mat4 root{1};
     std::vector<glm::mat4> skinJoints; // Subject rig joint palette at this tick
-    float seconds{};                   // Simulation time of this fixed tick
 };
 
 // Fixed-step tick stream produced by a scene's update callback for downstream GPU solvers.
@@ -227,6 +226,8 @@ struct Scene {
     std::function<void(Frame)> update;
     std::function<glm::vec3()> subjectPosition;
     std::optional<StrandHairAttachment> strandHair;
+    // Set by any simulated attachment (hair, cloth, etc.) that steps on the character's fixed clock.
+    bool wantsSimSteps = false;
     SimulationStepStream simSteps;
 
     void advance(float dt, float seconds, Input input = {}, float hours = 12) {
@@ -236,8 +237,9 @@ struct Scene {
         simSteps.ticks.clear();
         if (!update) return;
         for (auto& object : objects) object.previous = object.transform;
+        const bool recordSimSteps = wantsSimSteps || strandHair.has_value();
         update({dt, seconds, objects, materials, joints, input, hours, &wind.focus,
-                strandHair ? &simSteps : nullptr});
+                recordSimSteps ? &simSteps : nullptr});
     }
 };
 

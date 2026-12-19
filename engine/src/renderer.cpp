@@ -233,7 +233,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed, bool hair
         displayFormat = format;
     }
     windowed_ = windowed;
-    graphHasHair_ = hair_ && hair_->config().visible;
+    graphHasHair_ = hair_ && hair_->config().visible && !hair_->waitingForResetPose();
     graphHasHairComposite_ = graphHasHair_ && hairComposite;
     graph = std::make_unique<FrameGraph>(gpu_);
     VkImageUsageFlags historyUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -1074,13 +1074,17 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     const bool displayChanged = outputSize.width != output.width || outputSize.height != output.height ||
                                 format != displayFormat;
     const bool hairVisible = hair_ && hair_->config().visible;
+    const bool hairWaitingPose = hairVisible && hair_->waitingForResetPose();
+    const bool hairActive = hairVisible && !hairWaitingPose;
     const float cropAspect = size.height > 0u ? static_cast<float>(size.width) / static_cast<float>(size.height) : 1.0f;
-    const bool hairCropActive = hairVisible &&
+    const bool hairCropActive = hairActive &&
                                 hair_->predictScreenCropActive(camera.viewProjection(cropAspect), size.width, size.height);
-    // Turn the hair composite on at once when hair enters view, and wait HairRenderer::kCropIdleDelayFrames
-    // of empty crops before tearing it down so crossing a screen edge does not trigger repeated graph rebuilds.
+    // Turn the hair composite on at once when hair enters view; treat waitingForResetPose() like hidden
+    // hair so hair passes, composite, and card-hiding turn off at once (avoiding unwritten composite
+    // targets, flushing the vacated shadow box, and resetting temporal state); wait
+    // HairRenderer::kCropIdleDelayFrames of empty crops before tearing down an active composite off-screen.
     bool hairComposite = false;
-    if (!hairVisible) {
+    if (!hairActive) {
         hairEmptyCropFrames_ = 0u;
         hairComposite = false;
     } else if (hairCropActive) {
@@ -1094,12 +1098,12 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
         hairEmptyCropFrames_ = 0u;
         hairComposite = false;
     }
-    const bool hairToggled = graph && (graphHasHair_ != hairVisible);
+    const bool hairToggled = graph && (graphHasHair_ != hairActive);
     const bool hairCompositeToggled = graph && (graphHasHairComposite_ != hairComposite);
     if (hairToggled) acceleration.invalidateTop();
     if (!graph || displayChanged || hairToggled || hairCompositeToggled ||
         graph->size().width != size.width || graph->size().height != size.height) {
-        if (hair_ && ((!hairVisible && graphHasHair_) || (!hairComposite && graphHasHairComposite_)))
+        if (hair_ && ((!hairActive && graphHasHair_) || (!hairComposite && graphHasHairComposite_)))
             hair_->resetTemporalState();
         // A render scale change (or mid-run hair attach/detach/visibility/crop toggle) keeps the projection
         // and jitter sequence. Keep the last result and its actual layout alive until sampled.

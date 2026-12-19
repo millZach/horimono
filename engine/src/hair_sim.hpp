@@ -178,6 +178,14 @@ struct HairClockResult {
     float displayAlpha = 1.f;
     bool resetOccurred = false;
 };
+// Advance a hair solver from a character's outer fixed-step tick stream (Scene::simSteps):
+// converts each tick's skinning palette back to rig-local modelJoints via bindMatrices,
+// steps FixedStepDriver::stepTick() once per tick, and returns displayAlpha + reset flag.
+HairClockResult stepClockedHair(FixedStepDriver& driver, const SimulationStepStream& stream,
+                                std::span<const glm::mat4> bindMatrices,
+                                const SimPose& displayPose, bool visible, bool waitingForResetPose,
+                                const WindField& wind, SimSolver& solver,
+                                std::vector<glm::mat4>& tickModelJoints);
 HairClockResult stepUnclockedHair(FixedStepDriver& driver, float dt, bool fixedCapture,
                                   const SimPose& pose, const WindField& wind, SimSolver& solver);
 } // namespace tatara

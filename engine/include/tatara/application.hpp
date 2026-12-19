@@ -30,37 +30,10 @@ struct RenderScale {
     float budgetMs = 13.3f;
 };
 
-struct HairSyncWindow {
-    float startSeconds = 0.f;
-    float endSeconds = 0.f;
-};
-
-// Game-supplied script and measurement windows for --selftest hair-sync (keeps button meanings out of engine/).
-struct HairSyncPlan {
-    float endSeconds = 0.f;
-    float hitchAtSeconds = -1.f;
-    float hitchDt = 0.f;
-    HairSyncWindow walk{};
-    HairSyncWindow turn{};
-    HairSyncWindow hitch{};
-    HairSyncWindow distance{};
-    HairSyncWindow postReturnWalk{};
-    float walkCaptureStart = -1.f;
-    float walkCaptureEnd = -1.f;
-    float turnCaptureStart = -1.f;
-    float turnCaptureEnd = -1.f;
-    float captureInterval = 0.10f;
-    uint32_t maxCapturesPerPhase = 8u;
-    std::function<Input(float seconds, float dt, uint32_t frameIndex)> inputAt{};
-};
-
 struct Options {
     std::string title;
     bool validate = false;
     bool testWindow = false;
-    bool testHairSync = false;
-    float testHairSyncHz = 0.f;
-    HairSyncPlan hairSyncPlan{};
     std::string dumpGraph{}, capture{}, timings{}, camera{};
     uint32_t width = 1920, height = 1080, frames = 64, maxWindowFrames = 0, warmup = 0, poisonFrame = 0;
     uint32_t referenceShadowSamples = 0, referenceShadowSeed = 0;
@@ -68,8 +41,47 @@ struct Options {
     RenderScale renderScale{};
     std::function<Input(uint32_t)> script{};
 };
+
+// Generic measurement window and plan for headless strand-hair sync verification (caller supplies names & limits).
+struct SyncCheckWindow {
+    std::string name;
+    float startSeconds = 0.f;
+    float endSeconds = 0.f;
+    uint32_t minVisibleFrames = 1u;
+    bool requireAllVisible = true;
+    bool requireHiddenAndReturn = false;
+    int expectedResets = -1;
+    double maxPosMm = -1.0;
+    double maxPrevPosMm = -1.0;
+    double maxRootProbeMm = -1.0;
+    double maxRotDeg = -1.0;
+    double minTravelMeters = 0.0;
+    double minTurnDegrees = 0.0;
+};
+
+struct SyncCheckCapture {
+    std::string suffix;
+    float startSeconds = 0.f;
+    float endSeconds = 0.f;
+    float intervalSeconds = 0.10f;
+    uint32_t maxFrames = 8u;
+};
+
+struct SyncCheckPlan {
+    float hz = 90.f;
+    float endSeconds = 0.f;
+    float hitchAtSeconds = -1.f;
+    float hitchDt = 0.f;
+    bool requireFallbackCheck = true;
+    bool requireRootProbe = true;
+    std::vector<SyncCheckWindow> windows;
+    std::vector<SyncCheckCapture> captures;
+    std::function<Input(float seconds, float dt, uint32_t frameIndex)> inputAt{};
+};
+
 std::filesystem::path executableDirectory();
 
 // The renderer takes ownership so it can release geometry as it uploads.
 void run(const Options& options, Scene scene);
+void runHairSyncCheck(const Options& options, Scene scene, const SyncCheckPlan& plan);
 } // namespace tatara

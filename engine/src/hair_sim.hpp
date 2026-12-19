@@ -149,6 +149,8 @@ public:
 
     glm::mat4 headTransform() const;
     glm::mat4 previousHeadTransform() const;
+    // Head transform that the upcoming recordExpand/recordDisplay call will produce for displayAlpha.
+    glm::mat4 nextHeadTransform(float displayAlpha) const;
 
     const HairSimConfig& config() const;
     void setConfig(HairSimConfig config);

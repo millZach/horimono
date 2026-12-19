@@ -1666,6 +1666,131 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         }
     }
 
+    // 7. Round 4A item 2: verify moving strand hair refreshes its sun shadow at once via ShadowDirtyList
+    //    (fast dirty box boxStep = -1.0 before sortFastFirst). Place a bright sunlit plaster wall directly
+    //    behind the hair and move mannequin head/body far off-screen so ONLY the hair casts shadow on the wall.
+    //    Evaluate on frame 20 (the exact move frame) for BOTH vacated old shadow clearing AND new shadow appearing.
+    double shadowLagMean = 0.0;
+    double shadowLagFrac = 0.0;
+    double newShadowLagMean = 0.0;
+    uint32_t oldShadowPx = 0u;
+    uint32_t newShadowPx = 0u;
+    {
+        constexpr uint32_t kSW = 640u, kSH = 360u;
+        const glm::vec3 wallSun = glm::normalize(glm::vec3(0.32f, 0.28f, 0.90f));
+        auto makeShadowWallScene = [&]() {
+            Scene sc = buildHairTestScene(wallSun, false, nullptr, true);
+            // Replace far-away floor with a bright sunlit plaster wall at z = -0.55 m directly behind hair.
+            Mesh wall{};
+            wall.objectCount = 1u;
+            appendBox(wall, {0.0f, kHeadBindY, -0.55f}, {2.5f, 1.8f, 0.05f}, 1u);
+            sc.meshes[0] = std::move(wall);
+            // Move mannequin head and torso far underground so ONLY the strand hair casts shadow on the wall.
+            const glm::mat4 hiddenPos = glm::translate(glm::mat4(1.0f), {0.0f, -20.0f, 0.0f});
+            sc.objects[1].transform = sc.objects[1].previous = hiddenPos;
+            sc.objects[2].transform = sc.objects[2].previous = hiddenPos;
+            return sc;
+        };
+        Camera sCam;
+        sCam.eye = {0.0f, kHeadBindY - 0.02f, 1.35f};
+        sCam.verticalFov = 38.0f;
+        sCam.aimAt({0.0f, kHeadBindY - 0.02f, -0.55f});
+        Options sOpt = makeCaptureOptions(kSW, kSH);
+
+        const glm::mat4 leftRoot = glm::translate(glm::mat4(1.0f), {-0.24f, 0.0f, 0.0f});
+        const glm::mat4 rightRoot = glm::translate(glm::mat4(1.0f), {0.30f, 0.0f, 0.0f});
+
+        // Pin guide points rigidly so the 0.54 m single-tick jump tests pure sun-shadow history refresh
+        // without strand-tip inertia shifting the shadow silhouette relative to the stationary reference.
+        GroomAsset rigidGroom = bundle.groom;
+        for (auto& gp : rigidGroom.guidePoints) gp.invMass = 0.0f;
+
+        // Run A: hair settles at leftRoot for 20 frames (full shadowHistory confidence), then jumps to rightRoot on f=20.
+        std::vector<uint8_t> beforeMoveRgba, afterMoveRgba;
+        {
+            Scene sc = makeShadowWallScene();
+            Renderer r(gpu, sc, sOpt);
+            HairSimGpu simS(gpu, rigidGroom);
+            FixedStepDriver drvS;
+            ScriptWind wZero;
+            drvS.stepTick(rig.pose(leftRoot, 0.0f), wZero, simS);
+            r.attachHair(&simS, bundle.localMin, bundle.localMax);
+            HairFrameConfig hCfg{};
+            hCfg.activeStrandCount = 20000u;
+            hCfg.domSize = 512u;
+            r.setHairConfig(hCfg);
+            for (uint32_t f = 0; f < 21u; ++f) {
+                const glm::mat4 root = f < 20u ? leftRoot : rightRoot;
+                drvS.stepTick(rig.pose(root, static_cast<float>(f + 1u) / 60.0f), wZero, simS);
+                r.draw(sCam, nullptr, f == 19u || f == 20u, 1.0f / 60.0f);
+                if (f == 19u) r.copyCapturedRgba(beforeMoveRgba);
+                if (f == 20u) r.copyCapturedRgba(afterMoveRgba);
+            }
+        }
+
+        // Run B: stationary reference at rightRoot for all 21 frames (exact same frame index 20).
+        std::vector<uint8_t> refRightRgba;
+        {
+            Scene sc = makeShadowWallScene();
+            Renderer r(gpu, sc, sOpt);
+            HairSimGpu simS(gpu, rigidGroom);
+            FixedStepDriver drvS;
+            ScriptWind wZero;
+            drvS.stepTick(rig.pose(rightRoot, 0.0f), wZero, simS);
+            r.attachHair(&simS, bundle.localMin, bundle.localMax);
+            HairFrameConfig hCfg{};
+            hCfg.activeStrandCount = 20000u;
+            hCfg.domSize = 512u;
+            r.setHairConfig(hCfg);
+            for (uint32_t f = 0; f < 21u; ++f) {
+                drvS.stepTick(rig.pose(rightRoot, static_cast<float>(f + 1u) / 60.0f), wZero, simS);
+                r.draw(sCam, nullptr, f == 20u, 1.0f / 60.0f);
+                if (f == 20u) r.copyCapturedRgba(refRightRgba);
+            }
+        }
+
+        // Evaluate (a) vacated old shadow pixels (where leftRoot cast shadow in beforeMoveRgba and refRightRgba is sunlit)
+        // and (b) newly cast shadow pixels (where rightRoot casts shadow in refRightRgba and beforeMoveRgba was sunlit).
+        double lagSum = 0.0;
+        double newLagSum = 0.0;
+        uint32_t lagPx = 0u;
+        for (uint32_t y = 40u; y < kSH - 40u; ++y) {
+            for (uint32_t x = 40u; x < kSW - 40u; ++x) {
+                const size_t i = (size_t(y) * kSW + x) * 4u;
+                const double lBefore = 0.2126 * beforeMoveRgba[i] + 0.7152 * beforeMoveRgba[i + 1] + 0.0722 * beforeMoveRgba[i + 2];
+                const double lAfter = 0.2126 * afterMoveRgba[i] + 0.7152 * afterMoveRgba[i + 1] + 0.0722 * afterMoveRgba[i + 2];
+                const double lRef = 0.2126 * refRightRgba[i] + 0.7152 * refRightRgba[i + 1] + 0.0722 * refRightRgba[i + 2];
+                // Sunlit plaster wall is bright (> 225/255); shadowed wall (blue-grey, excluding dark hair < 150) is in [155..220].
+                if (lRef > 225.0 && lBefore > 155.0 && (lRef - lBefore) > 20.0) {
+                    ++oldShadowPx;
+                    const double lag = std::max(0.0, lRef - lAfter);
+                    lagSum += lag;
+                    if (lag > 12.0) ++lagPx;
+                }
+                if (lBefore > 225.0 && lRef > 155.0 && (lBefore - lRef) > 20.0) {
+                    ++newShadowPx;
+                    newLagSum += std::max(0.0, lAfter - lRef);
+                }
+            }
+        }
+        shadowLagMean = oldShadowPx > 0u ? lagSum / static_cast<double>(oldShadowPx) : 999.0;
+        shadowLagFrac = oldShadowPx > 0u ? static_cast<double>(lagPx) / static_cast<double>(oldShadowPx) : 1.0;
+        newShadowLagMean = newShadowPx > 0u ? newLagSum / static_cast<double>(newShadowPx) : 999.0;
+        saveSideBySide(outDir / "moving_hair_shadow_refresh.png", beforeMoveRgba, afterMoveRgba, kSW, kSH);
+        saveSideBySide(outDir / "moving_hair_shadow_after_vs_ref.png", afterMoveRgba, refRightRgba, kSW, kSH);
+        std::cout << "Round 4A moving hair shadow refresh (exact move frame f=20): oldShadowPx=" << oldShadowPx
+                  << ", oldLagMean=" << std::fixed << std::setprecision(3) << shadowLagMean
+                  << "/255, oldLagPx(>12)=" << lagPx << " (" << std::setprecision(1) << (shadowLagFrac * 100.0)
+                  << "%), newShadowPx=" << newShadowPx << ", newLagMean=" << std::setprecision(3) << newShadowLagMean << "/255\n";
+        if (oldShadowPx < 300u || newShadowPx < 300u || shadowLagMean > 5.0 || shadowLagFrac > 0.05 || newShadowLagMean > 5.0) {
+            throw std::runtime_error("Moving hair sun-shadow refresh check failed: oldShadowPx=" +
+                                     std::to_string(oldShadowPx) + ", oldLagMean=" + std::to_string(shadowLagMean) +
+                                     ", oldLagFrac=" + std::to_string(shadowLagFrac) +
+                                     ", newShadowPx=" + std::to_string(newShadowPx) +
+                                     ", newLagMean=" + std::to_string(newShadowLagMean));
+        }
+    }
+
     return {
         {"poison_tripwire_detected_px", trippedRaw.historyPixels},
         {"poison_non_finite_raw", poisonGuideRaw.rawPixels + recRaw.rawPixels},
@@ -1681,6 +1806,11 @@ nlohmann::json runValidateAndPoison(Gpu& gpu, const fs::path& outDir) {
         {"flyaway_crop_expanded", flyawayCropCovered},
         {"odd_column_wisp_covered_px", oddWispCoveredPx},
         {"odd_column_wisp_lit_px", oddWispLitPx},
+        {"moving_shadow_old_px", oldShadowPx},
+        {"moving_shadow_lag_mean", shadowLagMean},
+        {"moving_shadow_lag_frac", shadowLagFrac},
+        {"moving_shadow_new_px", newShadowPx},
+        {"moving_shadow_new_lag_mean", newShadowLagMean},
         {"proxy_rebuilds", renderer.hairRenderer()->proxyRebuildCount()},
         {"proxy_refits", renderer.hairRenderer()->proxyRefitCount()},
     };
@@ -2934,10 +3064,32 @@ nlohmann::json runSceneStatesAndAttachBench(Gpu& gpu, const BenchOptions& opt) {
 
     auto loadConfiguredScene = [&](float hours, Camera& outCam) -> Scene {
         Scene s = loadScene(scenePath);
-        // Load sibling character rig if present so skin & clear-eye shader pipelines match the real scene.
+        auto start = std::ranges::find(s.markers, "player-start", &Pose::name);
+        const glm::vec3 origin = start != s.markers.end() ? start->position : glm::vec3(0.0f);
+        // Load sibling character rig if present and place it at player-start (matching game/scene.cpp)
+        // so skin & clear-eye shader pipelines match the real scene and the rig never sits on top of the camera.
         const fs::path rigFile = sceneDir / "arata.rig";
         if (fs::is_regular_file(rigFile)) {
-            (void)loadRig(s, rigFile);
+            Rig loadedRig = loadRig(s, rigFile);
+            glm::mat4 rigTransform = start != s.markers.end() ? glm::mat4_cast(start->rotation) : glm::mat4(1.0f);
+            rigTransform[3] = glm::vec4(origin, 1.0f);
+            for (size_t i = 0; i < loadedRig.objectCount; ++i) {
+                s.objects.at(loadedRig.firstObject + i).transform =
+                    s.objects.at(loadedRig.firstObject + i).previous = rigTransform;
+            }
+            if (!loadedRig.skeleton.empty()) {
+                LocalPose rest;
+                rest.reserve(loadedRig.skeleton.size());
+                for (const auto& j : loadedRig.skeleton) rest.push_back(j.rest);
+                std::vector<glm::mat4> worldJoints(loadedRig.skeleton.size(), glm::mat4(1.0f));
+                for (size_t i = 0; i < loadedRig.skeleton.size(); ++i) {
+                    const glm::mat4 local = rest[i].matrix();
+                    worldJoints[i] = (loadedRig.skeleton[i].parent == UINT32_MAX)
+                        ? local
+                        : worldJoints[loadedRig.skeleton[i].parent] * local;
+                    s.joints[loadedRig.firstJoint + i] = worldJoints[i] * loadedRig.skeleton[i].inverseBind;
+                }
+            }
         }
         // Apply standard daylight/sky schedule matching game/sky.cpp for realistic day/night cost.
         const float nightLevel = glm::smoothstep(5.5f, 6.5f, std::abs(hours - 12.0f));
@@ -2994,15 +3146,13 @@ nlohmann::json runSceneStatesAndAttachBench(Gpu& gpu, const BenchOptions& opt) {
         const auto bytes = std::as_bytes(std::span(&sky, 1));
         s.sky.assign(bytes.begin(), bytes.end());
 
-        auto start = std::ranges::find(s.markers, "player-start", &Pose::name);
-        const glm::vec3 origin = start != s.markers.end() ? start->position : glm::vec3(0.0f);
         s.wind = {glm::normalize(glm::vec3(0.8f, 0.0f, 0.6f)), 0.75f, origin, 35.6f, 29.0f, 36.5f, 0.0f};
 
         auto foundCam = std::ranges::find_if(s.cameras, [](const auto& c) { return c.pose.name == "fly"; });
         if (foundCam == s.cameras.end() && !s.cameras.empty()) foundCam = s.cameras.begin();
         if (foundCam == s.cameras.end()) throw std::runtime_error("Scene has no authored cameras");
         outCam = Camera{};
-        outCam.verticalFov = foundCam->verticalFov;
+        if (foundCam->verticalFov > 0.0f) outCam.verticalFov = foundCam->verticalFov;
         outCam.eye = foundCam->pose.position;
         const glm::vec3 fwd = foundCam->pose.rotation * glm::vec3(0.0f, 0.0f, -1.0f);
         const glm::vec3 up = foundCam->pose.rotation * glm::vec3(0.0f, 1.0f, 0.0f);
@@ -3070,19 +3220,23 @@ nlohmann::json runSceneStatesAndAttachBench(Gpu& gpu, const BenchOptions& opt) {
         };
     }
 
-    // 2. Medium 3: Benchmark detached vs attached_hidden vs attached_shown at Day 7.5 and Night 22.0.
+    // 2. Medium 3 & Round 4A Item 5: Benchmark detached vs attached_hidden vs attached_shown
+    //    plus attached_offscreen (hair shader halves active, groom placed behind camera & underground
+    //    covering 0 pixels and shadowing nothing in view) at Day 7.5 and Night 22.0.
     const uint32_t warmup = opt.warmup;
     const uint32_t frames = opt.frames;
-    struct StateRun { const char* name; bool attach; bool visible; };
-    const std::array<StateRun, 3> states{{
-        {"detached", false, false},
-        {"attached_hidden", true, false},
-        {"attached_shown", true, true},
+    struct StateRun { const char* name; bool attach; bool visible; bool offscreen; };
+    const std::array<StateRun, 4> states{{
+        {"detached", false, false, false},
+        {"attached_hidden", true, false, false},
+        {"attached_offscreen", true, true, true},
+        {"attached_shown", true, true, false},
     }};
 
     for (float hours : {7.5f, 22.0f}) {
         const std::string timeTag = hours < 12.0f ? "day_7.5" : "night_22.0";
         nlohmann::json tObj = nlohmann::json::object();
+        std::vector<uint8_t> detachedRgba, offscreenRgba;
         for (const auto& st : states) {
             Camera cam{};
             Scene s = loadConfiguredScene(hours, cam);
@@ -3094,7 +3248,9 @@ nlohmann::json runSceneStatesAndAttachBench(Gpu& gpu, const BenchOptions& opt) {
             ScriptWind wZero;
             FixedStepDriver drv;
             const glm::vec3 fwd = cam.forward();
-            const glm::mat4 groomRoot = glm::translate(glm::mat4(1.0f), cam.eye + fwd * 4.0f - glm::vec3(0.0f, kHeadBindY, 0.0f));
+            const glm::mat4 groomRoot = st.offscreen
+                ? glm::translate(glm::mat4(1.0f), cam.eye - fwd * 40.0f - glm::vec3(0.0f, 15.0f, 0.0f))
+                : glm::translate(glm::mat4(1.0f), cam.eye + fwd * 4.0f - glm::vec3(0.0f, kHeadBindY, 0.0f));
             if (st.attach) {
                 sim = std::make_unique<HairSimGpu>(gpu, bundle.groom);
                 drv.stepTick(rig.pose(groomRoot, 0.0f), wZero, *sim);
@@ -3117,6 +3273,15 @@ nlohmann::json runSceneStatesAndAttachBench(Gpu& gpu, const BenchOptions& opt) {
                     for (const auto& p : r.timing.passes) passSamples[p.name].push_back(p.gpuMs);
                 }
             }
+            if (std::string_view(st.name) == "detached") r.copyCapturedRgba(detachedRgba);
+            if (st.offscreen) {
+                r.copyCapturedRgba(offscreenRgba);
+                const auto cr = r.hairRenderer()->lastCropRect();
+                if (cr.z != 0u || cr.w != 0u) {
+                    throw std::runtime_error("attached_offscreen crop was non-empty: " +
+                                             std::to_string(cr.z) + "x" + std::to_string(cr.w));
+                }
+            }
             const auto pngPath = opt.outDir / (timeTag + "_" + st.name + ".png");
             r.save(pngPath.string());
             auto sorted = gpuSamples;
@@ -3137,6 +3302,42 @@ nlohmann::json runSceneStatesAndAttachBench(Gpu& gpu, const BenchOptions& opt) {
                 {"median_ms", median}, {"mean_ms", stats.mean}, {"p99_ms", stats.p99},
                 {"passes_median_ms", passMed}, {"png", pngPath.string()},
             };
+        }
+        // Round 4A item 5: verify hair shader halves produce the exact same yard picture as detached when
+        // hair is attached & shown off-screen (covering 0 pixels and shadowing nothing in view).
+        double detachedLumaSum = 0.0;
+        uint64_t diffPx = 0;
+        uint32_t maxDiff = 0;
+        double sumAbs = 0.0;
+        for (size_t i = 0; i < detachedRgba.size(); i += 4) {
+            detachedLumaSum += 0.2126 * detachedRgba[i + 0] + 0.7152 * detachedRgba[i + 1] + 0.0722 * detachedRgba[i + 2];
+            const uint32_t dr = static_cast<uint32_t>(std::abs(int(offscreenRgba[i + 0]) - int(detachedRgba[i + 0])));
+            const uint32_t dg = static_cast<uint32_t>(std::abs(int(offscreenRgba[i + 1]) - int(detachedRgba[i + 1])));
+            const uint32_t db = static_cast<uint32_t>(std::abs(int(offscreenRgba[i + 2]) - int(detachedRgba[i + 2])));
+            const uint32_t dm = std::max({dr, dg, db});
+            if (dm > 0u) ++diffPx;
+            maxDiff = std::max(maxDiff, dm);
+            sumAbs += static_cast<double>(dr + dg + db);
+        }
+        const double detachedMeanLuma = detachedLumaSum / static_cast<double>(detachedRgba.size() / 4);
+        const double meanDiff = sumAbs / (static_cast<double>(detachedRgba.size() / 4) * 3.0);
+        std::cout << "  [" << timeTag << " / shader-half parity (attached_offscreen vs detached)] "
+                  << "detachedMeanLuma=" << std::fixed << std::setprecision(2) << detachedMeanLuma
+                  << "/255, meanAbsDiff=" << std::setprecision(6) << meanDiff
+                  << "/255, maxDiff=" << maxDiff << "/255, diffPx=" << diffPx << "\n";
+        tObj["shader_half_parity"] = {
+            {"detached_mean_luma", detachedMeanLuma},
+            {"mean_abs_diff", meanDiff}, {"max_diff", maxDiff}, {"diff_px", diffPx},
+        };
+        if (detachedMeanLuma < 5.0) {
+            throw std::runtime_error("Shader-half parity check rendered dark/occluded scene on " + timeTag +
+                                     ": detachedMeanLuma=" + std::to_string(detachedMeanLuma));
+        }
+        if (diffPx != 0u) {
+            throw std::runtime_error("Shader-half parity check failed on " + timeTag +
+                                     ": meanAbsDiff=" + std::to_string(meanDiff) +
+                                     ", maxDiff=" + std::to_string(maxDiff) +
+                                     ", diffPx=" + std::to_string(diffPx));
         }
         result[timeTag] = std::move(tObj);
     }

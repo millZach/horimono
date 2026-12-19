@@ -1034,17 +1034,26 @@ void HairRenderer::prepare(const FrameView& view) {
 
 bool HairRenderer::worldBounds(glm::vec3& outMin, glm::vec3& outMax) const {
     if (!impl_->cfg.visible || impl_->sim.strandCount() == 0u) return false;
-    const glm::mat4 head = impl_->sim.headTransform();
+    // Renderer::parameters() calls worldBounds() before recordDeform() advances displayHead,
+    // so sim.headTransform() is the previous displayed head and nextHeadTransform() is the
+    // upcoming head. Union both (matching draw.previous + draw.transform for mesh casters)
+    // so moving hair invalidates both its vacated shadow and its new shadow on the same frame.
+    const glm::mat4 prevHead = impl_->sim.headTransform();
+    const glm::mat4 nextHead = impl_->sim.nextHeadTransform(impl_->cfg.displayAlpha);
     glm::vec3 lo(std::numeric_limits<float>::infinity());
     glm::vec3 hi(-std::numeric_limits<float>::infinity());
     const glm::vec3 bMin = impl_->liveLocalMin - glm::vec3(0.08f);
     const glm::vec3 bMax = impl_->liveLocalMax + glm::vec3(0.08f);
-    for (int ci = 0; ci < 8; ++ci) {
-        const glm::vec3 p{ci & 1 ? bMax.x : bMin.x, ci & 2 ? bMax.y : bMin.y, ci & 4 ? bMax.z : bMin.z};
-        const glm::vec3 w = glm::vec3(head * glm::vec4(p, 1.0f));
-        lo = glm::min(lo, w);
-        hi = glm::max(hi, w);
-    }
+    auto expand = [&](const glm::mat4& xform) {
+        for (int ci = 0; ci < 8; ++ci) {
+            const glm::vec3 p{ci & 1 ? bMax.x : bMin.x, ci & 2 ? bMax.y : bMin.y, ci & 4 ? bMax.z : bMin.z};
+            const glm::vec3 w = glm::vec3(xform * glm::vec4(p, 1.0f));
+            lo = glm::min(lo, w);
+            hi = glm::max(hi, w);
+        }
+    };
+    expand(prevHead);
+    expand(nextHead);
     if (!isFiniteVec3(lo) || !isFiniteVec3(hi)) return false;
     outMin = lo;
     outMax = hi;

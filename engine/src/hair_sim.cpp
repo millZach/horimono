@@ -1826,6 +1826,12 @@ uint32_t HairSimGpu::proxyMaskedIndexCount() const { return impl_->proxyMaskedIn
 
 glm::mat4 HairSimGpu::headTransform() const { return impl_->displayHead; }
 glm::mat4 HairSimGpu::previousHeadTransform() const { return impl_->prevDisplayHead; }
+glm::mat4 HairSimGpu::nextHeadTransform(float displayAlpha) const {
+    const float alpha = std::clamp(displayAlpha, 0.0f, 1.0f);
+    return impl_->resetRenderHistory
+        ? impl_->currTickHead
+        : interpolateTransform(impl_->prevTickHead, impl_->currTickHead, alpha);
+}
 
 const HairSimConfig& HairSimGpu::config() const { return impl_->config; }
 void HairSimGpu::setConfig(HairSimConfig config) { impl_->config = config; }

@@ -1065,19 +1065,15 @@ class Cooker(unittest.TestCase):
         export = fig.parent
         self.write_minimal_groom(export, fallback_part=None)
 
-        # Round 7 rule 2(c): mixing hair cards with any non-hair-card material in one glTF mesh while
-        # a separate cards-only glTF mesh exists must refuse naming BOTH meshes, both materials, prefix, and groom file.
-        for mesh_name, other_mat, other_alpha in (
-            ("MixedScalpSkin", "m.skin-head", "OPAQUE"),
-            ("MixedScalpBrow", "m.hair-brow", "MASK"),
-            ("MixedScalpTie", "m.hair-tie", "OPAQUE"),
-        ):
-            self.set_figure_mesh_nodes(fig, [
-                ("Body", [("m.skin-body", "OPAQUE")]),
-                (mesh_name, [("m.hair-front", "MASK"), (other_mat, other_alpha)]),
-                ("HairBack", [("m.hair-back", "MASK")]),
-            ])
-            self.cook("figure.glb", mesh_name, "HairBack", "m.hair-front", other_mat, "m.hair-", "figure-groom.json")
+        # Round 8 L1: a file with a mixed glTF mesh beside a cards-only glTF mesh is NOT split
+        # and falls back to the stream-level check (mixed brows refuse naming the non-card material).
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-body", "OPAQUE")]),
+            ("MixedScalpBrow", [("m.hair-front", "MASK"), ("m.hair-brow", "MASK")]),
+            ("HairBack", [("m.hair-back", "MASK")]),
+        ])
+        self.cook("figure.glb", "m.hair-brow", "fallbackMeshIndex must name a mesh that holds only hair cards",
+                  "glTF mesh of their own in the same file")
 
     def test_r6_two_cards_only_gltf_meshes_join_into_one_hair_mesh(self):
         fig = self.character()
@@ -1184,7 +1180,7 @@ class Cooker(unittest.TestCase):
             ("HairBack", [("m.hair-back", "MASK")]),
         ])
         self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-front")
-        self.cook("m.hair-back", "m.hair-front", "figure-groom.json")
+        self.cook("m.hair-back", "m.hair-front", "figure-groom.json", "rename it out of 'm.hair-'")
 
     def test_r7_rule2_single_mixed_mesh_fallback_and_mixed_plus_cards_refusal(self):
         fig = self.character()
@@ -1212,12 +1208,18 @@ class Cooker(unittest.TestCase):
         self.cook("figure.glb", "m.hair-brow", "fallbackMeshIndex must name a mesh that holds only hair cards",
                   "glTF mesh of their own in the same file")
 
-        # (c) One mixed mesh plus one cards-only mesh refuses naming BOTH meshes.
+        # (c) Round 8 L1: head mesh with opaque skin + cut-out hairline cards beside separate cut-out hair mesh
+        # cooks unsplit with exit 0, one cut-out mesh holding both card materials, and fallbackMeshIndex naming it.
         self.set_figure_mesh_nodes(fig, [
-            ("MixedHead", [("m.skin-head", "OPAQUE"), ("m.hair-front", "MASK")]),
-            ("HairBack", [("m.hair-back", "MASK")]),
+            ("Head", [("m.skin-head", "OPAQUE"), ("m.hair-line", "MASK")]),
+            ("HairScalp", [("m.hair-scalp", "MASK")]),
         ])
-        self.cook("MixedHead", "HairBack", "m.hair-front", "m.skin-head", "m.hair-", "figure-groom.json")
+        out_c = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes", out_c)
+        fb_c = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
+        slots_c = self.read_rig_mesh_slots(self.out / "figure.rig")
+        self.assertEqual(slots_c, [("solid", ["m.skin-head"]), ("masked", ["m.hair-line", "m.hair-scalp"])])
+        self.assertEqual(fb_c, 1)
 
     def test_r7_m2_no_groom_quality_switch_keeps_both_meshes(self):
         self.character()
@@ -1285,9 +1287,9 @@ class Cooker(unittest.TestCase):
         self.set_figure_materials(hair_b, [("m.hair-front", "MASK")])
         self.set_figure_materials(hair_c, [("m.hair-back", "MASK")])
         self.write_minimal_groom(export, fallback_part=None)
-        self.cook("b-hair.glb", "c-hair.glb")
+        self.cook("b-hair.glb", "c-hair.glb", "rename it out of 'm.hair-'")
 
-    def test_r7_l4_refused_cook_leaves_entire_folder_byte_identical(self):
+    def test_r7_l4_refused_cook_leaves_meshes_and_named_files_identical(self):
         fig = self.character()
         export = fig.parent
         self.set_figure_mesh_nodes(fig, [
@@ -1299,7 +1301,7 @@ class Cooker(unittest.TestCase):
         self.cook()
         before = self.snapshot_out()
 
-        # 1. Refused split cook (new split .mesh keys would be built, then figure-groom.bin fails) leaves folder identical.
+        # 1. Refused split cook (new split .mesh keys would be built, then figure-groom.bin fails) leaves outputs identical.
         self.set_figure_mesh_nodes(fig, [
             ("Body", [("m.skin-body", "OPAQUE")]),
             ("Brows", [("m.hair-brow", "MASK")]),
@@ -1309,7 +1311,7 @@ class Cooker(unittest.TestCase):
         self.cook("figure-groom.bin")
         self.assertEqual(self.snapshot_out(), before)
 
-        # 2. Refused unsplit fallback cook (new unsplit .mesh key would be built, then groom.cpp refuses) leaves folder identical.
+        # 2. Refused unsplit fallback cook (new unsplit .mesh key would be built, then groom.cpp refuses) leaves outputs identical.
         self.write_minimal_groom(export, fallback_part=None)
         self.set_figure_materials(fig, [
             ("m.skin-body", "OPAQUE"),
@@ -1328,24 +1330,27 @@ class Cooker(unittest.TestCase):
             ("Hair", [("m.hair-scalp", "MASK")]),
         ])
 
-        # Case 1: another rig ("other.rig") references the exact same unsplit mesh key.
-        other_export = self.source / "characters/other/export"
-        other_export.mkdir(parents=True)
-        shutil.copyfile(fig, other_export / "other.glb")
+        # Case 1 (L5): another rig ("alpha.rig", sorting BEFORE "figure" so it cannot rebuild the
+        # mesh after figure runs) references the exact same unsplit mesh key.
+        alpha_export = self.source / "characters/alpha/export"
+        alpha_export.mkdir(parents=True)
+        shutil.copyfile(fig, alpha_export / "alpha.glb")
         self.cook()
         rig_raw = (self.out / "figure.rig").read_bytes()
         hi, lo = struct.unpack_from("<2Q", rig_raw, 12)
         shared_mesh = self.out / f"{hi:016x}{lo:016x}.mesh"
         self.assertTrue(shared_mesh.is_file())
 
-        # Adding a groom splits figure off shared_mesh, but other.rig still references it -> must survive.
+        # Adding a groom splits figure off shared_mesh, but alpha.rig still references it -> must survive
+        # and only figure's 2 split meshes are built.
         self.write_minimal_groom(export, fallback_part=None)
-        self.cook()
+        out_add = self.cook()
+        self.assertIn("Built 2 meshes, 0 textures", out_add)
         self.assertTrue(shared_mesh.is_file())
 
-        # Case 2: remove other character and instead have fixture.scene reference the exact same mesh.
-        shutil.rmtree(self.source / "characters/other")
-        (self.out / "other.rig").unlink()
+        # Case 2: remove alpha character and instead have fixture.scene reference the exact same mesh.
+        shutil.rmtree(self.source / "characters/alpha")
+        (self.out / "alpha.rig").unlink()
         (export / "figure-groom.json").unlink()
         (export / "figure-groom.bin").unlink()
         self.update("budget", triangles=100000)
@@ -1377,6 +1382,7 @@ class Cooker(unittest.TestCase):
         self.cook()
         fb_a = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
         stats_a = self.read_rig_mesh_stats(self.out / "figure.rig")
+        self.assertEqual(fb_a, 2)  # L5: split hair mesh sits at index 2 (solid=0, other masked=1, split hair=2)
         _, mats_a, v_a, i_a = stats_a[fb_a]
         self.assertEqual(mats_a, ["m.carda-front"])
 
@@ -1384,9 +1390,198 @@ class Cooker(unittest.TestCase):
         self.cook()
         fb_b = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
         stats_b = self.read_rig_mesh_stats(self.out / "figure.rig")
+        self.assertEqual(fb_b, 2)  # L5: must name the newly split hair mesh at index 2, not main masked at 1
         _, mats_b, v_b, i_b = stats_b[fb_b]
         self.assertEqual(mats_b, ["m.cardb-back", "m.cardb-side"])
         self.assertEqual((v_b, i_b), (v_a * 2, i_a * 2))
+
+    def test_r8_m1_unhidden_hair_cards_notice_all_layouts(self):
+        fig = self.character()
+        export = fig.parent
+
+        # Layout 1: mixed head (skin + cut-out m.hair-front) + opaque m.hair-back mesh, prefix m.hair-front.
+        self.set_figure_mesh_nodes(fig, [
+            ("Head", [("m.skin-head", "OPAQUE"), ("m.hair-front", "MASK")]),
+            ("BackCards", [("m.hair-back", "OPAQUE")]),
+        ])
+        self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-front")
+        out1 = self.cook()
+        self.assertIn("m.hair-back", out1)
+        self.assertIn("figure.glb", out1)
+        self.assertIn("fallback_material_prefix", out1)
+        self.assertIn("m.hair-front", out1)
+
+        # Layout 2: separate parts b-hair.glb (m.hair-front) + c-hair.glb (m.hair-back), prefix m.hair-front.
+        body = export / "a-body.glb"
+        hair_b = export / "b-hair.glb"
+        hair_c = export / "c-hair.glb"
+        shutil.copyfile(fig, body)
+        shutil.copyfile(fig, hair_b)
+        shutil.copyfile(fig, hair_c)
+        fig.unlink()
+        self.set_figure_materials(body, [("m.skin-head", "OPAQUE")])
+        self.set_figure_materials(hair_b, [("m.hair-front", "MASK")])
+        self.set_figure_materials(hair_c, [("m.hair-back", "MASK")])
+        self.write_minimal_groom(export, fallback_part=None, fallback_material_prefix="m.hair-front")
+        out2 = self.cook()
+        self.assertIn("m.hair-back", out2)
+        self.assertIn("c-hair.glb", out2)
+        self.assertIn("fallback_material_prefix", out2)
+        self.assertIn("m.hair-front", out2)
+
+        # Layout 3: same two separate parts with fallback_part="b-hair.glb", default prefix m.hair-.
+        self.write_minimal_groom(export, fallback_part="b-hair.glb", fallback_material_prefix="m.hair-")
+        out3 = self.cook()
+        self.assertIn("m.hair-back", out3)
+        self.assertIn("c-hair.glb", out3)
+        self.assertIn("fallback_material_prefix", out3)
+
+        # Clean cook with no unhidden cards prints no notice.
+        hair_c.unlink()
+        out_clean = self.cook()
+        self.assertNotIn("left outside fallbackMeshIndex", out_clean)
+
+    def test_r8_l3_blocked_rig_write_preserves_old_groom_and_later_cleans_split_meshes(self):
+        fig = self.character()
+        export = fig.parent
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Brows", [("m.hair-brow", "MASK")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
+        ])
+        self.write_minimal_groom(export, fallback_part=None)
+        self.cook()
+        rig_before = (self.out / "figure.rig").read_bytes()
+        groom_before = (self.out / "figure.groom").read_bytes()
+        split_meshes = [
+            self.out / f"{hi:016x}{lo:016x}.mesh"
+            for hi, lo in (struct.unpack_from("<2Q", rig_before, 12 + i * 16) for i in range(2))
+        ]
+        for mp in split_meshes:
+            self.assertTrue(mp.is_file())
+
+        # Remove groom source while figure.rig.tmp is blocked: old rig AND old groom must stay whole.
+        (export / "figure-groom.json").unlink()
+        (export / "figure-groom.bin").unlink()
+        rig_blocker = self.out / "figure.rig.tmp"
+        rig_blocker.mkdir()
+        self.cook("Cannot write", "figure.rig.tmp")
+        self.assertEqual((self.out / "figure.rig").read_bytes(), rig_before)
+        self.assertEqual((self.out / "figure.groom").read_bytes(), groom_before)
+
+        # Unblock figure.rig.tmp and cook again: groom and BOTH old split meshes must be removed.
+        rig_blocker.rmdir()
+        self.cook()
+        self.assertFalse((self.out / "figure.groom").exists())
+        for mp in split_meshes:
+            self.assertFalse(mp.exists())
+
+    def test_r8_l4_blocked_stale_groom_fails_while_blocked_stale_mesh_warns(self):
+        fig = self.character()
+        export = fig.parent
+        # Part 1: separate parts where rig does not change; stale figure.groom cannot be removed -> MUST fail cook.
+        part = export / "figure-part.glb"
+        fig.rename(part)
+        self.set_figure_materials(part, [("m.skin-head", "OPAQUE"), ("m.hair-scalp", "MASK")])
+        self.write_minimal_groom(export, fallback_part=None)
+        self.cook()
+        (export / "figure-groom.json").unlink()
+        (export / "figure-groom.bin").unlink()
+        groom_path = self.out / "figure.groom"
+        groom_path.unlink()
+        groom_path.mkdir()
+        (groom_path / "lock").write_text("x")
+        self.cook("Cannot remove old", "figure.groom")
+        shutil.rmtree(groom_path)
+
+        # Part 2: stale .mesh cannot be removed -> prints warning to stderr and exits 0 with outputs saved.
+        part.rename(fig)
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Brows", [("m.hair-brow", "MASK")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
+        ])
+        self.write_minimal_groom(export, fallback_part=None)
+        self.cook()
+        rig_raw = (self.out / "figure.rig").read_bytes()
+        hi, lo = struct.unpack_from("<2Q", rig_raw, 12 + 16)
+        hair_mesh = self.out / f"{hi:016x}{lo:016x}.mesh"
+        self.assertTrue(hair_mesh.is_file())
+        (export / "figure-groom.json").unlink()
+        (export / "figure-groom.bin").unlink()
+        hair_mesh.unlink()
+        hair_mesh.mkdir()
+        (hair_mesh / "lock").write_text("x")
+        res = subprocess.run([COOKER, self.source, self.out], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Warning: could not remove stale", res.stderr)
+        self.assertIn(hair_mesh.name, res.stderr)
+        self.assertFalse((self.out / "figure.groom").exists())
+        shutil.rmtree(hair_mesh)
+
+        # Part 3: blocked removal of old figure.groom when rig WOULD change fails BEFORE overwriting figure.rig.
+        self.write_minimal_groom(export, fallback_part=None)
+        self.cook()
+        rig_split = (self.out / "figure.rig").read_bytes()
+        (export / "figure-groom.json").unlink()
+        (export / "figure-groom.bin").unlink()
+        groom_path.unlink()
+        groom_path.mkdir()
+        (groom_path / "lock").write_text("x")
+        self.cook("Cannot remove old", "figure.groom")
+        self.assertEqual((self.out / "figure.rig").read_bytes(), rig_split)
+        shutil.rmtree(groom_path)
+
+    def test_r8_l8_identical_separate_parts_imported_and_counted_once(self):
+        fig = self.character()
+        export = fig.parent
+        shutil.copyfile(fig, export / "a-part.glb")
+        shutil.copyfile(fig, export / "b-part.glb")
+        fig.unlink()
+        out = self.cook()
+        self.assertIn("figure: 26 joints, 2 meshes", out)
+        # 4 scene meshes (floor, card, mirror, beacon) + 1 unique character mesh = 5 meshes total (not 6).
+        self.assertIn("Built 5 meshes", out)
+
+    def test_r8_unreadable_manifest_skips_stale_mesh_removal(self):
+        fig = self.character()
+        export = fig.parent
+        self.set_figure_mesh_nodes(fig, [
+            ("Body", [("m.skin-head", "OPAQUE")]),
+            ("Brows", [("m.hair-brow", "MASK")]),
+            ("Hair", [("m.hair-scalp", "MASK")]),
+        ])
+        self.cook()
+        rig_raw = (self.out / "figure.rig").read_bytes()
+        hi, lo = struct.unpack_from("<2Q", rig_raw, 12)
+        orig_mesh = self.out / f"{hi:016x}{lo:016x}.mesh"
+        self.assertTrue(orig_mesh.is_file())
+
+        # Unreadable .rig -> skip stale mesh removal, print warning, preserve orig_mesh.
+        bad_rig = self.out / "broken.rig"
+        bad_rig.write_bytes(b"BAD")
+        self.write_minimal_groom(export, fallback_part=None)
+        res = subprocess.run([COOKER, self.source, self.out], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipping stale mesh removal", res.stderr)
+        self.assertIn("broken.rig", res.stderr)
+        self.assertTrue(orig_mesh.is_file())
+        bad_rig.unlink()
+
+        # Unreadable .scene -> skip stale mesh removal when removing groom too.
+        rig_split = (self.out / "figure.rig").read_bytes()
+        hi2, lo2 = struct.unpack_from("<2Q", rig_split, 12 + 16)
+        hair_mesh = self.out / f"{hi2:016x}{lo2:016x}.mesh"
+        bad_scene = self.out / "broken.scene"
+        bad_scene.write_bytes(b"BAD")
+        (export / "figure-groom.json").unlink()
+        (export / "figure-groom.bin").unlink()
+        res2 = subprocess.run([COOKER, self.source, self.out], capture_output=True, text=True)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("skipping stale mesh removal", res2.stderr)
+        self.assertIn("broken.scene", res2.stderr)
+        self.assertTrue(hair_mesh.is_file())
+        bad_scene.unlink()
 
 
 if __name__ == "__main__":

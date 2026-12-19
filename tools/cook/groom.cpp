@@ -914,7 +914,8 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
                         jsonCtx + ": " + p.filename + " still holds hair-card material(s) (" +
                         joinNames(leftBehind) + ") not matching fallback_material_prefix '" + prefix +
                         "' in " + groomJsonPath.filename().string() +
-                        " (widen fallback_material_prefix or remove those cards so they are not left drawn under strands)");
+                        " (widen fallback_material_prefix, remove those cards, or if a material is not a hair card "
+                        "rename it out of 'm.hair-' so it is not left drawn under strands)");
             }
         }
         // L3: refuse a second character part that also holds hair-card materials when no fallback_part is named.
@@ -932,9 +933,36 @@ GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& character
                             jsonCtx + ": hair-card materials matching '" + prefix +
                             "' appear in more than one part (" + firstHairPart->filename + " and " +
                             p.filename + "); fallbackMeshIndex can name only one mesh so the second part's cards "
-                            "would stay drawn under strands (merge hair cards into one part or remove the duplicate)");
+                            "would stay drawn under strands (merge hair cards into one part, remove the duplicate, "
+                            "or if a material is not a hair card rename it out of 'm.hair-')");
                 }
             }
+        }
+    }
+    // M1: in every layout, print one notice naming any non-excluded m.hair- material that is not
+    // in the chosen fallback mesh (so cards left outside fallbackMeshIndex never pass silently).
+    {
+        std::vector<std::string> unhiddenCards;
+        auto collectUnhidden = [&](const CharacterPartInfo& p, uint32_t meshIdx,
+                                   const std::vector<std::string>& mats) {
+            if (meshIdx == UINT32_MAX || meshIdx == fallbackMeshIndex) return;
+            for (const auto& m : mats) {
+                if (m.starts_with("m.hair-") && !isNonCardHairMaterial(m)) {
+                    const std::string item = m + " in " + p.filename;
+                    if (std::ranges::find(unhiddenCards, item) == unhiddenCards.end()) {
+                        unhiddenCards.push_back(item);
+                    }
+                }
+            }
+        };
+        for (const auto& p : parts) {
+            collectUnhidden(p, p.solidMeshIndex, p.solidMaterialNames);
+            collectUnhidden(p, p.maskedMeshIndex, p.maskedMaterialNames);
+        }
+        if (!unhiddenCards.empty()) {
+            std::cout << characterName << ": hair-card material(s) left outside fallbackMeshIndex ("
+                      << joinNames(unhiddenCards) << "; check fallback_material_prefix '" << prefix
+                      << "' in " << groomJsonPath.filename().string() << ")\n";
         }
     }
     if (fallbackMeshIndex == UINT32_MAX) {

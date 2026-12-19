@@ -64,40 +64,26 @@ enum class HairCardMeshKind : uint8_t {
     mixed = 2,
 };
 
-struct HairCardMeshClassification {
-    HairCardMeshKind kind = HairCardMeshKind::other;
-    std::string firstCard;
-    std::string firstOther;
-};
-
 // Shared glTF mesh hair-card classifier used by gltf.cpp (inspection + filtering) and cloth.cpp (L6).
 template <class GltfMesh>
-inline HairCardMeshClassification classifyHairCardMesh(const GltfMesh& mesh, std::string_view prefix) {
-    HairCardMeshClassification out{};
+inline HairCardMeshKind classifyHairCardMesh(const GltfMesh& mesh, std::string_view prefix) {
+    bool hasCard = false;
+    bool hasOther = false;
     for (size_t i = 0; i < mesh.primitives_count; ++i) {
         const auto& prim = mesh.primitives[i];
         const std::string_view mn = (prim.material && prim.material->name)
             ? std::string_view(prim.material->name) : std::string_view{};
-        if (isHairCardMaterial(mn, prefix)) {
-            if (out.firstCard.empty()) out.firstCard = std::string(mn);
-        } else {
-            if (out.firstOther.empty()) out.firstOther = mn.empty() ? std::string("<unnamed>") : std::string(mn);
-        }
+        if (isHairCardMaterial(mn, prefix)) hasCard = true;
+        else hasOther = true;
+        if (hasCard && hasOther) return HairCardMeshKind::mixed;
     }
-    if (!out.firstCard.empty() && !out.firstOther.empty()) out.kind = HairCardMeshKind::mixed;
-    else if (!out.firstCard.empty()) out.kind = HairCardMeshKind::cardsOnly;
-    else out.kind = HairCardMeshKind::other;
-    return out;
+    return hasCard ? HairCardMeshKind::cardsOnly : HairCardMeshKind::other;
 }
 
 struct HairCardMeshCounts {
     size_t cardsMeshes{};
     size_t otherMeshes{};
     size_t mixedMeshes{};
-    std::string firstCardsMesh;
-    std::string firstMixedMesh;
-    std::string firstMixedCardMat;
-    std::string firstMixedOtherMat;
 };
 
 enum class MipPolicy : uint32_t {
@@ -126,12 +112,21 @@ struct Cache {
     uint32_t largest{};
     std::atomic<size_t> newModels{}, newTextures{};
     size_t newClips{};
-    // One writer per content key, including on cache repair. A model can
-    // request textures while locked, so the two sets must be disjoint.
+    struct PendingModel {
+        fs::path file;
+        Model data;
+        std::vector<uint8_t> bytes;
+    };
+
+    // Serializes concurrent mesh cache reads/imports per content key during
+    // parallel scene cooking (and texture cache writes on a disjoint lock set).
+    // Character cooks run sequentially after scenes finish and defer mesh writes
+    // into a local PendingModel list until groom, cloth, and clips pass.
     std::array<std::mutex, 256> modelLocks, textureLocks;
     std::mutex logLock;
 
     Key hash(Bytes input, uint32_t kind, uint32_t revision = version) const;
+    Key assetKey(Bytes source) const { return hash(source, 10u + static_cast<uint32_t>(quality)); }
     void save(const fs::path& path, Bytes bytes) const;
     TextureRef texture(Bytes png, TextureFormat format, glm::vec3* mean = nullptr,
                        MipPolicy mipPolicy = MipPolicy::standard, float alphaRef = .5f);
@@ -139,6 +134,9 @@ struct Cache {
                       HairCardFilter filter = HairCardFilter::all, std::string_view hairPrefix = {});
     HairCardMeshCounts inspectHairCardMeshes(Bytes glb, std::string_view hairPrefix) const;
     Key asset(const fs::path& path, Model& data);
+    Key asset(Bytes source, std::string_view label, const Key& key, Model& data,
+              HairCardFilter filter = HairCardFilter::all, std::string_view hairPrefix = {},
+              std::vector<PendingModel>* pending = nullptr);
     void character(const fs::path& path, const std::vector<fs::path>& clips);
     void scene(const fs::path& path);
     void folderTree(const fs::path& path);

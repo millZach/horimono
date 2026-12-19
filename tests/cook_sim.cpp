@@ -996,3 +996,80 @@ TEST_CASE("assembled character splits cards-only glTF mesh apart from brows and 
     CHECK(bindOffset == c.renderBindings.size());
     CHECK(maxMeshErr < 1e-6f);
 }
+
+TEST_CASE("blocked cloth write removes old cloth before rig update and blocked stale cloth removal fails") {
+    const fs::path genScript = findRepoRoot() / "tools" / "make_sim_sources.py";
+    const fs::path cooker = findCooker();
+    TempDir tmp("cloth_r8_l4_l6");
+    const fs::path srcDir = tmp.path / "src";
+    const fs::path outDir = tmp.path / "cooked";
+    const fs::path expDir = srcDir / "characters" / "simtest" / "export";
+
+    auto genRes = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                          "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                          "--layout", "assembled_cards"}, tmp.path);
+    INFO(genRes.stderrText);
+    REQUIRE(genRes.code == 0);
+
+    auto cook1 = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO(cook1.stderrText);
+    REQUIRE(cook1.code == 0);
+    const auto rigBefore = readRawBytes(outDir / "simtest.rig");
+    REQUIRE(fs::is_regular_file(outDir / "simtest.cloth"));
+
+    // 1. Change rig (remove groom so rig drops from 2 models to 1) while blocking simtest.cloth write:
+    //    cook fails, new rig is saved, and old simtest.cloth was removed before renaming rig into place.
+    fs::remove(expDir / "simtest-groom.json");
+    fs::remove(expDir / "simtest-groom.bin");
+    const fs::path clothTmpBlocker = outDir / "simtest.cloth.tmp";
+    fs::create_directory(clothTmpBlocker);
+    auto cookBlocked = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookBlocked.stdoutText << "\nstderr: " << cookBlocked.stderrText);
+    CHECK(cookBlocked.code != 0);
+    CHECK(cookBlocked.stderrText.find("Cannot write") != std::string::npos);
+    CHECK(cookBlocked.stderrText.find("simtest.cloth.tmp") != std::string::npos);
+    CHECK(readRawBytes(outDir / "simtest.rig") != rigBefore);
+    CHECK_FALSE(fs::exists(outDir / "simtest.cloth"));
+    fs::remove(clothTmpBlocker);
+
+    // 2. Recover cleanly, then delete cloth source (rig does NOT change) and block stale simtest.cloth removal:
+    //    must fail the cook with "Cannot remove old" (L4).
+    auto cookRecover = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO(cookRecover.stderrText);
+    REQUIRE(cookRecover.code == 0);
+    REQUIRE(fs::is_regular_file(outDir / "simtest.cloth"));
+
+    fs::remove(expDir / "simtest-cloth.json");
+    fs::remove(expDir / "simtest-cloth.glb");
+    const fs::path clothPath = outDir / "simtest.cloth";
+    fs::remove(clothPath);
+    fs::create_directory(clothPath);
+    { std::ofstream f(clothPath / "lock"); f << "x"; }
+    auto cookStaleBlocked = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stdout: " << cookStaleBlocked.stdoutText << "\nstderr: " << cookStaleBlocked.stderrText);
+    CHECK(cookStaleBlocked.code != 0);
+    CHECK(cookStaleBlocked.stderrText.find("Cannot remove old") != std::string::npos);
+    CHECK(cookStaleBlocked.stderrText.find("simtest.cloth") != std::string::npos);
+    fs::remove_all(clothPath);
+
+    // 3. Also verify blocked removal of old simtest.cloth when rig WOULD change fails BEFORE overwriting rig (L3/L6).
+    auto gen2 = runCmd({pythonExe(), genScript.string(), "--out", srcDir.string(),
+                        "--guides", "40", "--strands", "120", "--cloth-preset", "small",
+                        "--layout", "assembled_cards"}, tmp.path);
+    REQUIRE(gen2.code == 0);
+    auto cookSplit = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    REQUIRE(cookSplit.code == 0);
+    const auto rigSplit = readRawBytes(outDir / "simtest.rig");
+    fs::remove(expDir / "simtest-groom.json");
+    fs::remove(expDir / "simtest-groom.bin");
+    fs::remove(clothPath);
+    fs::create_directory(clothPath);
+    { std::ofstream f(clothPath / "lock"); f << "x"; }
+    auto cookPreRigFail = runCmd({cooker.string(), srcDir.string(), outDir.string()}, tmp.path);
+    INFO("stderr: " << cookPreRigFail.stderrText);
+    CHECK(cookPreRigFail.code != 0);
+    CHECK(cookPreRigFail.stderrText.find("Cannot remove old") != std::string::npos);
+    CHECK(cookPreRigFail.stderrText.find("simtest.cloth") != std::string::npos);
+    CHECK(readRawBytes(outDir / "simtest.rig") == rigSplit);
+    fs::remove_all(clothPath);
+}

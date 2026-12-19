@@ -573,7 +573,7 @@ struct Importer {
             const std::string& meshName = name.empty() ? std::string("mesh") : name;
             if (!hull && hairFilter != HairCardFilter::all && source.mesh->primitives_count > 0) {
                 const bool isCardsMesh =
-                    classifyHairCardMesh(*source.mesh, hairPrefix).kind == HairCardMeshKind::cardsOnly;
+                    classifyHairCardMesh(*source.mesh, hairPrefix) == HairCardMeshKind::cardsOnly;
                 if ((hairFilter == HairCardFilter::excludeCards && isCardsMesh) ||
                     (hairFilter == HairCardFilter::onlyCards && !isCardsMesh)) {
                     for (auto child : std::span(source.children, source.children_count)) node(*child);
@@ -619,21 +619,10 @@ HairCardMeshCounts Cache::inspectHairCardMeshes(Bytes glb, std::string_view hair
             std::string name = source.name ? source.name : "";
             if (!name.starts_with("col.") && source.mesh->name) name = source.mesh->name;
             if (!name.starts_with("col.")) {
-                const std::string meshName = name.empty() ? std::string("mesh") : name;
-                const auto cls = classifyHairCardMesh(*source.mesh, hairPrefix);
-                if (cls.kind == HairCardMeshKind::mixed) {
-                    if (counts.mixedMeshes == 0) {
-                        counts.firstMixedMesh = meshName;
-                        counts.firstMixedCardMat = cls.firstCard;
-                        counts.firstMixedOtherMat = cls.firstOther;
-                    }
-                    ++counts.mixedMeshes;
-                } else if (cls.kind == HairCardMeshKind::cardsOnly) {
-                    if (counts.cardsMeshes == 0) counts.firstCardsMesh = meshName;
-                    ++counts.cardsMeshes;
-                } else {
-                    ++counts.otherMeshes;
-                }
+                const auto kind = classifyHairCardMesh(*source.mesh, hairPrefix);
+                if (kind == HairCardMeshKind::mixed) ++counts.mixedMeshes;
+                else if (kind == HairCardMeshKind::cardsOnly) ++counts.cardsMeshes;
+                else ++counts.otherMeshes;
             }
         }
         for (auto child : std::span(source.children, source.children_count)) self(self, *child);

@@ -34,8 +34,8 @@ float3 displayColor(float2 position, int2 p, float3 glow, float3 glint) {
     float difference = abs(dot(mean-center,luma));
     if (difference < .018) return center;
     along *= .93 / max(.035, max(abs(along.x),abs(along.y)));
-    float2 uv1 = clamp(position+along,.5,frame.size.xy-.5) * frame.size.zw;
-    float2 uv2 = clamp(position-along,.5,frame.size.xy-.5) * frame.size.zw;
+    float2 uv1 = activePxUV(position + along, frame.size.xy, frame.allocSize.xy, frame.allocSize.zw);
+    float2 uv2 = activePxUV(position - along, frame.size.xy, frame.allocSize.xy, frame.allocSize.zw);
     float3 adjacent = .5 * (tonemap(resolved.SampleLevel(repeatSampler,uv1,0).rgb + glow)
                           + tonemap(resolved.SampleLevel(repeatSampler,uv2,0).rgb + glow));
     float isolated = smoothstep(.13,.59,difference);
@@ -51,7 +51,8 @@ float4 displayPS(float4 position : SV_Position) : SV_Target {
     int2 p = int2(position.xy);
     uint view = frame.controls.z;
     float2 size = ceil(frame.size.xy*.25);
-    float2 uv = clamp(position.xy*.25,.5,size-.5)/size;
+    float2 allocBloom = floor((frame.allocSize.xy + 3.0) * .25);
+    float2 uv = activePxUV(position.xy * .25, size, allocBloom, 1.0 / allocBloom);
     float3 glint = 0;
 #ifdef TATARA_COOKED
     if (view == View::lit && inClearBounds(p)) {

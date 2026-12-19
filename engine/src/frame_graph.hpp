@@ -18,7 +18,8 @@ public:
     FrameGraph(const FrameGraph&) = delete;
     FrameGraph& operator=(const FrameGraph&) = delete;
 
-    void transient(std::string name, VkFormat format, uint32_t divisor = 1, VkExtent2D fixed = {});
+    void transient(std::string name, VkFormat format, uint32_t divisor = 1, VkExtent2D fixed = {},
+                   VkImageUsageFlags extraUsage = 0);
     void input(std::string name, Access state);
     void bind(const std::string& name, ImageView image, Access initial = Access::undefined);
     ImageView image(const std::string& name) const;
@@ -42,6 +43,7 @@ private:
         VkFormat format;
         uint32_t divisor;
         VkExtent2D extent;
+        VkImageUsageFlags extraUsage;
     };
     std::map<std::string, ImageSpec> formats;
     std::map<std::string, ImageView> images;

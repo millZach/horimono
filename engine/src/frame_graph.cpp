@@ -60,8 +60,9 @@ FrameGraph::~FrameGraph() {
     vkDestroyQueryPool(gpu_.device, timestamps, nullptr);
 }
 
-void FrameGraph::transient(std::string name, VkFormat format, uint32_t divisor, VkExtent2D fixed) {
-    if (!divisor || !formats.emplace(name, ImageSpec{format, divisor, fixed}).second)
+void FrameGraph::transient(std::string name, VkFormat format, uint32_t divisor, VkExtent2D fixed,
+                           VkImageUsageFlags extraUsage) {
+    if (!divisor || !formats.emplace(name, ImageSpec{format, divisor, fixed, extraUsage}).second)
         throw std::logic_error("Invalid transient: " + name);
 }
 void FrameGraph::input(std::string name, Access initial) {
@@ -95,9 +96,9 @@ void FrameGraph::compile(const std::string& outputPass, VkExtent2D size) {
     }
     for (const auto& [name, usage] : flags) {
         auto resource = std::make_unique<Image>(gpu_);
-        auto& [format, d, pixels] = formats.at(name);
+        auto& [format, d, pixels, extraUsage] = formats.at(name);
         if (!pixels.width) pixels = {(size.width + d - 1) / d, (size.height + d - 1) / d};
-        resource->create(pixels, format, usage);
+        resource->create(pixels, format, usage | extraUsage);
         bind(name, *resource);
         owned.push_back(std::move(resource));
     }

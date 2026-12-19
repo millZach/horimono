@@ -17,7 +17,7 @@ constexpr std::array surfaceFormats{VK_FORMAT_R8G8B8A8_SRGB, half4, half4, VK_FO
 
 struct FrameData {
     glm::mat4 vp, inverseVP, previousVP;
-    glm::vec4 eyeHours, sun, sunTint, size, outputSize, jitter, skyLight, groundLight;
+    glm::vec4 eyeHours, sun, sunTint, size, outputSize, prevSize, allocSize, jitter, skyLight, groundLight;
     glm::uvec4 controls;
     glm::vec4 lights[LightPicker::capacity], intensity[LightPicker::capacity];
     glm::uvec4 sources[LightPicker::capacity / 4];
@@ -151,7 +151,7 @@ Renderer::Renderer(Gpu& gpu, Scene& scene, const Options& options)
     if (gpu.surface) inspector = std::make_unique<Overlay>(gpu_, programs);
 }
 
-void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
+void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed, bool withPicture) {
     if (displayFormat != format) {
         displayPass = format == rgba ? picturePass : programs.graphics("displayVS", "displayPS", std::array{format});
         scalePass = programs.graphics("displayVS", "scalePS", std::array{format});
@@ -159,8 +159,11 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         displayFormat = format;
     }
     windowed_ = windowed;
+    graphHasPicture_ = withPicture;
     graph = std::make_unique<FrameGraph>(gpu_);
-    VkImageUsageFlags historyUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    const bool poisonMargin = options_.poisonMargin != MarginPoison::none;
+    const VkImageUsageFlags marginUsage = poisonMargin ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0u;
+    VkImageUsageFlags historyUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | marginUsage;
     if (!windowed) historyUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (options_.poisonFrame) historyUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (auto& image : history) {
@@ -173,7 +176,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         image->create(half, half4, historyUsage);
     }
     if (!options_.referenceShadowSamples) {
-        VkImageUsageFlags shadowUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        VkImageUsageFlags shadowUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | marginUsage;
         if (options_.poisonFrame) shadowUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         for (auto& image : shadowHistory) {
             image = std::make_unique<Image>(gpu_);
@@ -181,7 +184,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         }
         for (auto& image : shadowGuide) {
             image = std::make_unique<Image>(gpu_);
-            image->create(size, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+            image->create(size, VK_FORMAT_R32_UINT,
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | marginUsage);
         }
         graph->input("Previous shadow guide", Access::undefined);
         graph->input("Previous shadow history", Access::undefined);
@@ -239,8 +243,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->transient("Bounce", half4, 2);
     graph->transient("Reflection", half4);
     graph->transient("Mirror", VK_FORMAT_R32G32B32A32_UINT);
-    graph->transient("HDR", half4);
-    graph->transient("Bloom", half4, 4);
+    graph->transient("HDR", half4, 1, {}, marginUsage);
+    graph->transient("Bloom", half4, 4, {}, marginUsage);
     if (windowed) {
         graph->add("Present", {{"Display", Access::present}}, {});
     } else {
@@ -262,16 +266,20 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         // fence is signalled. The mapped allocation is invalidated on read.
         graph->add("Host read", {{"Pixels", Access::hostRead}}, {});
     }
-    const bool scaled = size.width != outputSize.width || size.height != outputSize.height;
-    std::vector<Use> displayUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
+    std::vector<Use> toneUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Base", Access::sample},
         {"Normal", Access::sample}, {"Motion", Access::sample}, {"Shadow", Access::sample}, {"Depth", Access::depthRead},
         {"Reflection", Access::sample}, {"Mirror", Access::sample}, {"Bloom", Access::sample}};
-    if (world.hasClear) displayUses.push_back({"Optics glint", Access::sample});
-    if (scaled) {
-        graph->transient("Picture", rgba);
-        displayUses.push_back({"Picture", Access::color});
-        graph->add("Tone map", std::move(displayUses), [this](auto cmd) { composite(cmd, picturePass, false); });
-        displayUses = {{"Camera", Access::buffer}, {"Picture", Access::sample}};
+    if (world.hasClear) toneUses.push_back({"Optics glint", Access::sample});
+    std::vector<Use> displayUses = toneUses;
+    if (withPicture) {
+        graph->transient("Picture", rgba, 1, {}, marginUsage);
+        auto tmUses = toneUses;
+        tmUses.push_back({"Picture", Access::color});
+        graph->add("Tone map", std::move(tmUses), [this](auto cmd) {
+            if (renderSize.width != outputSize.width || renderSize.height != outputSize.height)
+                composite(cmd, picturePass, false);
+        });
+        displayUses.push_back({"Picture", Access::sample});
     }
     displayUses.push_back({"Display", Access::color});
     if (inspector) {
@@ -280,8 +288,10 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
         displayUses.push_back({"Font", Access::sample});
         displayUses.push_back({"Inspector geometry", Access::buffer});
     }
-    graph->add("Display", std::move(displayUses),
-               [this, scaled](auto cmd) { composite(cmd, scaled ? scalePass : displayPass, true); });
+    graph->add("Display", std::move(displayUses), [this, withPicture](auto cmd) {
+        const bool isScaled = withPicture && (renderSize.width != outputSize.width || renderSize.height != outputSize.height);
+        composite(cmd, isScaled ? scalePass : displayPass, true);
+    });
     std::vector<Use> bloomUses{{"Camera", Access::buffer}, {"Resolved", Access::sample}, {"Bloom", Access::storage}};
     if (world.hasClear) bloomUses.push_back({"Optics glint", Access::sample});
     graph->add("Bloom", std::move(bloomUses), [this](auto cmd) { dispatch(cmd, bloomPass, 4); });
@@ -398,7 +408,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
     graph->add("Surfaces", std::move(surfaceUses), [this](auto cmd) { surfaces(cmd); });
     graph->compile(windowed ? "Present" : "Host read", size);
     if (!options_.dumpGraph.empty()) graph->dump(options_.dumpGraph);
-    if (scaled) programs.image(Binding::picture, graph->image("Picture"));
+    if (withPicture) programs.image(Binding::picture, graph->image("Picture"));
     programs.image(Binding::albedo, graph->image("Base"));
     programs.image(Binding::normal, graph->image("Normal"));
     programs.image(Binding::motion, graph->image("Motion"));
@@ -446,7 +456,8 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
 }
 
 void Renderer::parameters(const Camera& camera, float dt) {
-    auto size = graph->size();
+    auto size = renderSize;
+    auto alloc = graph->size();
     float w = static_cast<float>(size.width), h = static_cast<float>(size.height);
     FrameData data{};
     float outW = static_cast<float>(outputSize.width), outH = static_cast<float>(outputSize.height);
@@ -465,6 +476,7 @@ void Renderer::parameters(const Camera& camera, float dt) {
         shift[3][1] = 2 * data.jitter.y;
     }
     data.vp = shift * projection;
+    currentVP = data.vp;
     data.inverseVP = glm::inverse(data.vp);
     data.eyeHours = {camera.eye, settings.hours};
     const auto& env = scene_.environment;
@@ -559,6 +571,11 @@ void Renderer::parameters(const Camera& camera, float dt) {
     }
     data.size = {w, h, 1 / w, 1 / h};
     data.outputSize = {outW, outH, 1 / outW, 1 / outH};
+    const VkExtent2D prevSz = frameNumber ? previousRenderSize : size;
+    const float prevW = static_cast<float>(prevSz.width), prevH = static_cast<float>(prevSz.height);
+    const float allocW = static_cast<float>(alloc.width), allocH = static_cast<float>(alloc.height);
+    data.prevSize = {prevW, prevH, 1 / prevW, 1 / prevH};
+    data.allocSize = {allocW, allocH, 1 / allocW, 1 / allocH};
     uint32_t effects = (settings.shadows ? Effect::shadows : 0u) | (settings.indirect ? Effect::indirect : 0u) |
                        (settings.reflections ? Effect::reflections : 0u) | (settings.filter ? Effect::filter : 0u);
     // A held time key should still get antialiasing as the light changes.
@@ -699,9 +716,9 @@ void Renderer::parameters(const Camera& camera, float dt) {
         shadowState.write(&sdata, sizeof(sdata));
         if (dirty.count) shadowDirty.write(dirty.boxes.data(), sizeof(ShadowCasterBoxData) * dirty.count);
         previousSunDir = daylight.direction;
-        previousRenderSize = size;
         previousJitterPx = {data.jitter.x * w, data.jitter.y * h};
     }
+    previousRenderSize = size;
     previousJoints = scene_.joints;
 }
 
@@ -711,14 +728,41 @@ void Renderer::surfaces(VkCommandBuffer cmd) {
                       VkRenderingAttachmentInfo{}};
     if (world.compressedBytes) colors[4] = attachment(graph->image("Emission"), false);
     auto depth = attachment(graph->image("Depth"), true);
-    beginRendering(cmd, graph->size(), std::span(colors).first(world.compressedBytes ? 5 : 4), &depth);
+    beginRendering(cmd, renderSize, std::span(colors).first(world.compressedBytes ? 5 : 4), &depth);
     VkPipeline bound{};
     vkCmdBindIndexBuffer(cmd, world.indices.handle, 0, VK_INDEX_TYPE_UINT32);
+    auto inViewFrustum = [&](const glm::vec3& lo, const glm::vec3& hi) {
+        // Test all 8 conservative world-space AABB corners against the 5 infinite reversed-Z
+        // clip planes (left, right, bottom, top, near: x>=-w, x<=w, y>=-w, y<=w, z<=w, w>0).
+        // A box is culled only if every corner lies strictly outside the same plane.
+        uint32_t outAll = 0x1fu;
+        for (int ci = 0; ci < 8; ++ci) {
+            const glm::vec4 pt{ci & 1 ? hi.x : lo.x, ci & 2 ? hi.y : lo.y, ci & 4 ? hi.z : lo.z, 1.f};
+            const glm::vec4 c = currentVP * pt;
+            uint32_t mask = 0u;
+            if (c.x < -c.w) mask |= 1u;
+            if (c.x > c.w) mask |= 2u;
+            if (c.y < -c.w) mask |= 4u;
+            if (c.y > c.w) mask |= 8u;
+            if (c.z > c.w) mask |= 16u; // Reversed-Z near plane: z <= w inside (clip z in [0, 1] -> z <= w)
+            outAll &= mask;
+            if (!outAll) return true;
+        }
+        return false;
+    };
     for (uint32_t i = 0; i < world.draws.size(); ++i) {
         auto& draw = world.draws[i];
         const auto& range = world.ranges[draw.meshIndex()];
         const uint32_t count = range.masked ? range.maskedIndexCount : draw.indexCount;
         if (range.clear || !count) continue;
+        glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
+        expandBox(draw.transform, range.minBounds, range.maxBounds, lo, hi);
+        if (std::isfinite(lo.x)) {
+            const float pad = range.skinned ? 1.5f : (range.wind ? 0.40f : 0.05f);
+            lo -= glm::vec3(pad);
+            hi += glm::vec3(pad);
+            if (!inViewFrustum(lo, hi)) continue;
+        }
         auto pipeline = range.masked ? maskedPass : surfacePass;
         if (pipeline != bound) {
             programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -732,7 +776,7 @@ void Renderer::surfaces(VkCommandBuffer cmd) {
 
 void Renderer::clearEyes(VkCommandBuffer cmd) {
     if (clearRect.x >= clearRect.z || clearRect.y >= clearRect.w) return;
-    auto size = graph->size();
+    auto size = renderSize;
     std::array colors{attachment(graph->image("Optics trans"), false),
                       attachment(graph->image("Optics glint"), false)};
     auto depth = vkInfo<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -774,14 +818,14 @@ void Renderer::clearEyes(VkCommandBuffer cmd) {
 
 void Renderer::dispatch(VkCommandBuffer cmd, VkPipeline pipeline, uint32_t divisor) {
     programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    auto size = graph->size();
+    auto size = renderSize;
     const uint32_t tile = divisor * 8;
     vkCmdDispatch(cmd, (size.width + tile - 1) / tile, (size.height + tile - 1) / tile, 1);
 }
 
 void Renderer::composite(VkCommandBuffer cmd, VkPipeline pipeline, bool final) {
     std::array color{attachment(graph->image(final ? "Display" : "Picture"), false)};
-    beginRendering(cmd, final ? outputSize : graph->size(), color);
+    beginRendering(cmd, final ? outputSize : renderSize, color);
     programs.bind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     if (final && inspector) inspector->draw(cmd);
@@ -894,35 +938,140 @@ void Renderer::poisonHistory(ImageView resolvedImg, VkExtent2D resExt, ImageView
     gpu_.wait();
 }
 
+void Renderer::poisonMargins(VkExtent2D active, bool allHistory) {
+    const VkExtent2D alloc = graph->size();
+    if (active.width >= alloc.width && active.height >= alloc.height) return;
+    const bool isNan = options_.poisonMargin == MarginPoison::nan;
+    const size_t maxPixels = size_t(alloc.width) * alloc.height;
+    std::vector<uint16_t> halfData(maxPixels * 4);
+    const uint16_t h0 = isNan ? 0x7e00u : 0x5640u; // qNaN or +100.0
+    const uint16_t h1 = isNan ? 0x7c00u : 0x0000u; // +Inf or 0.0
+    const uint16_t h2 = isNan ? 0xfc00u : 0x5640u; // -Inf or +100.0
+    const uint16_t h3 = isNan ? 0x7e01u : 0x3c00u; // qNaN or 1.0
+    for (size_t i = 0; i < maxPixels; ++i) {
+        halfData[i * 4 + 0] = h0;
+        halfData[i * 4 + 1] = h1;
+        halfData[i * 4 + 2] = h2;
+        halfData[i * 4 + 3] = h3;
+    }
+    std::vector<uint32_t> u32Data(maxPixels, isNan ? 0xffffffffu : 0xffff00ffu);
+    Buffer halfBuf, u32Buf;
+    halfBuf.create(gpu_, halfData.size() * sizeof(uint16_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    halfBuf.write(halfData.data(), halfData.size() * sizeof(uint16_t));
+    u32Buf.create(gpu_, u32Data.size() * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, Memory::upload);
+    u32Buf.write(u32Data.data(), u32Data.size() * sizeof(uint32_t));
+
+    auto barrier = [](VkImage img, VkImageLayout oldL, VkImageLayout newL, VkAccessFlags2 srcA, VkAccessFlags2 dstA) {
+        auto b = vkInfo<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.srcAccessMask = srcA;
+        b.dstAccessMask = dstA;
+        b.oldLayout = oldL;
+        b.newLayout = newL;
+        b.image = img;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        return b;
+    };
+    struct Target {
+        VkImage img;
+        VkExtent2D act, tot;
+        VkImageLayout rest;
+        bool isHalf4;
+    };
+    const VkImageLayout histRest = windowed_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const VkExtent2D allocHalf{(alloc.width + 1) / 2, (alloc.height + 1) / 2};
+    const VkExtent2D actHalf{(active.width + 1) / 2, (active.height + 1) / 2};
+    const VkExtent2D allocQ{(alloc.width + 3) / 4, (alloc.height + 3) / 4};
+    const VkExtent2D actQ{(active.width + 3) / 4, (active.height + 3) / 4};
+    std::vector<Target> targets;
+    auto push = [&](VkImage img, VkExtent2D act, VkExtent2D tot, VkImageLayout rest, bool isHalf4) {
+        if (act.width < tot.width || act.height < tot.height) targets.push_back({img, act, tot, rest, isHalf4});
+    };
+    if (allHistory) {
+        for (auto& h : history) push(h->image, active, alloc, VK_IMAGE_LAYOUT_UNDEFINED, true);
+        for (auto& h : indirectHistory) push(h->image, actHalf, allocHalf, VK_IMAGE_LAYOUT_UNDEFINED, true);
+        if (!options_.referenceShadowSamples) {
+            for (auto& h : shadowHistory) push(h->image, active, alloc, VK_IMAGE_LAYOUT_UNDEFINED, true);
+            for (auto& h : shadowGuide) push(h->image, active, alloc, VK_IMAGE_LAYOUT_UNDEFINED, false);
+        }
+    } else {
+        const uint32_t slot = (frameNumber - 1) & 1;
+        push(history[slot]->image, active, alloc, histRest, true);
+        push(indirectHistory[slot]->image, actHalf, allocHalf, histRest, true);
+        if (!options_.referenceShadowSamples) {
+            push(shadowHistory[slot]->image, active, alloc, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
+            push(shadowGuide[slot]->image, active, alloc, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        }
+    }
+    push(graph->image("HDR").image, active, alloc, VK_IMAGE_LAYOUT_UNDEFINED, true);
+    push(graph->image("Bloom").image, actQ, allocQ, VK_IMAGE_LAYOUT_UNDEFINED, true);
+    if (graphHasPicture_) push(graph->image("Picture").image, active, alloc, VK_IMAGE_LAYOUT_UNDEFINED, false);
+    if (targets.empty()) return;
+
+    VkCommandBuffer cmd = gpu_.begin();
+    std::vector<VkImageMemoryBarrier2> toDst, toRest;
+    for (const auto& t : targets)
+        toDst.push_back(barrier(t.img, t.rest, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_2_TRANSFER_WRITE_BIT));
+    auto dep = vkInfo<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    dep.imageMemoryBarrierCount = static_cast<uint32_t>(toDst.size());
+    dep.pImageMemoryBarriers = toDst.data();
+    vkCmdPipelineBarrier2(cmd, &dep);
+    for (const auto& t : targets) {
+        VkBuffer src = t.isHalf4 ? halfBuf.handle : u32Buf.handle;
+        if (t.act.width < t.tot.width) {
+            VkBufferImageCopy right{};
+            right.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            right.imageOffset = {static_cast<int32_t>(t.act.width), 0, 0};
+            right.imageExtent = {t.tot.width - t.act.width, t.tot.height, 1};
+            vkCmdCopyBufferToImage(cmd, src, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &right);
+        }
+        if (t.act.height < t.tot.height) {
+            VkBufferImageCopy bottom{};
+            bottom.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            bottom.imageOffset = {0, static_cast<int32_t>(t.act.height), 0};
+            bottom.imageExtent = {t.act.width, t.tot.height - t.act.height, 1};
+            vkCmdCopyBufferToImage(cmd, src, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bottom);
+        }
+        if (t.rest != VK_IMAGE_LAYOUT_UNDEFINED)
+            toRest.push_back(barrier(t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t.rest,
+                                     VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT));
+    }
+    if (!toRest.empty()) {
+        dep.imageMemoryBarrierCount = static_cast<uint32_t>(toRest.size());
+        dep.pImageMemoryBarriers = toRest.data();
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+    gpu_.submit();
+    gpu_.wait();
+}
+
 void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, float dt) {
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now();
     VkExtent2D output = target ? target->extent : VkExtent2D{options_.width, options_.height};
     auto size = resolution.select(output, scale);
+    const VkExtent2D maxSize = resolution.maximum(output, scale);
+    const bool wantPicture = scale.automatic || maxSize.width != output.width || maxSize.height != output.height ||
+                             size.width != output.width || size.height != output.height;
     VkFormat format = target ? target->format : rgba;
-    std::unique_ptr<Image> previousHistory, previousIndirect, previousShadowHistory, previousShadowGuide;
     const bool displayChanged = outputSize.width != output.width || outputSize.height != output.height ||
                                 format != displayFormat;
-    if (!graph || displayChanged || graph->size().width != size.width || graph->size().height != size.height) {
-        // A render scale change keeps the projection and jitter sequence.
-        // Keep the last result alive until the new frame has sampled it.
+    if (!graph || displayChanged || graph->size().width != maxSize.width || graph->size().height != maxSize.height ||
+        graphHasPicture_ != wantPicture) {
         if (displayChanged) frameNumber = 0;
-        else if (frameNumber) {
-            previousHistory = std::move(history[1 - (frameNumber & 1)]);
-            previousIndirect = std::move(indirectHistory[1 - (frameNumber & 1)]);
-            if (!options_.referenceShadowSamples) {
-                previousShadowHistory = std::move(shadowHistory[1 - (frameNumber & 1)]);
-                previousShadowGuide = std::move(shadowGuide[1 - (frameNumber & 1)]);
-            }
-        }
         outputSize = output;
-        resize(size, format, target != nullptr);
+        resize(maxSize, format, target != nullptr, wantPicture);
     }
+    renderSize = size;
+    if (options_.poisonMargin != MarginPoison::none && frameNumber == 0)
+        poisonMargins(renderSize, true);
     if (target) graph->bind("Display", {target->image(), target->view(), target->format});
     // A completed frame leaves its result sampled by the display pass.
     // Swap the physical images without copying or reading uninitialised data.
     auto& current = *history[frameNumber & 1];
-    auto& last = previousHistory ? *previousHistory : *history[1 - (frameNumber & 1)];
+    auto& last = *history[1 - (frameNumber & 1)];
     const Access historyState = frameNumber ? (windowed_ ? Access::sample : Access::copyFrom) : Access::undefined;
     graph->bind("History", last, historyState);
     graph->bind("Resolved", current);
@@ -930,7 +1079,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     programs.image(Binding::resolved, current);
     programs.image(Binding::resolvedWrite, current);
     auto& indirect = *indirectHistory[frameNumber & 1];
-    auto& prior = previousIndirect ? *previousIndirect : *indirectHistory[1 - (frameNumber & 1)];
+    auto& prior = *indirectHistory[1 - (frameNumber & 1)];
     graph->bind("Previous indirect", prior, historyState);
     graph->bind("Indirect", indirect);
     programs.image(Binding::previousIndirect, prior);
@@ -938,7 +1087,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     programs.image(Binding::indirectWrite, indirect);
     if (!options_.referenceShadowSamples) {
         auto& currShadow = *shadowHistory[frameNumber & 1];
-        auto& prevShadow = previousShadowHistory ? *previousShadowHistory : *shadowHistory[1 - (frameNumber & 1)];
+        auto& prevShadow = *shadowHistory[1 - (frameNumber & 1)];
         graph->bind("Previous shadow history", prevShadow, frameNumber ? Access::sample : Access::undefined);
         graph->bind("Shadow history", currShadow);
         programs.image(Binding::previousShadowHistory, prevShadow);
@@ -946,7 +1095,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
         programs.image(Binding::shadowHistoryWrite, currShadow);
 
         auto& currGuide = *shadowGuide[frameNumber & 1];
-        auto& prevGuide = previousShadowGuide ? *previousShadowGuide : *shadowGuide[1 - (frameNumber & 1)];
+        auto& prevGuide = *shadowGuide[1 - (frameNumber & 1)];
         graph->bind("Previous shadow guide", prevGuide, frameNumber ? Access::sample : Access::undefined);
         graph->bind("Shadow guide", currGuide);
         programs.image(Binding::previousShadowGuide, prevGuide);
@@ -987,6 +1136,8 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     timing.passes = graph->timings;
     resolution.observe(timing.gpuMs);
     ++frameNumber;
+    if (options_.poisonMargin != MarginPoison::none)
+        poisonMargins(renderSize, false);
     if (options_.poisonFrame && frameNumber == options_.poisonFrame) {
         VkExtent2D half{(size.width + 1) / 2, (size.height + 1) / 2};
         ImageView shadowImg{};

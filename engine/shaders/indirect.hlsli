@@ -83,11 +83,10 @@ float4 previousLight(float3 at, float3 n, bool skinned, bool eyeGlobe = false) {
     if (!frame.controls.w || !(frame.controls.y & Effect::filter) || dot(frame.eyeHours.xyz - at, n) <= 0) return 0;
     float4 clip = mul(frame.previousVP, float4(at, 1));
     if (!all(isfinite(clip)) || clip.w <= 0 || any(abs(clip.xy) >= clip.w)) return 0;
-    uint2 size;
-    previousIndirect.GetDimensions(size.x, size.y);
+    float2 prevHalf = floor((frame.prevSize.xy + 1.0) * 0.5);
+    float2 allocHalf = floor((frame.allocSize.xy + 1.0) * 0.5);
     float2 uv = .5 * clip.xy / clip.w + .5;
-    float2 edge = .5 / float2(size);
-    float4 sample = previousIndirect.SampleLevel(repeatSampler, clamp(uv, edge, 1-edge), 0);
+    float4 sample = previousIndirect.SampleLevel(repeatSampler, activeTexUV(uv, prevHalf, allocHalf, 1.0 / allocHalf), 0);
     if (!all(isfinite(sample))) return 0;
     float expected = skinned ? -clip.w : clip.w;
 #ifdef TATARA_COOKED

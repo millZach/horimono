@@ -30,35 +30,35 @@ float4 finiteResolved(float4 v) {
 // A five-tap Catmull-Rom reconstruction avoids repeatedly blurring the
 // moving history. Combine the two central weights on each axis in hardware
 // and renormalize the cross after omitting the four small corner terms.
-float3 historyColor(float2 uv, float2 dimensions, float2 texel) {
-    float2 pixel = uv*dimensions - .5;
+float3 historyColor(float2 uv, float2 activeDims, float2 allocDims, float2 allocInv) {
+    float2 pixel = uv * activeDims - .5;
     float2 f = frac(pixel);
     float2 left = -.5 * f * (1-f) * (1-f);
     float2 right = -.5 * f*f * (1-f);
     float2 middle = 1 - left - right;
     float2 shift = f*(.5 + f*(2 - 1.5*f)) / middle;
     float2 center = floor(pixel) + .5 + shift;
-    float3 sum = lastFrame.SampleLevel(repeatSampler, withinImage(center * texel, texel), 0).rgb
+    float3 sum = lastFrame.SampleLevel(repeatSampler, activePxUV(center, activeDims, allocDims, allocInv), 0).rgb
                  * middle.x * middle.y;
     [unroll] for (int i = 0; i < 2; ++i) {
         float2 side = i == 0 ? left : right;
         float2 d = (i == 0 ? -1 : 2) - shift;
-        float2 x = (center + float2(d.x,0))*texel;
-        float2 y = (center + float2(0,d.y))*texel;
-        sum += lastFrame.SampleLevel(repeatSampler, withinImage(x, texel), 0).rgb * side.x * middle.y;
-        sum += lastFrame.SampleLevel(repeatSampler, withinImage(y, texel), 0).rgb * side.y * middle.x;
+        float2 x = activePxUV(center + float2(d.x, 0), activeDims, allocDims, allocInv);
+        float2 y = activePxUV(center + float2(0, d.y), activeDims, allocDims, allocInv);
+        sum += lastFrame.SampleLevel(repeatSampler, x, 0).rgb * side.x * middle.y;
+        sum += lastFrame.SampleLevel(repeatSampler, y, 0).rgb * side.y * middle.x;
     }
     return sum / (1 - (1-middle.x)*(1-middle.y));
 }
 
 // Integrate each quadrant of the new pixel with one bilinear tap.
 // During automatic scaling each half-width covers at most one source texel.
-float3 shrinkHistory(float2 uv, float2 dimensions, float2 texel) {
-    float2 pixel = uv * dimensions;
+float3 shrinkHistory(float2 uv, float2 activeDims, float2 allocDims, float2 allocInv) {
+    float2 pixel = uv * activeDims;
     float2 center = floor(pixel) + .5;
-    float2 radius = .5 * dimensions * frame.size.zw;
-    float2 a = withinImage((center - saturate(1 - frac(pixel) / radius)) * texel, texel);
-    float2 b = withinImage((center + saturate(1 - (1 - frac(pixel)) / radius)) * texel, texel);
+    float2 radius = .5 * activeDims * frame.size.zw;
+    float2 a = activePxUV(center - saturate(1 - frac(pixel) / radius), activeDims, allocDims, allocInv);
+    float2 b = activePxUV(center + saturate(1 - (1 - frac(pixel)) / radius), activeDims, allocDims, allocInv);
     return .25 * (lastFrame.SampleLevel(repeatSampler, a, 0).rgb +
                   lastFrame.SampleLevel(repeatSampler, b, 0).rgb +
                   lastFrame.SampleLevel(repeatSampler, float2(a.x, b.y), 0).rgb +
@@ -108,11 +108,11 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
 
     float travel = length(motion.xy * frame.size.xy);
     // Reproject in normalized coordinates. On a scale change the previous
-    // image still has its own texel spacing and half-texel bounds.
-    uint2 dimensions;
-    lastFrame.GetDimensions(dimensions.x, dimensions.y);
-    float2 texel = 1.0 / float2(dimensions);
-    float2 historyUV = withinImage(prevUV, texel);
+    // active corner has its own dimensions inside the shared backing image.
+    float2 prevDims = frame.prevSize.xy;
+    float2 allocDims = frame.allocSize.xy;
+    float2 allocInv = frame.allocSize.zw;
+    float2 historyUV = activeTexUV(prevUV, prevDims, allocDims, allocInv);
 #ifdef TATARA_COOKED
     // The outer taps of the Catmull-Rom filter can carry a silhouette
     // into the background even when the centre sample is clear. Check
@@ -120,9 +120,10 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     // On stochastic hair card edges and holes, preserve a bounded bilinear
     // composite history instead of flashing single-frame alpha samples.
     bool mixed = false;
+    float2 prevPx = prevUV * prevDims;
     [unroll] for (int y = -1; y <= 1; y += 2) {
         [unroll] for (int x = -1; x <= 1; x += 2) {
-            float2 tap = withinImage(historyUV + float2(x,y) * texel, texel);
+            float2 tap = activePxUV(prevPx + float2(x, y), prevDims, allocDims, allocInv);
             float4 z = lastFrame.GatherAlpha(repeatSampler, tap);
             mixed |= any(!isfinite(z)) || any((z < 0) != skinned);
         }
@@ -159,14 +160,16 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
             return;
         }
         prevUV = hPrevUV;
-        historyUV = withinImage(prevUV, texel);
+        historyUV = activeTexUV(prevUV, prevDims, allocDims, allocInv);
         travel = length(hairVel * frame.size.xy);
         hairComposite = true;
     } else if (nearHair) {
         hairComposite = true;
     }
 #endif
-    float4 history = lastFrame.SampleLevel(repeatSampler, historyUV, 0);
+    float4 history = (travel <= 0.001 && all(prevDims == frame.size.xy))
+                   ? lastFrame[pixel]
+                   : lastFrame.SampleLevel(repeatSampler, historyUV, 0);
     bool centerValid = all(isfinite(current.rgb));
     float3 low = centerValid ? current.rgb : maxHalf, high = centerValid ? current.rgb : 0;
     float3 mean = 0, squares = 0, centeredColor = 0;
@@ -251,10 +254,10 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     if (!hairComposite)
 #endif
     {
-        if (any(dimensions > frame.size.xy))
-            prior = shrinkHistory(prevUV, dimensions, texel);
-        else if (travel > .035 || any(dimensions < frame.size.xy))
-            prior = historyColor(prevUV, dimensions, texel);
+        if (any(prevDims > frame.size.xy))
+            prior = shrinkHistory(prevUV, prevDims, allocDims, allocInv);
+        else if (travel > .035 || any(prevDims < frame.size.xy))
+            prior = historyColor(prevUV, prevDims, allocDims, allocInv);
     }
     bool historyValid = all(isfinite(prior)) && isfinite(history.w);
     float3 clampedPrior = historyValid ? clamp(prior, low, high) : current.rgb;
@@ -273,11 +276,11 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
 #endif
     // Distant skyline geometry (> 1 km, e.g. thin orbital truss/craft) has sub-pixel rails
     // whose 3x3 neighbourhood misses on many jitter phases. Preserve accumulated sub-pixel
-    // coverage when still/slow while rejecting foreground disocclusions in sky.
+    // coverage when still/slow (camera cuts already invalidate all history via controls.w == 0).
     bool isFarOrSkyCur = (current.a == 0.0 || current.a > 1000.0);
     bool isFarOrSkyHist = (history.w == 0.0 || history.w > 1000.0);
-    bool farSkyGeo = isFarOrSkyCur && isFarOrSkyHist && !skinned && !polished;
-    bool skyDisoccluded = (current.a == 0.0) && (history.w != 0.0) && !(history.w > 1000.0);
+    bool farSkyGeo = isFarOrSkyCur && isFarOrSkyHist && !skinned && !polished &&
+                     (current.a > 1000.0 || history.w > 1000.0);
     float skyClampAmt = smoothstep(0.05, 0.5, moving);
     prior = (farSkyGeo && historyValid) ? lerp(prior, clampedPrior, skyClampAmt) : clampedPrior;
     float weight = max(1.0 / (frame.controls.x + 1), lerp(.042, .19, moving));
@@ -294,7 +297,7 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         }
     }
     float tolerance = .025 * max(1, motion.z);
-    if (!historyValid || skyDisoccluded) {
+    if (!historyValid) {
         weight = 1;
     } else if (!farSkyGeo && travel > .035 && abs(abs(history.w) - motion.z) > tolerance) {
         // Bilinear depth straddles silhouettes. Only treat the surface as
@@ -303,11 +306,12 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
         weight = any(and(isfinite(depths), abs(abs(depths) - motion.z) <= tolerance)) ? .42 : 1;
         // Newly exposed pixels have no temporal coverage. Reconstruct
         // their unjittered location from this frame instead.
-        float2 centered = withinImage(uv + frame.jitter.xy, frame.size.zw);
-        float3 recentered = hdr.SampleLevel(repeatSampler, centered, 0).rgb;
+        float2 centeredLogical = uv + frame.jitter.xy;
+        float2 centeredUV = activeTexUV(centeredLogical, frame.size.xy, allocDims, allocInv);
+        float3 recentered = hdr.SampleLevel(repeatSampler, centeredUV, 0).rgb;
         if (all(isfinite(recentered))) {
 #ifdef TATARA_COOKED
-            int2 cpx = clamp(int2(centered * frame.size.xy), 0, int2(frame.size.xy) - 1);
+            int2 cpx = clamp(int2(centeredLogical * frame.size.xy), 0, int2(frame.size.xy) - 1);
             if (inClearBounds(cpx)) {
                 float4 o = opticsTrans[cpx];
                 if (isFinite4(o)) recentered = clampHalfPos3(o.rgb + (1.0 - saturate(o.a)) * clampHalfPos3(recentered));

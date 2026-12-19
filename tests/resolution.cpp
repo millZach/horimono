@@ -63,3 +63,17 @@ TEST_CASE("default automatic budget matches the 13.3 ms frame-time target") {
     }
     CHECK(resolution.select(output, defaults).width < output.width);
 }
+
+TEST_CASE("maximum backing extent respects cap and fixed overrides") {
+    Resolution resolution;
+    RenderScale autoMode{};
+    auto cap1080 = resolution.maximum({1920, 1080}, autoMode);
+    CHECK(cap1080.width == 1920);
+    CHECK(cap1080.height == 1080);
+    auto cap1600 = resolution.maximum({2560, 1600}, autoMode);
+    CHECK(cap1600.width * cap1600.height <= 2'073'600);
+    CHECK(cap1600.width >= 1820);
+    auto fixed75 = resolution.maximum({1920, 1080}, {false, .75f});
+    CHECK(fixed75.width == 1920);
+    CHECK(fixed75.height == 1080);
+}

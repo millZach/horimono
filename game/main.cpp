@@ -66,6 +66,12 @@ int main(int argc, char** argv) try {
         else if (arg == "--reference-shadows") options.referenceShadowSamples = number(value(), 1u, 4096u);
         else if (arg == "--reference-seed") options.referenceShadowSeed = number(value(), 0u, 1'000'000u);
         else if (arg == "--poison-history") options.poisonFrame = number(value(), 1u, 1'000'000u);
+        else if (arg == "--poison-margin") {
+            auto mode = value();
+            if (mode == "nan") options.poisonMargin = tatara::MarginPoison::nan;
+            else if (mode == "magenta") options.poisonMargin = tatara::MarginPoison::magenta;
+            else throw std::runtime_error("Expected --poison-margin nan|magenta");
+        }
         else if (arg == "--time") {
             options.settings.hours = number(value(), 0.f, 24.f);
             timeSet = true;

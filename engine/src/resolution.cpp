@@ -28,13 +28,26 @@ VkExtent2D Resolution::select(VkExtent2D output, const RenderScale& scale) {
     return {automatic(output.width), automatic(output.height)};
 }
 
+VkExtent2D Resolution::maximum(VkExtent2D output, const RenderScale& scale) const {
+    if (!scale.automatic) {
+        auto fixed = [&](uint32_t axis) {
+            return std::max(1u, static_cast<uint32_t>(std::lround(double(axis) * scale.fixed)));
+        };
+        return {std::max(output.width, fixed(output.width)), std::max(output.height, fixed(output.height))};
+    }
+    const double area = double(output.width) * output.height;
+    const double limit = std::min(1., std::sqrt(2'073'600. / area));
+    auto cap = [&](uint32_t axis) { return std::max(1u, static_cast<uint32_t>(axis * limit)); };
+    return {cap(output.width), cap(output.height)};
+}
+
 void Resolution::observe(double gpuMs) {
     if (!mode.automatic || gpuMs <= 0) return;
     costs[count++] = gpuMs;
     if (count < costs.size()) return;
     count = 0;
     // Use the median to ignore isolated stalls. Lower after one over-budget
-    // interval, but require sustained headroom before adding pixels back.
+    // interval, but require sustained headroom (48 frames) before adding pixels back.
     std::sort(costs.begin(), costs.end());
     const auto mid = costs.size() / 2;
     double load = (costs[mid - 1] + costs[mid]) * .5 / mode.budgetMs;

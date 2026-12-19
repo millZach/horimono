@@ -136,13 +136,19 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: sim_bench [--fixtures DIR] [--out DIR] [--warmup N] [--frames N] "
-                         "[--only all|strand|draw|rt|cloth] [--validate] [--wait-idle] [--max-wait SEC]\n";
+            std::cout << "Usage: sim_bench [--fixtures DIR] [--out DIR] [--groom FILE] [--rig FILE] [--warmup N] [--frames N] "
+                         "[--rest-ticks N] [--nudge-mm F] [--rest-only] "
+                         "[--only all|strand|draw|rt|cloth|strip-hair|check-groom] [--validate] [--wait-idle] [--max-wait SEC]\n";
             return 0;
         } else if (arg == "--fixtures") opt.fixturesDir = next();
         else if (arg == "--out") opt.outDir = next();
+        else if (arg == "--groom") opt.groomPath = next();
+        else if (arg == "--rig") opt.rigPath = next();
         else if (arg == "--warmup") opt.warmup = static_cast<uint32_t>(std::stoul(next()));
         else if (arg == "--frames") opt.frames = static_cast<uint32_t>(std::stoul(next()));
+        else if (arg == "--rest-ticks") opt.restTicks = static_cast<uint32_t>(std::stoul(next()));
+        else if (arg == "--nudge-mm") opt.nudgeMm = std::stof(next());
+        else if (arg == "--rest-only") opt.restOnly = true;
         else if (arg == "--only") opt.only = next();
         else if (arg == "--validate") validate = true;
         else if (arg == "--wait-idle") waitIdle = true;
@@ -229,6 +235,7 @@ int main(int argc, char** argv) {
         if (opt.only == "strip-hair-render-cost")     runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "cost"); });
         if (opt.only == "strip-hair-render-audit")    runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "audit"); });
         if (opt.only == "strip-hair-render-states")   runSuite("strip_hair_render", [&] { return bench::runHairRenderSuite(gpu, opt, "states"); });
+        if (opt.only == "check-groom")                runSuite("check_groom",       [&] { return bench::runRealGroomCheckSuite(gpu, opt); });
 
         uint64_t benchPeak = gpu.peakLocalBytes > guardBytes ? (gpu.peakLocalBytes - guardBytes) : gpu.peakLocalBytes;
         vramHoldGuard.reset();
@@ -249,8 +256,17 @@ int main(int argc, char** argv) {
         const auto jsonPath = opt.outDir / "sim-bench-results.json";
         std::ofstream out(jsonPath);
         out << report.dump(2) << '\n';
-        std::cout << "Wrote " << jsonPath << '\n';
+        std::cout << "Wrote " << jsonPath.filename().string() << '\n';
         validation.check();
+        if (opt.only == "check-groom" && report.contains("check_groom") &&
+            !report["check_groom"].value("passed", true)) {
+            std::cerr << "check-groom FAILED threshold check(s):";
+            if (report["check_groom"].contains("failures")) {
+                for (const auto& f : report["check_groom"]["failures"]) std::cerr << " " << f.get<std::string>() << ";";
+            }
+            std::cerr << '\n';
+            return 1;
+        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "sim_bench failed: " << e.what() << '\n';

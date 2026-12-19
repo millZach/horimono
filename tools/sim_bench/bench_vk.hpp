@@ -474,13 +474,20 @@ inline void savePng(const fs::path& path, uint32_t w, uint32_t h, const uint8_t*
 struct BenchOptions {
     fs::path fixturesDir = "build/sim-fixtures";
     fs::path outDir = "review/sim-bench";
+    fs::path groomPath;
+    fs::path rigPath;
     uint32_t warmup = 40;
     uint32_t frames = 200;
-    std::string only = "all"; // all, strand, draw, rt, cloth
+    uint32_t restTicks = 600;
+    float nudgeMm = 0.0f;
+    bool restOnly = false;
+    std::string only = "all"; // all, strand, draw, rt, cloth, strip-hair, check-groom
 };
 
 nlohmann::json runStrandSolveBench(Gpu& gpu, const BenchOptions& opt);
 nlohmann::json runStrandDrawBench(Gpu& gpu, const BenchOptions& opt);
 nlohmann::json runHairRtBench(Gpu& gpu, const BenchOptions& opt);
 nlohmann::json runClothSolveBench(Gpu& gpu, const BenchOptions& opt);
+nlohmann::json runHairStripSuite(Gpu& gpu, const BenchOptions& opt);
+nlohmann::json runRealGroomCheckSuite(Gpu& gpu, const BenchOptions& opt);
 } // namespace bench

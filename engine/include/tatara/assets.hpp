@@ -21,14 +21,27 @@ constexpr size_t textureBytes(uint32_t side) {
 // and supplies its lighting model before calling run().
 Scene loadScene(const std::filesystem::path& path);
 
+// A named view in a rig's local space, with an optional static pose and
+// comparison lighting hint. Engine code names no game concept.
+struct RigCamera {
+    NamedCamera view;
+    LocalPose pose; // Empty uses the skeleton's bind rest pose.
+    float hour = -1.f; // Negative uses the scene's own default hour.
+    bool alignLight{};
+    float lightAzimuth{}; // Radians to viewer's left of the camera axis.
+};
+
 // A rig can consist of several skinned meshes sharing one palette.
 struct Rig {
     Skeleton skeleton;
     std::map<std::string, Clip> clips;
+    std::vector<RigCamera> cameras;
     size_t firstObject{}, objectCount{}, firstJoint{};
     void pose(Frame frame, glm::mat4 transform, std::span<const Transform> local) const;
 };
 // Inspect available motions without appending the rig to the scene.
 std::vector<std::string> clipNames(const std::filesystem::path& path);
+// Load only root trajectories from a cooked rig, without appending its meshes.
+std::map<std::string, std::vector<Motion>> loadTrajectories(const std::filesystem::path& path);
 Rig loadRig(Scene& scene, const std::filesystem::path& path);
 } // namespace tatara

@@ -263,7 +263,7 @@ class Cooker(unittest.TestCase):
                 return v
             magic, ver = take("<2I")
             self.assertEqual(magic, 0x48534D54)
-            self.assertEqual(ver, 7)
+            self.assertEqual(ver, 8)
             tex_n = take("<I")[0]
             texs = [take("<2Q2I") for _ in range(tex_n)]
             mat_n = take("<I")[0]
@@ -460,6 +460,260 @@ class Cooker(unittest.TestCase):
         self.assertGreater(len(set(self.out.glob("*.mesh")) - quick_mesh), 0)
         # Switching back to --quick hits the original cache with zero rebuilds.
         self.assertIn("Built 0 meshes, 0 textures", self.cook(extra=("--quick",)))
+
+    def test_character_cameras_and_assembled_glb_precedence(self):
+        fig = self.character()
+        export = fig.parent
+        cam_path = export / "figure.cameras.json"
+        # Public test figure now ships with figure.cameras.json; verify it cooks cleanly first.
+        out_default = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes, 11 clips, 4 cameras", out_default)
+
+        # Missing <character>.cameras.json is valid for rigs without reference views.
+        cam_path.unlink()
+        out = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes, 11 clips", out)
+        self.assertNotIn("cameras", out)
+
+        # Stray partial GLB beside <character>.glb is ignored and logged when assembled <character>.glb exists.
+        shutil.copyfile(fig, export / "figure-base.glb")
+        out = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes, 11 clips", out)
+        self.assertIn("figure: ignoring figure-base.glb because figure.glb exists", out)
+
+        # Valid <character>.cameras.json cooks cleanly with zero mesh/texture/clip rebuilds.
+        rig_path = self.out / "figure.rig"
+        before_rig = rig_path.read_bytes()
+        valid = {
+            "poses": {
+                "portrait": {
+                    "head": {"rotation": [0.0, 0.0871557, 0.0, 0.9961947]}
+                }
+            },
+            "cameras": [
+                {
+                    "name": "ref-face",
+                    "position": [0.0, 1.56, 1.0],
+                    "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "vertical_fov_degrees": 24.0,
+                    "pose": "portrait",
+                    "hour": 10.5,
+                    "light_azimuth_degrees": 38.0,
+                },
+                {
+                    "name": "ref-front",
+                    "position": [0.0, 0.87, 9.0],
+                    "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "vertical_fov_degrees": 11.4,
+                },
+            ],
+        }
+        cam_path.write_text(json.dumps(valid))
+        out = self.cook()
+        self.assertIn("2 cameras", out)
+        self.assertIn("Built 0 meshes, 0 textures, 0 clips", out)
+        self.assertNotEqual(before_rig, rig_path.read_bytes())
+
+        # Invalid joint, pose, duplicate name, FOV, or hour fails naming the camera file.
+        for bad_doc, needle in (
+            ({**valid, "poses": {"portrait": {"no_such_joint": {"rotation": [0, 0, 0, 1]}}}}, "no_such_joint"),
+            ({**valid, "cameras": [{**valid["cameras"][0], "pose": "missing"}]}, "Unknown pose"),
+            ({**valid, "cameras": [valid["cameras"][0], valid["cameras"][0]]}, "Duplicate camera"),
+            ({**valid, "cameras": [{**valid["cameras"][0], "vertical_fov_degrees": 0.0}]}, "field of view"),
+            ({**valid, "cameras": [{**valid["cameras"][0], "hour": 25.0}]}, "hour"),
+        ):
+            cam_path.write_text(json.dumps(bad_doc))
+            self.cook("figure.cameras.json", needle)
+
+    @staticmethod
+    def set_figure_materials(glb_path, specs):
+        """Clone figure.glb's skinned primitive once per (material_name, alpha_mode) entry."""
+        def edit(doc, _):
+            base_mat = dict(doc["materials"][0])
+            base_prim = dict(doc["meshes"][0]["primitives"][0])
+            doc["materials"] = []
+            doc["meshes"][0]["primitives"] = []
+            for idx, (mat_name, alpha_mode) in enumerate(specs):
+                mat = json.loads(json.dumps(base_mat))
+                mat["name"] = mat_name
+                if alpha_mode == "MASK":
+                    mat["alphaMode"] = "MASK"
+                    mat["alphaCutoff"] = 0.5
+                    mat["doubleSided"] = True
+                else:
+                    mat.pop("alphaMode", None)
+                    mat.pop("alphaCutoff", None)
+                    mat.pop("doubleSided", None)
+                doc["materials"].append(mat)
+                prim = json.loads(json.dumps(base_prim))
+                prim["material"] = idx
+                doc["meshes"][0]["primitives"].append(prim)
+        change_glb(glb_path, edit)
+
+    @staticmethod
+    def write_minimal_groom(export_dir, character="figure", fallback_part=None, proxy=None,
+                            fallback_material_prefix="m.hair-"):
+        guides, pts = 4, 4
+        bin_name = f"{character}-groom.bin"
+        buf = bytearray(struct.pack("<4s5I", b"TGRS", 1, guides, pts, 0, 16))
+        for g in range(guides):
+            buf.extend(struct.pack("<2I8f", 0, 0, 5.0, 3e-4, 0.6, 4e-5, 1.4e-5, 0.0, 0.0, 0.0))
+        for g in range(guides):
+            for k in range(pts):
+                buf.extend(struct.pack("<3f", 0.005 * g, 0.01 * k, 0.02))
+        (export_dir / bin_name).write_bytes(buf)
+        doc = {
+            "version": 1,
+            "buffer": bin_name,
+            "root_joint": "head",
+            "tie_joint": "head",
+            "fallback_part": fallback_part,
+            "fallback_material_prefix": fallback_material_prefix,
+            "proxy": proxy,
+            "guide_count": guides,
+            "guide_points_per_strand": pts,
+            "strand_count": 0,
+            "strand_points_per_strand": 16,
+        }
+        (export_dir / f"{character}-groom.json").write_text(json.dumps(doc, indent=2))
+
+    def read_groom_fallback_mesh_index(self, groom_path):
+        raw = groom_path.read_bytes()
+        magic, ver, _skel_key, _root_j, _tie_j, fb_idx = struct.unpack_from("<2IQ3I", raw, 0)
+        self.assertEqual(magic, 0x4D524754)
+        self.assertEqual(ver, 1)
+        return fb_idx
+
+    def read_rig_mesh_slots(self, rig_path):
+        """Return ordered (stream_name, used_material_names) matching loadRig()."""
+        raw = rig_path.read_bytes()
+        magic, ver, model_n = struct.unpack_from("<3I", raw, 0)
+        self.assertEqual(magic, 0x47495254)
+        self.assertEqual(ver, 8)
+        slots = []
+        off = 12
+        for _ in range(model_n):
+            hi, lo = struct.unpack_from("<2Q", raw, off)
+            off += 16
+            mesh_raw = (self.out / f"{hi:016x}{lo:016x}.mesh").read_bytes()
+            mpos = 8
+            tex_n, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4 + tex_n * 24
+            mat_n, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4 + mat_n * 96
+            name_n, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4
+            names = []
+            for _ in range(name_n):
+                slen, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4
+                names.append(mesh_raw[mpos:mpos + slen].decode())
+                mpos += slen
+            for stream in ("solid", "masked", "clear"):
+                vn, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4
+                used = set()
+                for vi in range(vn):
+                    mat_idx, = struct.unpack_from("<I", mesh_raw, mpos + vi * 64 + 12)
+                    used.add(names[mat_idx])
+                mpos += vn * 64
+                in_n, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4 + in_n * 4
+                inf_n, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4 + inf_n * 20
+                em_n, = struct.unpack_from("<I", mesh_raw, mpos); mpos += 4 + em_n * 36
+                if in_n > 0:
+                    slots.append((stream, sorted(used)))
+        return slots
+
+    def test_assembled_character_with_fallback_part_and_clear_mesh(self):
+        fig = self.character()
+        export = fig.parent
+        # Assembled character holds brows (m.hair-brow), opaque tie (m.hair-tie), and clear cornea,
+        # while hair cards (m.hair-scalp) live in a separate fallback_part GLB.
+        hair = export / "figure-hair.glb"
+        shutil.copyfile(fig, hair)
+        shutil.copyfile(fig, export / "figure-base.glb")
+        self.set_figure_materials(fig, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-brow", "MASK"),
+            ("m.hair-tie", "OPAQUE"),
+            ("m.eye-cornea", "OPAQUE"),
+        ])
+        self.set_figure_materials(hair, [("m.hair-scalp", "MASK")])
+        self.write_minimal_groom(export, fallback_part="figure-hair.glb")
+
+        out = self.cook()
+        self.assertIn("figure: 26 joints, 2 meshes", out)
+        self.assertIn("figure: ignoring figure-base.glb because figure.glb exists", out)
+        self.assertNotIn("ignoring figure-hair.glb", out)
+        fb_idx = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
+        slots = self.read_rig_mesh_slots(self.out / "figure.rig")
+        self.assertEqual(slots[fb_idx], ("masked", ["m.hair-scalp"]))
+
+        # Also test sort order where fallback_part sorts AFTER figure.glb (verifies clear mesh indexing).
+        hair_after = export / "figure_hair.glb"
+        hair.rename(hair_after)
+        self.write_minimal_groom(export, fallback_part="figure_hair.glb")
+        out2 = self.cook()
+        self.assertIn("figure: 26 joints, 2 meshes", out2)
+        self.assertNotIn("ignoring figure_hair.glb", out2)
+        fb_idx2 = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
+        slots2 = self.read_rig_mesh_slots(self.out / "figure.rig")
+        self.assertEqual(fb_idx2, 3)  # solid=0, masked=1, clear=2 on figure.glb -> fallback_part at 3
+        self.assertEqual(slots2[fb_idx2], ("masked", ["m.hair-scalp"]))
+
+    def test_assembled_character_with_duplicate_hair_cards_and_fallback_part_refuses(self):
+        fig = self.character()
+        export = fig.parent
+        hair = export / "figure-hair.glb"
+        shutil.copyfile(fig, hair)
+        self.set_figure_materials(fig, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+        ])
+        self.set_figure_materials(hair, [("m.hair-scalp", "MASK")])
+        self.write_minimal_groom(export, fallback_part="figure-hair.glb")
+        self.cook("drawn twice", "figure.glb", "figure-hair.glb")
+
+    def test_assembled_character_without_fallback_part_requires_exclusive_hair_mesh(self):
+        fig = self.character()
+        export = fig.parent
+        self.write_minimal_groom(export, fallback_part=None)
+
+        # Mixed cut-out mesh with m.hair-brow alongside m.hair-scalp must refuse.
+        self.set_figure_materials(fig, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+            ("m.hair-brow", "MASK"),
+        ])
+        self.cook("figure.glb", "m.hair-brow", "fallbackMeshIndex", "only hair cards")
+
+        # Mixed cut-out mesh with non-m.hair lash material alongside m.hair-scalp must also refuse.
+        self.set_figure_materials(fig, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+            ("m.lash", "MASK"),
+        ])
+        self.cook("figure.glb", "m.lash", "fallbackMeshIndex", "only hair cards")
+
+        # Pure hair-card masked mesh inside assembled figure.glb cooks cleanly.
+        self.set_figure_materials(fig, [
+            ("m.skin-head", "OPAQUE"),
+            ("m.hair-scalp", "MASK"),
+        ])
+        self.cook()
+        fb_idx = self.read_groom_fallback_mesh_index(self.out / "figure.groom")
+        slots = self.read_rig_mesh_slots(self.out / "figure.rig")
+        self.assertEqual(slots[fb_idx], ("masked", ["m.hair-scalp"]))
+
+    def test_sim_inputs_beside_assembled_character_not_drawn_or_ignored(self):
+        fig = self.character()
+        export = fig.parent
+        # Unskinned card.glb would fail character skinning if mistakenly loaded as a drawn part.
+        shutil.copyfile(self.card, export / "figure-hair-proxy.glb")
+        shutil.copyfile(self.card, export / "custom-proxy.glb")
+        shutil.copyfile(fig, export / "figure-base.glb")
+        self.write_minimal_groom(export, fallback_part=None, proxy="custom-proxy.glb")
+
+        out = self.cook()
+        self.assertIn("figure: 26 joints, 1 meshes", out)
+        self.assertIn("figure: ignoring figure-base.glb because figure.glb exists", out)
+        self.assertNotIn("figure-hair-proxy.glb", out)
+        self.assertNotIn("custom-proxy.glb", out)
 
 
 if __name__ == "__main__":

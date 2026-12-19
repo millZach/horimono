@@ -12,7 +12,7 @@
 // to the layout or the cooking rules to invalidate old content keys.
 namespace tatara::cooked {
 namespace fs = std::filesystem;
-inline constexpr uint32_t version = 7;
+inline constexpr uint32_t version = 8;
 // A new manifest or mesh layout need not invalidate compressed mip chains.
 inline constexpr uint32_t textureVersion = 2;
 // Independent versions for simulation assets so mesh/scene caches stay valid.
@@ -62,6 +62,7 @@ struct Model {
 struct RigFiles {
     std::vector<Key> models;
     std::vector<std::string> clips;
+    std::vector<RigCamera> cameras;
 };
 
 struct Placement {
@@ -197,6 +198,18 @@ template<class IO> void rig(IO& io, RigFiles& files) {
     header(io, 0x47495254); // TRIG
     io.array(files.models);
     io.list(files.clips, [&](std::string& name) { io.array(name); });
+    io.list(files.cameras, [&](RigCamera& camera) {
+        io.array(camera.view.pose.name);
+        io.scalar(camera.view.pose.position);
+        io.scalar(camera.view.pose.rotation);
+        io.scalar(camera.view.verticalFov);
+        io.array(camera.pose);
+        io.scalar(camera.hour);
+        uint8_t align = camera.alignLight ? 1 : 0;
+        io.scalar(align);
+        camera.alignLight = align != 0;
+        io.scalar(camera.lightAzimuth);
+    });
 }
 
 template<class IO> void clip(IO& io, Key& key, Clip& data) {

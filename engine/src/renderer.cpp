@@ -1,4 +1,5 @@
 #include "renderer.hpp"
+#include "shadow_boxes.hpp"
 #include "skin_lut.hpp"
 #include <tatara/wind.h>
 #include <algorithm>
@@ -35,13 +36,7 @@ struct ShadowStateData {
     glm::uvec4 flags;
 };
 
-struct ShadowCasterBoxData {
-    glm::vec4 minPos;
-    glm::vec4 maxPos;
-};
-
-constexpr uint32_t maxShadowDirtyBoxes = 128;
-static_assert(sizeof(ShadowStateData) == 64 && sizeof(ShadowCasterBoxData) == 32);
+static_assert(sizeof(ShadowStateData) == 64);
 
 void expandBox(const glm::mat4& transform, const glm::vec3& lo, const glm::vec3& hi,
                glm::vec3& outLo, glm::vec3& outHi) {
@@ -284,6 +279,7 @@ void Renderer::resize(VkExtent2D size, VkFormat format, bool windowed) {
                 if (world.windCount) {
                     programs.bind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, windPass);
                     for (uint32_t i = 0; i < static_cast<uint32_t>(world.windDispatchCounts.size()); ++i) {
+                        if (!world.windPool.slotActive[i]) continue;
                         const uint32_t n = world.windDispatchCounts[i];
                         if (!n) continue;
                         vkCmdPushConstants(cmd, programs.layout, VK_SHADER_STAGE_ALL, 0, sizeof(i), &i);
@@ -698,8 +694,7 @@ void Renderer::parameters(const Camera& camera, float dt) {
         const bool sunMoved = frameNumber && (delta > 1e-6f || sunDelta > 1e-4f);
         const bool scaleChanged = frameNumber &&
             (previousRenderSize.width != size.width || previousRenderSize.height != size.height);
-        std::array<ShadowCasterBoxData, maxShadowDirtyBoxes> boxes{};
-        uint32_t boxCount = 0;
+        ShadowDirtyList dirty;
         if (daylight.irradiance > 0.f) {
             // Project the camera frustum [0.045, 90 m] into the light basis so casters that
             // cannot cast a shadow into the visible frustum are culled conservatively.
@@ -743,14 +738,14 @@ void Renderer::parameters(const Camera& camera, float dt) {
             };
             // Coalesce multi-range draws (e.g. solid + masked ranges of one tree or character)
             // sharing a placement origin so every active moving/windy caster stays within budget.
-            std::array<glm::vec3, maxShadowDirtyBoxes> boxOrigins{};
-            std::array<uint8_t, maxShadowDirtyBoxes> boxKinds{};
+            // maxPos.w encodes caster speed bound: -1 = fast (skinned/rigid), >0 = slow wind (m/frame).
+            const float frameStep = (dt > 0.f && std::isfinite(dt)) ? std::clamp(dt, 1.f / 240.f, 1.f / 15.f) : (1.f / 60.f);
             for (const auto& draw : world.draws) {
                 const auto& range = world.ranges[draw.meshIndex()];
                 if (range.clear || !draw.indexCount) continue;
                 const bool skinned = range.skinned;
-                const bool windy = range.wind && scene_.wind.strength > 0.f;
                 const bool moved = draw.transform != draw.previous;
+                const bool windy = range.wind && range.windFade > 0.f && scene_.wind.strength > 0.f;
                 if (!skinned && !windy && !moved) continue;
                 glm::vec3 lo(std::numeric_limits<float>::infinity()), hi(-std::numeric_limits<float>::infinity());
                 expandBox(draw.transform, range.minBounds, range.maxBounds, lo, hi);
@@ -768,51 +763,23 @@ void Renderer::parameters(const Camera& camera, float dt) {
                     hi += glm::vec3(pad);
                 }
                 if (!inSunCorridor(lo, hi)) continue;
+                const bool fast = skinned || moved;
+                const float boxStep = fast
+                    ? -1.f
+                    : std::clamp(windMaxSpeed(data.wind, range.windCloth) * range.windFade * frameStep +
+                                 range.windFadeStep, 1e-5f, 0.25f);
                 const glm::vec3 origin = glm::vec3(draw.transform[3]);
-                const uint8_t kind = skinned ? 1u : (windy ? 2u : 3u);
-                uint32_t mergeIdx = UINT32_MAX;
-                if (skinned || windy) {
-                    for (uint32_t bi = 0; bi < boxCount; ++bi) {
-                        if (boxKinds[bi] == kind &&
-                            glm::dot(boxOrigins[bi] - origin, boxOrigins[bi] - origin) < 1e-6f) {
-                            mergeIdx = bi;
-                            break;
-                        }
-                    }
-                }
-                if (mergeIdx != UINT32_MAX) {
-                    const glm::vec3 mergedLo = glm::min(glm::vec3(boxes[mergeIdx].minPos), lo);
-                    const glm::vec3 mergedHi = glm::max(glm::vec3(boxes[mergeIdx].maxPos), hi);
-                    boxes[mergeIdx] = {{mergedLo, 0.5f * glm::length(mergedHi - mergedLo)}, {mergedHi, 0.f}};
-                } else if (boxCount < maxShadowDirtyBoxes) {
-                    boxOrigins[boxCount] = origin;
-                    boxKinds[boxCount] = kind;
-                    boxes[boxCount++] = {{lo, 0.5f * glm::length(hi - lo)}, {hi, 0.f}};
-                }
+                const uint8_t kind = skinned ? 1u : (moved ? 3u : 2u);
+                dirty.add(lo, hi, boxStep, origin, kind, skinned || (windy && !moved));
             }
             if (graphHasHair_) {
                 glm::vec3 hLo{}, hHi{};
                 if (hair_->worldBounds(hLo, hHi) && inSunCorridor(hLo, hHi)) {
-                    const ShadowCasterBoxData hairBox{{hLo, 0.5f * glm::length(hHi - hLo)}, {hHi, 0.f}};
-                    if (boxCount < maxShadowDirtyBoxes) {
-                        boxOrigins[boxCount] = 0.5f * (hLo + hHi);
-                        boxKinds[boxCount] = 1u;
-                        boxes[boxCount++] = hairBox;
-                    } else {
-                        // Match m2/wind-shadows fast-box priority: replace a slow wind box rather than
-                        // silently dropping the moving hair caster when all 128 dirty boxes are full.
-                        for (uint32_t bi = boxCount; bi-- > 0;) {
-                            if (boxKinds[bi] == 2u) {
-                                boxOrigins[bi] = 0.5f * (hLo + hHi);
-                                boxKinds[bi] = 1u;
-                                boxes[bi] = hairBox;
-                                break;
-                            }
-                        }
-                    }
+                    dirty.add(hLo, hHi, -1.f, 0.5f * (hLo + hHi), 1u, false);
                 }
             }
         }
+        dirty.sortFastFirst();
         sdata.previousSun = {frameNumber ? previousSunDir : daylight.direction, sunDelta};
         sdata.projInfo = {0.5f * w * projScale / aspect, 0.5f * h * projScale, std::tan(daylight.radius), 0.f};
         sdata.prevSizeJitter = {
@@ -820,9 +787,9 @@ void Renderer::parameters(const Camera& camera, float dt) {
             static_cast<float>(frameNumber ? previousRenderSize.height : size.height),
             previousJitterPx.x, previousJitterPx.y
         };
-        sdata.flags = {boxCount, sunMoved ? 1u : 0u, scaleChanged ? 1u : 0u, 0u};
+        sdata.flags = {dirty.count, sunMoved ? 1u : 0u, scaleChanged ? 1u : 0u, 0u};
         shadowState.write(&sdata, sizeof(sdata));
-        if (boxCount) shadowDirty.write(boxes.data(), sizeof(ShadowCasterBoxData) * boxCount);
+        if (dirty.count) shadowDirty.write(dirty.boxes.data(), sizeof(ShadowCasterBoxData) * dirty.count);
         previousSunDir = daylight.direction;
         previousRenderSize = size;
         previousJitterPx = {data.jitter.x * w, data.jitter.y * h};
@@ -1115,6 +1082,7 @@ void Renderer::draw(const Camera& camera, Swapchain* target, bool readPixels, fl
     }
     // The previous submission has finished, so growing or rewriting the
     // mapped tables here cannot race a draw or a ray query.
+    world.updateWind(scene_, scene_.wind.focusPoint(), dt);
     const uint32_t capacity = world.update(scene_);
     const uint32_t needCapacity = static_cast<uint32_t>(world.draws.size() + (graphHasHair_ ? 1u : 0u));
     if (capacity || needCapacity > acceleration.capacity()) {

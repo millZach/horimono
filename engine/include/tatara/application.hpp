@@ -27,7 +27,7 @@ struct Settings {
 struct RenderScale {
     bool automatic = true;
     float fixed = 1.f;
-    float budgetMs = 14.f;
+    float budgetMs = 13.3f;
 };
 
 struct Options {
@@ -35,7 +35,7 @@ struct Options {
     bool validate = false;
     bool testWindow = false;
     std::string dumpGraph{}, capture{}, timings{}, camera{};
-    uint32_t width = 1920, height = 1080, frames = 64, warmup = 0, poisonFrame = 0;
+    uint32_t width = 1920, height = 1080, frames = 64, maxWindowFrames = 0, warmup = 0, poisonFrame = 0;
     uint32_t referenceShadowSamples = 0, referenceShadowSeed = 0;
     Settings settings{};
     RenderScale renderScale{};

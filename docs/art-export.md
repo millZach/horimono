@@ -12,6 +12,7 @@ In the art repo, each place or character has an `export/` folder:
 | `<scene>.scene.json` | A place: where each asset sits, plus cameras, markers and the sun |
 | `<scene>.budget.json` | The triangle and texture limits the cooker enforces for that scene |
 | `<clip>.glb` | One animation clip on a character's skeleton, with no mesh |
+| `<character>.cameras.json` | *(Draft)* Optional named cameras in a character's local space, with the pose held for each |
 
 ## Space and scale
 
@@ -52,6 +53,40 @@ In the art repo, each place or character has an `export/` folder:
 - One skeleton of 128 joints or fewer, with a joint named `root` on the ground under the hips. Movement over the ground is animated on `root`.
 - Four weights a vertex at most, normalised.
 - A clip file holds the skeleton and one animation, sampled at 30 frames a second. Its name is the clip's name: `walk.glb`, `jump-takeoff.glb`.
+- If an assembled `<character>.glb` exists in `characters/<character>/export/`, the cooker loads it plus any separate `.glb` named by `<character>-groom.json`'s `fallback_part` instead of other partial model GLBs in the same folder (mirroring `<place>.scene.json` in place exports), logging each ignored partial `.glb` while still checking against `skeleton.glb` when present. Simulation inputs (`<character>-hair-proxy.glb`, `<character>-cloth.glb`, and any custom `proxy` or `sim_glb` named in simulation JSON) are never loaded as drawn parts and never logged as ignored, whether or not `<character>.glb` exists.
+
+## Character cameras (Draft)
+
+Named views fixed to a character (such as `ref-face`, `ref-front`, `ref-side`, `ref-back`) live beside the character's GLB in `characters/<name>/export/<name>.cameras.json`. The file is optional: a character with no reference views omits it without error. The engine treats it generically as a set of named cameras in a rig's local space.
+
+```json
+{
+  "poses": {
+    "relaxed": {
+      "upper_arm.L": { "rotation": [0, 0, 0, 1] }
+    },
+    "portrait": {
+      "head": { "rotation": [0, 0, 0, 1] },
+      "eye.L": { "rotation": [0, 0, 0, 1] }
+    }
+  },
+  "cameras": [
+    {
+      "name": "ref-face",
+      "position": [0.0, 1.55, 1.0],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "vertical_fov_degrees": 24.0,
+      "pose": "portrait",
+      "hour": 15.5,
+      "light_azimuth_degrees": 38.0
+    }
+  ]
+}
+```
+
+- **Coordinates.** Camera `position` (metres) and `rotation` (unit `xyzw` quaternion, camera looking along local `-Z` with `+Y` up) are in the rig's glTF space (`+Y` up, character faces `+Z`).
+- **Poses.** `"poses"` is an optional map of pose name to joint-local glTF transforms (`translation`, `rotation`, `scale`). Any omitted joint or channel keeps that joint's bind rest transform. A camera without `"pose"` uses the bind rest pose. The cooker validates every joint name against the rig's skeleton and bakes the full pose into `<name>.rig`.
+- **Lighting (yard comparisons).** Character reference cameras are lit by the yard's own real light at a stated hour — never a studio lamp, keeping ADR 0012's fixed exposure and Khronos PBR Neutral curve intact. Each camera carries its own optional default `"hour"` (used when `--time` is not passed; `--time` always overrides it) and its own optional `"light_azimuth_degrees"` (angle to the viewer's left from the camera-to-subject axis), so portrait and body views can pick different sun heights and side angles. When `"light_azimuth_degrees"` is present, the game stands the character at `player-start` and turns the rig and camera together about `+Y` so the active directional light sits at that angle to the viewed side.
 
 ## The scene file
 
@@ -163,13 +198,13 @@ Simulated strand hair exports as a JSON descriptor plus a flat little-endian bin
 
 ### Space, units and rules
 
-- **Space:** All guide points, render strand points, tie coordinates and custom proxy vertices are in **head-local metres** (the bind-pose local frame of `root_joint`, +Y up, +Z forward, right-handed).
+- **Space:** All guide points, render strand points, tie coordinates and custom proxy vertices are in **head-local metres** (the bind-pose local frame of `root_joint` using the joint's own bind axes, whichever way they point; for example, on a rig whose `head` bind transform is rotated 180° around Y, local `+Z` points toward the back of the head and local `+X` toward the character's right).
 - **Units:** Lengths and radii in metres, frequencies in Hz, angles in degrees, gravity in m/s².
 - **Zero-length / non-finite rule:** Every point must be finite and every consecutive segment on every guide and render strand must have length `>= 1e-5` m (`0.01` mm).
 - **Tie sides:** Guide and render strand `flags` partition curves into three tie sides: `pinned_at_tie` (bit `0`, value `1`: gathered crown locks anchored to scalp and tie), `brush_tail` (bit `1`, value `2`: tail strands exiting behind the tie), and free/untied (`0` or `hero_wisp` bit `2`, value `4`). Bits `0` and `1` are mutually exclusive. Every render strand must bind exclusively to guides of its own `clump_id` and its own tie side.
 - **Doubly-pinned reach:** Any guide with `pinned_at_tie` must have total curve length `>=` the distance between its scalp root and its tie pin (explicit `tie_pin` when bit `3` is set, and `max(0, |tie.position - root| - tie.radius)` when `tie` is given in JSON).
 - **Stratified order:** Render strands may be exported in any order; the cooker reorders them into a deterministic nested stratified order so any LOD prefix (e.g. 20k, 35k, 50k) keeps each region within 1% of its share of the whole.
-- **Card fallback:** Keep the character's skinned hair-card mesh in a drawable `.glb` (`m.hair-*` cut-outs); the cooker records its rig-relative mesh index in `fallbackMeshIndex`.
+- **Card fallback:** Keep the character's skinned hair-card mesh in a drawable `.glb` (`m.hair-*` cut-outs, excluding `m.hair-brow` brows/lashes and opaque `m.hair-tie`); the cooker records its rig-relative mesh index in `fallbackMeshIndex`. When an assembled `<character>.glb` exists, exporting hair cards in a separate `fallback_part` `.glb` loads that file beside `<character>.glb`, and the cooker refuses if `<character>.glb` also holds hair-card materials (which would draw cards twice); when `fallback_part` is omitted or `null`, the prefix search refuses if the assembled file's matched mesh mixes hair cards with other cut-out materials (such as brows or lashes), because `fallbackMeshIndex` must name a mesh holding only hair cards.
 
 ### JSON schema (`<character>-groom.json`)
 
@@ -178,10 +213,10 @@ Simulated strand hair exports as a JSON descriptor plus a flat little-endian bin
 | `version` | int | no | `1` | Must be `1`. |
 | `buffer` | string | yes | — | Local relative filename of the binary curve file beside this JSON (no `..` or root path). |
 | `root_joint` | string | yes | — | Attachment joint name (typically `"head"`). Must exist in the character's skeleton. |
-| `tie_joint` | string or `null` | no | `null` | Optional secondary joint name for low-tied styles (e.g. `"neck"`). Must exist if non-null. |
+| `tie_joint` | string or `null` | no | `null` | Optional tie joint name. While the strand solver assumes the tie is rigid in `root_joint` (`docs/adr/0014-simulated-strand-hair.md`), `tie_joint` must be `null` or equal to `root_joint`; any other joint is refused. |
 | `joints` | array of strings | no | omitted | Optional skeleton joint-name manifest. When present, must match the character's skeleton joint names exactly (order-independent set equality, no duplicates). |
-| `fallback_part` | string or `null` | no | `null` | Optional drawable `.glb` filename in this export folder holding the hair-card fallback mesh (selects its masked mesh if present, else solid). When `null`, searches for the first mesh with a material matching `fallback_material_prefix`. |
-| `fallback_material_prefix` | string | no | `"m.hair-"` | Material name prefix used to locate `fallbackMeshIndex` when `fallback_part` is `null`. |
+| `fallback_part` | string or `null` | no | `null` | Optional drawable `.glb` filename in this export folder holding the hair-card fallback mesh (loaded alongside `<character>.glb` when assembled; selects its masked mesh if present, else solid). Refused if `<character>.glb` also holds hair-card materials matching `fallback_material_prefix`. When `null`, searches for the first mesh with hair-card materials matching `fallback_material_prefix` and refuses an assembled mesh that also holds other cut-out materials (lashes, brows). |
+| `fallback_material_prefix` | string | no | `"m.hair-"` | Material name prefix used to locate hair-card meshes and check assembled files for duplicate hair cards or mixed cut-outs (under the default `"m.hair-"` prefix, `m.hair-brow` brows/lashes and opaque `m.hair-tie` are not treated as hair cards). |
 | `proxy` | string or `null` | no | `null` | Optional local relative `.glb` filename for a custom ray-query proxy (`<= 8,192` tris, triangles only, opaque or `MASK`, head-local metres). When `null`, uses `<character>-hair-proxy.glb` if present, otherwise builds the proxy from guide clumps. |
 | `bind_gravity` | `[float, float, float]` | no | `[0.0, -9.81, 0.0]` | Head-local gravity vector at bind pose (m/s²); all components finite. |
 | `frequency_tip_falloff` | float | no | `0.55` | Linear tip reduction for guide global shape frequency: `omega(s) = 2*pi*frequency_hz * (1 - falloff * s)`. Finite, `[0.0, 0.99]`. |
@@ -226,19 +261,21 @@ All values are little-endian IEEE-754 `float32` (`<f`) or unsigned `uint32` (`<I
 
 ### Example (`arata-groom.json`)
 
+*(Illustrative values for a head joint rotated 180° around Y with no pitch, so local `+Z` points behind the neck while `bind_gravity` stays `[0.0, -9.81, 0.0]`.)*
+
 ```json
 {
   "version": 1,
   "buffer": "arata-groom.bin",
   "root_joint": "head",
-  "tie_joint": "neck",
+  "tie_joint": "head",
   "fallback_part": "arata-hair.glb",
   "proxy": null,
   "bind_gravity": [0.0, -9.81, 0.0],
   "frequency_tip_falloff": 0.55,
   "tie": {
-    "position": [0.0, -0.090, -0.092],
-    "radius": 0.025
+    "position": [0.0, -0.01, 0.10],
+    "radius": 0.02
   },
   "guide_count": 3000,
   "guide_points_per_strand": 16,

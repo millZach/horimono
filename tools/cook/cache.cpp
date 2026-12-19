@@ -107,18 +107,54 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     largest = 4096;
     const auto excludedGlbs = simExcludedGlbs(path, name);
     std::vector<fs::path> parts;
-    for (const auto& entry : fs::directory_iterator(path)) {
-        if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
-        const auto filename = entry.path().filename().string();
-        if (filename == "skeleton.glb") {
-            try {
-                auto source = read(entry.path());
-                skeleton = bindPose(*parseGlb(source)).skeleton;
-            } catch (const std::exception& error) {
-                throw std::runtime_error(entry.path().string() + ": " + error.what());
+    const auto skeletonFile = path / "skeleton.glb";
+    if (fs::is_regular_file(skeletonFile)) {
+        try {
+            auto source = read(skeletonFile);
+            skeleton = bindPose(*parseGlb(source)).skeleton;
+        } catch (const std::exception& error) {
+            throw std::runtime_error(skeletonFile.string() + ": " + error.what());
+        }
+    }
+    // Mirror scene cooking: an assembled <character>.glb takes precedence over
+    // partial exports left in the same folder, while keeping a groom's named
+    // fallback_part beside it and silently excluding simulation inputs.
+    const auto assembled = path / (name + ".glb");
+    const bool hasAssembled = fs::is_regular_file(assembled);
+    if (hasAssembled) {
+        require(!excludedGlbs.contains(assembled.filename().string()),
+                assembled.string() + ": Assembled character GLB cannot also be a simulation input");
+        parts.push_back(assembled);
+        std::string keptFallback;
+        if (const auto fb = groomFallbackPart(path, name);
+            fb && *fb != "skeleton.glb" && *fb != assembled.filename().string() && !excludedGlbs.contains(*fb)) {
+            const fs::path fbPath = path / *fb;
+            if (fs::is_regular_file(fbPath)) {
+                parts.push_back(fbPath);
+                keptFallback = *fb;
             }
-        } else if (!excludedGlbs.contains(filename)) {
-            parts.push_back(entry.path());
+        }
+        std::vector<fs::path> ignored;
+        for (const auto& entry : fs::directory_iterator(path)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
+            const auto filename = entry.path().filename().string();
+            if (filename == "skeleton.glb" || filename == assembled.filename().string() ||
+                filename == keptFallback || excludedGlbs.contains(filename)) {
+                continue;
+            }
+            ignored.push_back(entry.path());
+        }
+        std::ranges::sort(ignored);
+        for (const auto& extra : ignored)
+            std::cout << name << ": ignoring " << extra.filename().string()
+                      << " because " << assembled.filename().string() << " exists\n";
+    } else {
+        for (const auto& entry : fs::directory_iterator(path)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".glb") continue;
+            const auto filename = entry.path().filename().string();
+            if (filename != "skeleton.glb" && !excludedGlbs.contains(filename)) {
+                parts.push_back(entry.path());
+            }
         }
     }
     if (parts.empty()) return;
@@ -135,14 +171,32 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
             CharacterPartInfo info{};
             info.filename = part.filename().string();
             info.path = part;
+            info.isAssembled = hasAssembled && part.filename() == assembled.filename();
             if (!data.solid.indices.empty()) info.solidMeshIndex = nextMeshIndex++;
             if (!data.masked.indices.empty()) info.maskedMeshIndex = nextMeshIndex++;
+            if (!data.clear.indices.empty()) info.clearMeshIndex = nextMeshIndex++;
+            auto collectMeshMaterials = [&](const Mesh& mesh) {
+                std::set<uint32_t> used;
+                for (const auto& v : mesh.vertices) used.insert(v.material);
+                std::vector<std::string> mats;
+                mats.reserve(used.size());
+                for (uint32_t idx : used) {
+                    if (idx < data.names.size()) mats.push_back(data.names[idx]);
+                }
+                return mats;
+            };
+            info.solidMaterialNames = collectMeshMaterials(data.solid);
+            info.maskedMaterialNames = collectMeshMaterials(data.masked);
             info.materialNames = std::move(data.names);
             partInfos.push_back(std::move(info));
         } catch (const std::exception& error) {
             throw std::runtime_error(part.string() + ": " + error.what());
         }
     }
+
+    const auto camerasFile = path / (name + ".cameras.json");
+    if (fs::is_regular_file(camerasFile))
+        files.cameras = loadRigCameras(camerasFile, skeleton);
 
     std::set<std::string> names;
     fs::create_directories(folder / name);
@@ -207,6 +261,8 @@ void Cache::character(const fs::path& path, const std::vector<fs::path>& clips) 
     }
 
     std::cout << name << ": " << skeleton.size() << " joints, " << parts.size() << " meshes, "
-              << clips.size() << " clips\n";
+              << clips.size() << " clips";
+    if (!files.cameras.empty()) std::cout << ", " << files.cameras.size() << " cameras";
+    std::cout << '\n';
 }
 } // namespace cook

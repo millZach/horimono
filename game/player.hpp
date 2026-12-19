@@ -10,6 +10,7 @@ public:
     Player(const tatara::Scene& scene, tatara::Rig rig, const tatara::Pose& start);
     void update(tatara::Frame frame);
     tatara::Camera camera() const { return view; }
+    glm::vec3 position() const { return current.feet; }
     State state() const { return action; }
 
 private:

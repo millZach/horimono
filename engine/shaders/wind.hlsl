@@ -45,8 +45,11 @@ void windCS(uint3 id : SV_DispatchThreadID) {
     }
     // Save the last submitted position before overwriting it so temporal history
     // matches the actual deformed triangle across both raster and ray queries.
+    // Bit 31 of layout.w marks a newly bound slot so it never inherits another placement's pose.
     const uint outIdx = p.layout.z + id.x;
-    const float3 old = frame.controls.x ? vertices[outIdx].position : pos;
-    previousPositions[p.layout.w + id.x] = float4(isFinite3(old) ? old : pos, 1.0);
+    const uint prevBase = p.layout.w & 0x7fffffffu;
+    const bool resetPrev = (p.layout.w & 0x80000000u) != 0u;
+    const float3 old = (!resetPrev && frame.controls.x != 0u) ? vertices[outIdx].position : pos;
+    previousPositions[prevBase + id.x] = float4(isFinite3(old) ? old : pos, 1.0);
     vertices[outIdx].position = pos;
 }

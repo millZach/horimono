@@ -235,7 +235,7 @@ TEST_CASE("cooked groom satisfies guide rebuild, orthonormal frames, follower re
     const auto summary = readSummary(srcDir / "expected_summary.txt");
     CHECK(g.skeletonKey == skeletonCompatibilityKey(rig.skeleton));
     CHECK(g.rootJoint == 5u); // head
-    CHECK(g.tieJoint == 4u);  // neck
+    CHECK(g.tieJoint == 5u);  // rigid in head frame
     CHECK(g.fallbackMeshIndex != UINT32_MAX);
     REQUIRE(g.guides.size() == summary.at("guides"));
     REQUIRE(g.strands.size() == 50000u);
@@ -586,7 +586,7 @@ TEST_CASE("cooker refuses every required bad simulation input naming file and el
         const char* expectFile;
         const char* expectElement;
     };
-    const std::array<RefusalCase, 16> cases{{
+    const std::array<RefusalCase, 17> cases{{
         {"guide_zero_seg",        "simtest-groom.bin",       "Zero-length guide segment"},
         {"guide_nan",             "simtest-groom.bin",       "Non-finite position"},
         {"strand_zero_seg",       "simtest-groom.bin",       "Zero-length render strand segment"},
@@ -603,6 +603,7 @@ TEST_CASE("cooker refuses every required bad simulation input naming file and el
         {"collider_bad_joint",    "simtest.colliders.json",  "Unknown skeleton joint"},
         {"cloth_bad_skeleton",    "simtest-cloth.glb",       "Skeleton does not match"},
         {"groom_bad_skeleton",    "simtest-groom.json",      "skeleton does not match"},
+        {"groom_moving_tie",      "simtest-groom.json",      "tie_joint"},
     }};
 
     for (const auto& tc : cases) {

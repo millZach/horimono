@@ -347,11 +347,65 @@ def clips():
                                              + struct.pack("<I4s", len(blob), b"BIN\0") + blob)
 
 
+def figure_cameras():
+    cameras = {
+        "poses": {
+            "portrait": {
+                "head": {"rotation": [0.0, 0.0871557, 0.0, 0.9961947]},
+            },
+            "relaxed": {
+                "arm.L": {"rotation": [0.0, 0.0, 0.1305262, 0.9914449]},
+                "arm.R": {"rotation": [0.0, 0.0, -0.1305262, 0.9914449]},
+            },
+        },
+        "cameras": [
+            {
+                "name": "ref-face",
+                "position": [0.0, 1.55, 1.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "vertical_fov_degrees": 24.0,
+                "pose": "portrait",
+                "hour": 15.5,
+                "light_azimuth_degrees": 62.0,
+            },
+            {
+                "name": "ref-front",
+                "position": [0.0, 0.9, 4.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "vertical_fov_degrees": 30.0,
+                "pose": "relaxed",
+                "hour": 15.5,
+                "light_azimuth_degrees": 57.0,
+            },
+            {
+                "name": "ref-side",
+                "position": [4.0, 0.9, 0.0],
+                "rotation": [0.0, 0.7071068, 0.0, 0.7071068],
+                "vertical_fov_degrees": 30.0,
+                "pose": "relaxed",
+                "hour": 15.5,
+                "light_azimuth_degrees": 57.0,
+            },
+            {
+                "name": "ref-back",
+                "position": [0.0, 0.9, -4.0],
+                "rotation": [0.0, 1.0, 0.0, 0.0],
+                "vertical_fov_degrees": 30.0,
+                "pose": "relaxed",
+                "hour": 15.5,
+                "light_azimuth_degrees": 57.0,
+            },
+        ],
+    }
+    (BODY / "figure.cameras.json").write_text(json.dumps(cameras, indent=2) + "\n", encoding="utf-8")
+
+
 def main():
     with tempfile.TemporaryDirectory(dir=OUT.parent) as folder:
         surface = materials(Path(folder))
         playground(surface)
         figure(surface)
+    figure_cameras()
     clips()
 
 

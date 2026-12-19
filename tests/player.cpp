@@ -1,5 +1,6 @@
 #include "gamepad.hpp"
 #include "player.hpp"
+#include "rig_view.hpp"
 #include "yard.hpp"
 #include <glm/gtc/constants.hpp>
 #include <algorithm>
@@ -255,4 +256,68 @@ TEST_CASE("input recordings hold keys and apply relative look only once") {
     std::ofstream(file) << R"([{"frame":3},{"frame":3}])";
     CHECK_THROWS_WITH_AS(yard::readScript(file), doctest::Contains("increase"), std::runtime_error);
     std::filesystem::remove(file);
+}
+
+TEST_CASE("rig camera light alignment turns the character and camera together around +Y") {
+    auto scene = loadScene("fixtures/playground.scene");
+    auto rig = loadRig(scene, "fixtures/figure.rig");
+    REQUIRE(rig.cameras.size() == 4);
+    const auto start = scene.markers.at(0);
+    for (float hour : {7.5f, 12.f, 15.5f}) {
+        const auto sunDir = lightDirection(scene, hour);
+        const glm::vec3 sunHoriz = glm::normalize(glm::vec3(sunDir.x, 0.f, sunDir.z));
+        for (const auto& rigCam : rig.cameras) {
+            const glm::quat rigRot = yard::rigCameraRotation(scene, rigCam, start, hour);
+            // Only rotates around +Y.
+            const glm::vec3 upAxis = rigRot * glm::vec3(0, 1, 0);
+            CHECK(upAxis.y == doctest::Approx(1.f));
+            const auto worldPose = yard::rigCameraWorldPose(rigCam, start, rigRot);
+            const auto cam = yard::cameraFromPose(worldPose, rigCam.view.verticalFov);
+            // Rig-local distance and height are preserved.
+            CHECK(glm::distance(cam.eye, start.position) == doctest::Approx(glm::length(rigCam.view.pose.position)));
+            CHECK(cam.eye.y - start.position.y == doctest::Approx(rigCam.view.pose.position.y));
+            // Active light arrives at the requested azimuth to the viewer's left of subject-to-camera.
+            const glm::vec3 worldFwd = worldPose.rotation * glm::vec3(0, 0, -1);
+            const glm::vec3 fwdHoriz = glm::normalize(glm::vec3(worldFwd.x, 0.f, worldFwd.z));
+            const glm::vec3 camLeft = glm::normalize(glm::cross(glm::vec3(0, 1, 0), fwdHoriz));
+            const glm::vec3 toCam = -fwdHoriz;
+            const float measuredLeft = std::atan2(glm::dot(sunHoriz, camLeft), glm::dot(sunHoriz, toCam));
+            CHECK(std::remainder(measuredLeft - rigCam.lightAzimuth, glm::two_pi<float>()) ==
+                  doctest::Approx(0.f).epsilon(1e-4f));
+        }
+    }
+}
+
+TEST_CASE("stand-in clips supply root trajectories and hold ref-front pose or bind rest") {
+    auto scene = loadScene("fixtures/playground.scene");
+    auto rig = loadRig(scene, "fixtures/figure.rig");
+    REQUIRE(rig.cameras.size() == 4);
+    rig.clips.clear();
+    yard::addStandInClips(rig, "fixtures/figure.rig");
+    REQUIRE(rig.clips.size() == 11);
+    // Uses ref-front's relaxed pose on arm.L.
+    auto armIt = std::ranges::find(rig.skeleton, "arm.L", &Joint::name);
+    REQUIRE(armIt != rig.skeleton.end());
+    const size_t armIdx = static_cast<size_t>(armIt - rig.skeleton.begin());
+    CHECK(rig.clips.at("walk").poses[armIdx].rotation.z == doctest::Approx(0.1305262f));
+
+    // Character moves forward cleanly with stand-in clips.
+    auto player = std::make_unique<yard::Player>(scene, std::move(rig), scene.markers.at(0));
+    scene.update = [&](Frame frame) { player->update(frame); };
+    scene.followCamera = true;
+    scene.camera = [&](float) { return player->camera(); };
+    Navigation nav;
+    const float startZ = player->position().z;
+    for (int i = 0; i < 60; ++i)
+        nav.advance(scene, walk(), physicsStep, static_cast<float>(i) * physicsStep, true);
+    CHECK(player->position().z > startZ + 0.5f);
+
+    // Without a ref-front camera, falls back cleanly to bind rest pose.
+    auto scene2 = loadScene("fixtures/playground.scene");
+    auto rig2 = loadRig(scene2, "fixtures/figure.rig");
+    rig2.clips.clear();
+    rig2.cameras.clear();
+    yard::addStandInClips(rig2, "fixtures/figure.rig");
+    REQUIRE(rig2.clips.size() == 11);
+    CHECK(rig2.clips.at("idle").poses[armIdx].rotation.z == doctest::Approx(rig2.skeleton[armIdx].rest.rotation.z));
 }

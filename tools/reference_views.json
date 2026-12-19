@@ -1,0 +1,47 @@
+[
+  {
+    "name": "ref-yard",
+    "scene": "yard",
+    "camera": "ref-yard",
+    "hour": 7.5,
+    "size": [1672, 941],
+    "reference": "refs/round-1/world-stronghold-yard.png",
+    "crop": null
+  },
+  {
+    "name": "ref-face",
+    "scene": "yard",
+    "camera": "ref-face",
+    "hour": 15.5,
+    "size": [1254, 1254],
+    "reference": "refs/round-1/A_hero-face.png",
+    "crop": null
+  },
+  {
+    "name": "ref-front",
+    "scene": "yard",
+    "camera": "ref-front",
+    "hour": 15.5,
+    "size": [512, 1024],
+    "reference": "refs/round-1/hero-sheet-gi.png",
+    "crop": [43, 0, 555, 1024]
+  },
+  {
+    "name": "ref-side",
+    "scene": "yard",
+    "camera": "ref-side",
+    "hour": 15.5,
+    "size": [512, 1024],
+    "reference": "refs/round-1/hero-sheet-gi.png",
+    "crop": [512, 0, 1024, 1024]
+  },
+  {
+    "name": "ref-back",
+    "scene": "yard",
+    "camera": "ref-back",
+    "hour": 15.5,
+    "size": [512, 1024],
+    "reference": "refs/round-1/hero-sheet-gi.png",
+    "crop": [980, 0, 1492, 1024]
+  }
+]

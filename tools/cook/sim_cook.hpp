@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -14,9 +15,13 @@ namespace cook {
 struct CharacterPartInfo {
     std::string filename;
     fs::path path;
+    bool isAssembled = false;
     uint32_t solidMeshIndex = UINT32_MAX;
     uint32_t maskedMeshIndex = UINT32_MAX;
+    uint32_t clearMeshIndex = UINT32_MAX;
     std::vector<std::string> materialNames;
+    std::vector<std::string> solidMaterialNames;
+    std::vector<std::string> maskedMaterialNames;
 };
 
 inline bool isFinite(float v) {
@@ -146,6 +151,7 @@ inline void readPrimitiveInfluences(const cgltf_primitive& prim, size_t vertexCo
 
 std::vector<BodyCapsule> loadCharacterColliders(const fs::path& path, const Skeleton& skeleton);
 std::set<std::string> simExcludedGlbs(const fs::path& exportDir, const std::string& characterName);
+std::optional<std::string> groomFallbackPart(const fs::path& exportDir, const std::string& characterName);
 
 GroomAsset cookGroom(const fs::path& groomJsonPath, const std::string& characterName, const Skeleton& skeleton,
                      std::span<const CharacterPartInfo> parts, std::span<const BodyCapsule> allColliders);

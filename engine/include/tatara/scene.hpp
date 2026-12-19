@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -83,6 +84,9 @@ struct Object {
     uint32_t mesh{};
     glm::mat4 transform{1};
     glm::mat4 previous = transform;
+    // Engine-assigned tag tying a loaded placement to its dynamic wind candidate
+    // across list reorders and erasures; UINT32_MAX for non-wind placements.
+    uint32_t windTag = UINT32_MAX;
 };
 
 struct Frame {
@@ -92,6 +96,7 @@ struct Frame {
     std::span<glm::mat4> joints;
     Input input;
     float hours = 12;
+    std::optional<glm::vec3>* windFocus = nullptr;
 };
 
 struct Light {
@@ -157,6 +162,8 @@ struct Wind {
     float fadeStart = 36.f;
     float fadeEnd = 46.f;
     float time = 0.f;
+    std::optional<glm::vec3> focus = std::nullopt;
+    glm::vec3 focusPoint() const { return focus.value_or(origin); }
 };
 
 struct Scene {
@@ -184,12 +191,16 @@ struct Scene {
     std::function<Camera(float)> camera;
     bool followCamera{};
     std::function<void(Frame)> update;
+    std::function<glm::vec3()> subjectPosition;
 
     void advance(float dt, float seconds, Input input = {}, float hours = 12) {
         wind.time = seconds;
         if (!update) return;
         for (auto& object : objects) object.previous = object.transform;
-        update({dt, seconds, objects, materials, joints, input, hours});
+        update({dt, seconds, objects, materials, joints, input, hours, &wind.focus});
     }
 };
+
+// Normalized direction to the active directional light (sun or moon) at hours.
+glm::vec3 lightDirection(const Scene& scene, float hours);
 } // namespace tatara

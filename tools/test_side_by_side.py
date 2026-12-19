@@ -1,0 +1,325 @@
+# Usage: python tools/test_side_by_side.py
+"""Test tools/side_by_side.py on generated images and a synthetic capture runner (no private art or GPU required)."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))
+import side_by_side as sbs
+
+
+def write_solid_png(path: Path, width: int, height: int, rgb):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = sbs.RawImage(width, height, fill=rgb)
+    sbs._write_png_stdlib(img, path)
+
+
+def write_checker_sheet(path: Path):
+    """3-panel 120x80 sheet: red left [0..40], green middle [40..80], blue right [80..120]."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = sbs.RawImage(120, 80, fill=(0, 0, 0))
+    colors = ((210, 40, 40), (40, 200, 50), (40, 60, 220))
+    for y in range(80):
+        for x in range(120):
+            c = colors[x // 40]
+            off = (y * 120 + x) * 3
+            img.data[off:off + 3] = bytes(c)
+    sbs._write_png_stdlib(img, path)
+
+
+def make_mock_exe(folder: Path) -> Path:
+    """Create a cross-platform mock horimono command that writes a tinted PNG of the requested size."""
+    script = folder / "mock_capture.py"
+    script.write_text(
+        "import struct, sys, zlib\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "def val(flag): return args[args.index(flag) + 1]\n"
+        "w, h = (int(x) for x in val('--size').split('x'))\n"
+        "cam = val('--camera')\n"
+        "color = {'v-wide': (30, 120, 210), 'v-crop': (220, 180, 40), 'v-frac': (180, 40, 190)}.get(cam, (90, 90, 90))\n"
+        "out = Path(val('--capture'))\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "def chunk(tag, data):\n"
+        "    return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)\n"
+        "rows = (b'\\x00' + bytes(color) * w) * h\n"
+        "ihdr = struct.pack('>2I5B', w, h, 8, 2, 0, 0, 0)\n"
+        "out.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        wrapper = folder / "mock_horimono.cmd"
+        wrapper.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        wrapper = folder / "mock_horimono.sh"
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
+    return wrapper
+
+
+class SideBySideTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_missing_art_exits_cleanly(self):
+        views = self.root / "views.json"
+        views.write_text(json.dumps([
+            {"name": "v", "camera": "cam", "hour": 7.5, "reference": "refs/a.png", "crop": None}
+        ]))
+        result = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--art", str(self.root / "no-such-art"),
+             "--views", str(views),
+             "--out", str(self.root / "out")],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No art folder", result.stdout)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_missing_cooked_scene_fails_and_clears_stale(self):
+        art = self.root / "art-uncooked"
+        art.mkdir()
+        out = self.root / "out-uncooked"
+        write_solid_png(out / "stale-pair.png", 20, 20, (1, 2, 3))
+        write_solid_png(out / "stale-pair-quarter.png", 10, 10, (1, 2, 3))
+        write_solid_png(out / "sheet.png", 20, 20, (1, 2, 3))
+        views = self.root / "views-uncooked.json"
+        views.write_text(json.dumps([
+            {"name": "v", "scene": "yard", "camera": "cam", "hour": 7.5, "reference": "refs/a.png", "crop": None}
+        ]))
+        result = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--art", str(art), "--views", str(views), "--out", str(out)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("yard.scene", result.stderr)
+        self.assertFalse((out / "stale-pair.png").exists())
+        self.assertFalse((out / "stale-pair-quarter.png").exists())
+        self.assertFalse((out / "sheet.png").exists())
+
+    def test_missing_reference_fails_and_clears_stale(self):
+        art = self.root / "art-badref"
+        (art / "cooked").mkdir(parents=True)
+        (art / "cooked" / "yard.scene").write_bytes(b"placeholder")
+        out = self.root / "out-badref"
+        write_solid_png(out / "old-pair.png", 20, 20, (1, 2, 3))
+        write_solid_png(out / "old-pair-quarter.png", 10, 10, (1, 2, 3))
+        write_solid_png(out / "sheet.png", 20, 20, (1, 2, 3))
+        views = self.root / "views-badref.json"
+        views.write_text(json.dumps([
+            {"name": "v", "scene": "yard", "camera": "cam", "hour": 7.5,
+             "reference": "refs/misspelt.png", "crop": None}
+        ]))
+        result = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--art", str(art), "--views", str(views), "--out", str(out)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("misspelt.png", result.stderr)
+        self.assertFalse((out / "old-pair.png").exists())
+        self.assertFalse((out / "old-pair-quarter.png").exists())
+        self.assertFalse((out / "sheet.png").exists())
+
+    def test_mid_run_capture_failure_clears_stale_outputs(self):
+        art = self.root / "art-fail"
+        (art / "cooked").mkdir(parents=True)
+        (art / "cooked" / "fixture.scene").write_bytes(b"placeholder")
+        write_solid_png(art / "refs" / "a.png", 40, 40, (200, 100, 50))
+        write_solid_png(art / "refs" / "b.png", 40, 40, (50, 100, 200))
+        out = self.root / "out-fail"
+        write_solid_png(out / "stale-pair.png", 20, 20, (9, 9, 9))
+        write_solid_png(out / "sheet.png", 20, 20, (9, 9, 9))
+        views = self.root / "views-fail.json"
+        views.write_text(json.dumps([
+            {"name": "first", "scene": "fixture", "camera": "v-wide", "hour": 7.5,
+             "size": [40, 40], "reference": "refs/a.png", "crop": None},
+            {"name": "second", "scene": "fixture", "camera": "BOOM", "hour": 7.5,
+             "size": [40, 40], "reference": "refs/b.png", "crop": None},
+        ]))
+        script = self.root / "fail_second.py"
+        script.write_text(
+            "import struct, sys, zlib\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "cam = args[args.index('--camera') + 1]\n"
+            "if cam == 'BOOM': sys.exit(2)\n"
+            "w, h = (int(x) for x in args[args.index('--size') + 1].split('x'))\n"
+            "out = Path(args[args.index('--capture') + 1])\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n"
+            "rows = (b'\\x00' + bytes((10, 20, 30)) * w) * h\n"
+            "ihdr = struct.pack('>2I5B', w, h, 8, 2, 0, 0, 0)\n"
+            "out.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            exe = self.root / "fail_second.cmd"
+            exe.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        else:
+            exe = self.root / "fail_second.sh"
+            exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+            exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+        result = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--art", str(art), "--views", str(views), "--out", str(out), "--exe", str(exe)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((out / "stale-pair.png").exists())
+        self.assertFalse((out / "sheet.png").exists())
+
+    def _run_synthetic_suite(self, use_pil):
+        art = self.root / ("art-pil" if use_pil else "art-stdlib")
+        (art / "cooked").mkdir(parents=True)
+        (art / "cooked" / "fixture.scene").write_bytes(b"placeholder")
+        write_solid_png(art / "refs" / "wide.png", 160, 80, (200, 120, 60))
+        write_checker_sheet(art / "refs" / "sheet.png")
+
+        views_path = self.root / f"views-{use_pil}.json"
+        views = [
+            {"name": "wide", "scene": "fixture", "camera": "v-wide", "hour": 7.5,
+             "size": [160, 80], "reference": "refs/wide.png", "crop": None},
+            {"name": "crop-px", "scene": "fixture", "camera": "v-crop", "hour": 10.5,
+             "size": [40, 80], "reference": "refs/sheet.png", "crop": [40, 0, 80, 80]},
+            {"name": "crop-frac", "scene": "fixture", "camera": "v-frac", "hour": 10.5,
+             "size": [80, 160], "reference": "refs/sheet.png", "crop": [2 / 3, 0.0, 1.0, 1.0]},
+        ]
+        views_path.write_text(json.dumps(views))
+        exe = make_mock_exe(self.root)
+        out = self.root / ("out-pil" if use_pil else "out-stdlib")
+
+        rc = sbs.run_views(art, views_path, out, exe, frames=4, use_pil=use_pil)
+        self.assertEqual(rc, 0)
+
+        # Verify full-size and quarter-size dimensions (with non-occluding header bar),
+        # reference-left / game-right placement, and sheet.
+        wide = sbs._read_png_stdlib(out / "wide-pair.png")
+        self.assertEqual(wide.size, (160 + 16 + 160, 80 + 26))
+        wide_q = sbs._read_png_stdlib(out / "wide-pair-quarter.png")
+        self.assertEqual(wide_q.size, (40 + 4 + 40, 20 + 18))
+
+        # Check bottom-middle pixel of left (reference orange) vs right (game blue).
+        def pixel(im, x, y):
+            off = (y * im.width + x) * 3
+            return tuple(im.data[off:off + 3])
+
+        self.assertEqual(pixel(wide, 80, 26 + 40), (200, 120, 60))
+        self.assertEqual(pixel(wide, 160 + 16 + 80, 26 + 40), (30, 120, 210))
+        # Verify top pixel of artwork (y=26) is never covered by the label bar.
+        self.assertEqual(pixel(wide, 10, 26), (200, 120, 60))
+
+        # Pixel crop selected middle green panel; game capture is yellow.
+        crop_px = sbs._read_png_stdlib(out / "crop-px-pair.png")
+        self.assertEqual(crop_px.size, (40 + 16 + 40, 80 + 26))
+        self.assertEqual(pixel(crop_px, 20, 26 + 40), (40, 200, 50))
+        self.assertEqual(pixel(crop_px, 40 + 16 + 20, 26 + 40), (220, 180, 40))
+
+        # Fractional crop selected right blue panel (40x80); 80x160 game capture scaled to height 80 -> 40x80.
+        crop_frac = sbs._read_png_stdlib(out / "crop-frac-pair.png")
+        self.assertEqual(crop_frac.size, (40 + 16 + 40, 80 + 26))
+        self.assertEqual(pixel(crop_frac, 20, 26 + 40), (40, 60, 220))
+        self.assertEqual(pixel(crop_frac, 40 + 16 + 20, 26 + 40), (180, 40, 190))
+
+        sheet = sbs._read_png_stdlib(out / "sheet.png")
+        self.assertEqual(sheet.width, (160 + 16 + 160) + 32)
+        self.assertEqual(sheet.height, (80 + 26) * 3 + 16 * 4)
+
+    def test_stdlib_backend(self):
+        self._run_synthetic_suite(use_pil=False)
+
+    def test_pil_backend_if_installed(self):
+        if sbs.HAS_PIL:
+            self._run_synthetic_suite(use_pil=True)
+
+    def test_default_views_manifest_is_valid(self):
+        views = sbs.load_views(sbs.DEFAULT_VIEWS)
+        self.assertEqual([v["name"] for v in views],
+                         ["ref-yard", "ref-face", "ref-front", "ref-side", "ref-back"])
+
+    def _run_light_sheet_suite(self, use_pil):
+        # Verify --light-sheet on the public playground/figure camera with recorded CLI invocations.
+        ref = self.root / f"figure-ref-{use_pil}.png"
+        write_solid_png(ref, 80, 80, (190, 150, 110))
+        out = self.root / f"light-sheet-{use_pil}"
+        write_solid_png(out / "ref-face-light-sheet.png", 10, 10, (5, 5, 5))
+        write_solid_png(out / "ref-face-az99-12.00h-50deg-pair.png", 10, 10, (5, 5, 5))
+
+        calls_log = self.root / f"calls-{use_pil}.jsonl"
+        script = self.root / f"mock_light_{use_pil}.py"
+        script.write_text(
+            "import json, struct, sys, zlib\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "def val(f): return args[args.index(f) + 1]\n"
+            f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'scene': val('--scene'), 'camera': val('--camera'), "
+            "'time': float(val('--time')), 'az': float(val('--light-azimuth'))}) + '\\n')\n"
+            "w, h = (int(x) for x in val('--size').split('x'))\n"
+            "out = Path(val('--capture'))\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)\n"
+            "rows = (b'\\x00' + bytes((60, 120, 180)) * w) * h\n"
+            "ihdr = struct.pack('>2I5B', w, h, 8, 2, 0, 0, 0)\n"
+            "out.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            exe = self.root / f"mock_light_{use_pil}.cmd"
+            exe.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        else:
+            exe = self.root / f"mock_light_{use_pil}.sh"
+            exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+            exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+
+        rc = sbs.run_light_sheet(
+            art=None, views_path=sbs.DEFAULT_VIEWS, out_dir=out, exe=exe,
+            camera="ref-face", azimuths=[62.0], hours=[7.5, 10.5],
+            scene_override="playground", reference_override=ref, frames=4, use_pil=use_pil,
+        )
+        self.assertEqual(rc, 0)
+        # Stale pair removed; new pairs, quarter pairs, and sheet created.
+        self.assertFalse((out / "ref-face-az99-12.00h-50deg-pair.png").exists())
+        sheet = sbs._read_png_stdlib(out / "ref-face-light-sheet.png")
+        self.assertGreater(sheet.width, 80 * 2 + 16)
+        self.assertGreater(sheet.height, (80 + 28 + 48) * 2)
+        pairs = sorted(out.glob("ref-face-az62-*deg-pair.png"))
+        quarters = sorted(out.glob("ref-face-az62-*deg-pair-quarter.png"))
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(len(quarters), 2)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls, [
+            {"scene": "playground", "camera": "ref-face", "time": 7.5, "az": 62.0},
+            {"scene": "playground", "camera": "ref-face", "time": 10.5, "az": 62.0},
+        ])
+
+    def test_light_sheet_stdlib_and_pil(self):
+        self._run_light_sheet_suite(use_pil=False)
+        if sbs.HAS_PIL:
+            self._run_light_sheet_suite(use_pil=True)
+
+    def test_light_sheet_cli_missing_reference_fails(self):
+        result = subprocess.run(
+            [sys.executable, str(TOOLS / "side_by_side.py"),
+             "--light-sheet", "ref-face", "--scene", "playground",
+             "--azimuths", "62", "--hours", "16.10",
+             "--reference", str(self.root / "missing-ref.png"),
+             "--out", str(self.root / "out-missing")],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("missing-ref.png", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

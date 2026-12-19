@@ -1,4 +1,5 @@
 #include "cooked.hpp"
+#include "daylight.hpp"
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -157,6 +158,27 @@ std::vector<std::string> clipNames(const std::filesystem::path& path) {
     return rigFiles(path).clips;
 }
 
+std::map<std::string, std::vector<Motion>> loadTrajectories(const std::filesystem::path& path) {
+    try {
+        auto files = rigFiles(path);
+        std::map<std::string, std::vector<Motion>> result;
+        for (const auto& name : files.clips) {
+            require(!name.empty() && fs::path(name).filename() == name, "Invalid clip name");
+            auto file = path.parent_path() / path.stem() / (name + ".clip");
+            cooked::Reader reader(file);
+            Clip data;
+            cooked::Key key;
+            cooked::clip(reader, key, data);
+            reader.finish();
+            require(data.trajectory.size() >= 2, "Invalid cooked animation tracks");
+            result.emplace(name, std::move(data.trajectory));
+        }
+        return result;
+    } catch (const std::exception& error) {
+        throw std::runtime_error(path.string() + ": " + error.what());
+    }
+}
+
 Rig loadRig(Scene& scene, const std::filesystem::path& path) {
     try {
         auto files = rigFiles(path);
@@ -181,10 +203,22 @@ Rig loadRig(Scene& scene, const std::filesystem::path& path) {
             require(data.trajectory.size() >= 2 && data.poses.size() == rig.skeleton.size() * data.trajectory.size(),
                     "Invalid cooked animation tracks");
         }
+        for (const auto& cam : files.cameras) {
+            require(!cam.view.pose.name.empty() && cam.view.verticalFov > 0 && cam.view.verticalFov < 180 &&
+                    std::isfinite(cam.view.verticalFov) &&
+                    std::isfinite(cam.hour) && cam.hour <= 24.f && std::isfinite(cam.lightAzimuth) &&
+                    (cam.pose.empty() || cam.pose.size() == rig.skeleton.size()),
+                    "Invalid cooked rig camera");
+        }
+        rig.cameras = std::move(files.cameras);
         return rig;
     } catch (const std::exception& error) {
         throw std::runtime_error(path.string() + ": " + error.what());
     }
+}
+
+glm::vec3 lightDirection(const Scene& scene, float hours) {
+    return lightingAt(scene.environment, scene.sun, hours).direction;
 }
 
 void Rig::pose(Frame frame, glm::mat4 transform, std::span<const Transform> local) const {

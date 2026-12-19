@@ -237,8 +237,9 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     current.rgb = totalWeight > 0 ? centeredColor / totalWeight : mean;
     float moving = saturate(travel * 2);
     float shadowSample = shadowMap[pixel];
-    float shadowCut = (isfinite(shadowSample) && shadowSample < -1.5)
-        ? saturate(floor(-shadowSample * 0.5) * (1.0 / 16.0)) : 0.0;
+    float shadowK = (isfinite(shadowSample) && shadowSample < -1.5) ? floor(-shadowSample * 0.5) : 0.0;
+    float shadowCut = saturate(shadowK * (1.0 / 16.0));
+    bool hardShadowCut = shadowK > 16.5;
     float3 radius = lerp(3.0, 1.4, moving) * sigma;
     float3 margin = (mean + .04) * lerp(.21, .02, moving) * (1.0 - shadowCut);
     low = max(low, mean - radius) - margin;
@@ -304,7 +305,7 @@ void temporalCS(uint3 id : SV_DispatchThreadID) {
     // Reflected objects can move independently of the reflecting surface.
     // Trust shiny surfaces less during travel to avoid dragging their image.
     if (polished) weight = max(weight, moving * .29);
-    weight = max(weight, .85 * shadowCut);
+    weight = max(weight, hardShadowCut ? 1.0 : shadowCut * 0.85);
     float3 outColor = weight >= 1 ? current.rgb : lerp(prior, current.rgb, weight);
     resolvedOut[pixel] = finiteResolved(float4(outColor, current.a));
 }

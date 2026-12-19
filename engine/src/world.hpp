@@ -1,6 +1,7 @@
 #pragma once
 #include "buffer.hpp"
 #include "image.hpp"
+#include "wind_pool.hpp"
 #include <tatara/scene.hpp>
 #include <memory>
 
@@ -19,6 +20,10 @@ struct MeshRange {
     bool clear{};
     bool skinned{};
     bool wind{};
+    bool windCloth{};
+    int32_t windSlot = -1;
+    float windFade{};
+    float windFadeStep{};
     bool hasSkin{};
     std::vector<JointBound> clearBounds;
     glm::vec3 minBounds{0}, maxBounds{0};
@@ -38,6 +43,11 @@ public:
     World(const World&) = delete;
     World& operator=(const World&) = delete;
     void load(Scene& scene);
+    void updateWind(const Scene& scene, glm::vec3 focus, float dt = 0.f);
+    bool isDynamicActive(size_t rangeIndex) const {
+        const int32_t slot = ranges[rangeIndex].windSlot;
+        return slot < 0 || windPool.slotActive[static_cast<size_t>(slot)] != 0;
+    }
     // Nonzero when the instance buffer grew and descriptors must be rebound.
     uint32_t update(const Scene& scene);
 
@@ -45,6 +55,7 @@ public:
     Buffer bindPose, palette, previousPositions;
     Buffer windRest, windPlacements;
     std::vector<uint32_t> windDispatchCounts;
+    WindPool windPool;
     uint32_t skinCount{}, windCount{};
     bool hasSkin{}, hasClear{}, hasHair{};
     std::vector<MeshRange> ranges;

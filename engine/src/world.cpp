@@ -26,18 +26,11 @@ struct WindRest {
 };
 static_assert(sizeof(WindRest) == 16);
 
-struct WindPlacement {
-    glm::mat4 toWorld;
-    glm::mat4 invLinear;
-    glm::vec4 anchorFade;
-    glm::uvec4 layout;
-};
-static_assert(sizeof(WindPlacement) == 160);
-
 namespace {
 struct WindBinding {
     uint32_t restBase{};
-    uint32_t placementIndex{};
+    uint32_t slotIndex{};
+    bool isCloth{};
 };
 
 float wrapUnit(float v) {
@@ -60,17 +53,24 @@ void World::load(Scene& scene) {
     uploadTextures(scene);
     scene.texturePixels = std::vector<uint32_t>{};
 
-    // Prepare deterministic wind deformation for rigid near-field foliage and cloth.
-    // Static trunks and hardware are split into shared static ranges while active
-    // dynamic placements receive private output slices, previous-position slices
-    // and updatable BLASes sharing one compact 16-byte immutable rest vertex copy per source asset.
+    // Prepare deterministic wind deformation for rigid foliage and cloth using a
+    // bounded per-template moving slot pool that follows the focus point without pop.
+    // Static trunks and rest-pose crowns share immutable static BLASes while active
+    // dynamic slots receive private posed vertex slices, previous-position slices
+    // and updatable BLASes sharing one compact 16-byte immutable rest copy per template.
     std::vector<WindRest> windRestCpu;
-    std::vector<WindPlacement> windPlacementsCpu;
+    windPool.clear();
+    windDispatchCounts.clear();
     std::map<size_t, WindBinding> windBindings;
     const float windStrength = scene.wind.strength;
     const float windActiveRadius = scene.wind.activeRadius;
     const float windFadeStart = scene.wind.fadeStart;
     const float windFadeEnd = scene.wind.fadeEnd;
+    const float windEffectiveRadius =
+        (windFadeEnd > windFadeStart) ? std::min(windActiveRadius, windFadeEnd) : windActiveRadius;
+    const glm::vec3 initFocus = scene.wind.focusPoint();
+    windPool.focusCurrent = initFocus;
+    windPool.focusInitialized = true;
 
     if (windStrength > 0.f && !scene.meshes.empty()) {
         const size_t origMeshes = scene.meshes.size();
@@ -79,6 +79,7 @@ void World::load(Scene& scene) {
         std::vector<std::vector<uint8_t>> kinds(origMeshes);
         std::vector<bool> meshDynamic(origMeshes, false);
         std::vector<bool> meshHasCloth(origMeshes, false);
+        std::vector<glm::vec3> groupLocalCenter(origMeshes, glm::vec3(0.f));
 
         // 1. Precondition wind weights per source asset group (solid + masked share branch phases).
         size_t gStart = 0;
@@ -164,51 +165,48 @@ void World::load(Scene& scene) {
                             if (!changed) break;
                         }
                     }
+                    glm::vec3 gbmin(1e30f), gbmax(-1e30f);
                     for (size_t m = gStart; m < gEnd; ++m) {
-                        for (float w : weights[m]) {
-                            if (w > 0.001f) { meshDynamic[m] = true; break; }
+                        const auto& mesh = scene.meshes[m];
+                        for (size_t vi = 0; vi < weights[m].size(); ++vi) {
+                            if (weights[m][vi] > 0.001f) {
+                                meshDynamic[m] = true;
+                                gbmin = glm::min(gbmin, mesh.vertices[vi].position);
+                                gbmax = glm::max(gbmax, mesh.vertices[vi].position);
+                            }
                         }
+                    }
+                    if (gbmin.x <= gbmax.x) {
+                        const glm::vec3 gc = 0.5f * (gbmin + gbmax);
+                        for (size_t m = gStart; m < gEnd; ++m) groupLocalCenter[m] = gc;
                     }
                 }
             }
             gStart = gEnd;
         }
 
-        // 2. Split active wind placements into shared static trunks + dynamic wind slices.
-        uint32_t windPlacementCount = 0, windDynTriangles = 0, windStaticSplitTriangles = 0;
+        // 2. Build shared static trunks, immutable rest-pose crowns, and bounded per-template
+        //    dynamic slot pools so any tree entering the focus radius can animate smoothly.
+        uint32_t windSlotTotal = 0, windDynTriangles = 0, windStaticSplitTriangles = 0;
+        uint32_t initNearRanges = 0, initNearTris = 0;
         for (size_t m = 0; m < origMeshes; ++m) {
             if (!meshDynamic[m]) continue;
             const auto& src = scene.meshes[m];
             const auto& w = weights[m];
             const auto& k = kinds[m];
-            glm::vec3 bmin(1e30f), bmax(-1e30f);
-            for (size_t vi = 0; vi < src.vertices.size(); ++vi) {
-                if (w[vi] > 0.f) {
-                    bmin = glm::min(bmin, src.vertices[vi].position);
-                    bmax = glm::max(bmax, src.vertices[vi].position);
-                }
-            }
-            const glm::vec3 localCenter = 0.5f * (bmin + bmax);
-            struct ActiveObj { size_t objIdx; glm::vec3 worldCenter; float fade; };
-            std::vector<ActiveObj> active;
-            size_t staticKeep = 0;
+            const glm::vec3 localCenter = groupLocalCenter[m];
+            struct CandidateObj { size_t objIdx; glm::vec3 worldCenter; glm::mat4 invLinear; };
+            std::vector<CandidateObj> candidates;
             for (size_t oi = 0; oi < origObjects; ++oi) {
                 if (scene.objects[oi].mesh != m) continue;
                 const auto& xf = scene.objects[oi].transform;
-                const glm::vec3 wc = glm::vec3(xf * glm::vec4(localCenter, 1.f));
-                const float r = glm::length(glm::vec2(wc.x - scene.wind.origin.x, wc.z - scene.wind.origin.z));
                 const float det = glm::determinant(glm::mat3(xf));
-                float fade = 0.f;
-                if (std::isfinite(det) && std::abs(det) > 1e-12f && (meshHasCloth[m] || r < windActiveRadius)) {
-                    fade = windFadeEnd > windFadeStart
-                         ? (1.f - glm::smoothstep(windFadeStart, windFadeEnd, r))
-                         : 1.f;
-                    if (meshHasCloth[m]) fade = std::max(fade, r < windFadeEnd ? 1.f : 0.f);
-                }
-                if (fade > 0.001f) active.push_back({oi, wc, fade});
-                else ++staticKeep;
+                if (!std::isfinite(det) || std::abs(det) <= 1e-12f) continue;
+                const glm::vec3 wc = glm::vec3(xf * glm::vec4(localCenter, 1.f));
+                if (!std::isfinite(wc.x + wc.y + wc.z)) continue;
+                candidates.push_back({oi, wc, glm::mat4(glm::inverse(glm::mat3(xf)))});
             }
-            if (active.empty()) continue;
+            if (candidates.empty()) continue;
 
             // Partition triangles: static (all 3 corners pinned) vs dynamic (any corner moves).
             std::vector<uint32_t> staticMap(src.vertices.size(), UINT32_MAX);
@@ -219,6 +217,7 @@ void World::load(Scene& scene) {
             std::vector<Vertex> dynVerts;
             std::vector<WindRest> dynRest;
             std::vector<uint32_t> dynIndices;
+            float maxWeight = 0.f;
             for (size_t t = 0; t + 2 < src.indices.size(); t += 3) {
                 const uint32_t i0 = src.indices[t], i1 = src.indices[t + 1], i2 = src.indices[t + 2];
                 const bool moving = w[i0] > 0.f || w[i1] > 0.f || w[i2] > 0.f;
@@ -229,6 +228,7 @@ void World::load(Scene& scene) {
                             Vertex v = src.vertices[idx];
                             v.wind.x = w[idx];
                             v.wind.y = wrapUnit(v.wind.y);
+                            maxWeight = std::max(maxWeight, v.wind.x);
                             dynVerts.push_back(v);
                             const bool isCloth = k[idx] == 2u;
                             const bool hasFlutter = !isCloth && src.masked && w[idx] > 0.f;
@@ -250,33 +250,61 @@ void World::load(Scene& scene) {
             // Skip predominantly static architectural/terrain meshes with sparse decorative weeds.
             if (!src.masked && !meshHasCloth[m] && staticMesh.indices.size() > 6 * dynIndices.size()) continue;
 
+            // Size this template's bounded slot pool from the denser of the initial focus
+            // neighbourhood and local cluster density around its placements (capped per template).
+            size_t initNear = 0;
+            for (const auto& c : candidates) {
+                const float r = glm::length(glm::vec2(c.worldCenter.x - initFocus.x, c.worldCenter.z - initFocus.z));
+                if (r < windEffectiveRadius) ++initNear;
+            }
+            size_t maxCluster = 1;
+            if (!meshHasCloth[m]) {
+                for (const auto& a : candidates) {
+                    size_t cnt = 0;
+                    for (const auto& b : candidates) {
+                        const float r = glm::length(glm::vec2(b.worldCenter.x - a.worldCenter.x,
+                                                              b.worldCenter.z - a.worldCenter.z));
+                        if (r < windEffectiveRadius) ++cnt;
+                    }
+                    maxCluster = std::max(maxCluster, cnt);
+                }
+            }
+            const uint32_t triCount = static_cast<uint32_t>(dynIndices.size() / 3);
+            initNearRanges += static_cast<uint32_t>(initNear);
+            initNearTris += static_cast<uint32_t>(initNear) * triCount;
+            const size_t slotCount = meshHasCloth[m]
+                ? candidates.size()
+                : std::min(candidates.size(), std::max(initNear, std::min<size_t>(maxCluster, 16u)));
+            if (slotCount == 0) continue;
+
             const bool srcMasked = src.masked;
             const uint32_t srcObjectCount = src.objectCount;
             const uint32_t restBase = static_cast<uint32_t>(windRestCpu.size());
             windRestCpu.insert(windRestCpu.end(), dynRest.begin(), dynRest.end());
 
             uint32_t staticMeshIdx = UINT32_MAX;
-            if (staticKeep == 0) {
-                if (!staticMesh.indices.empty()) {
-                    scene.meshes[m] = std::move(staticMesh);
-                    staticMeshIdx = static_cast<uint32_t>(m);
-                } else {
-                    scene.meshes[m].vertices.clear();
-                    scene.meshes[m].indices.clear();
-                    scene.meshes[m].objectCount = 0;
-                }
-            } else if (!staticMesh.indices.empty()) {
+            if (!staticMesh.indices.empty()) {
                 staticMeshIdx = static_cast<uint32_t>(scene.meshes.size());
                 scene.meshes.push_back(std::move(staticMesh));
-            }
-            if (staticMeshIdx != UINT32_MAX)
                 windStaticSplitTriangles += static_cast<uint32_t>(scene.meshes[staticMeshIdx].indices.size() / 3);
+            }
 
-            for (const auto& act : active) {
-                const auto origObj = scene.objects[act.objIdx];
-                const glm::mat4 invLinear(glm::inverse(glm::mat3(origObj.transform)));
-                const uint32_t pIdx = static_cast<uint32_t>(windPlacementsCpu.size());
-                windPlacementsCpu.push_back({origObj.transform, invLinear, glm::vec4(act.worldCenter, act.fade), {}});
+            // Reuse mesh slot m as the shared immutable rest-pose crown for inactive placements.
+            Mesh staticCrown;
+            staticCrown.vertices = dynVerts;
+            staticCrown.indices = dynIndices;
+            staticCrown.masked = srcMasked;
+            staticCrown.objectCount = srcObjectCount;
+            scene.meshes[m] = std::move(staticCrown);
+            const uint32_t staticCrownIdx = static_cast<uint32_t>(m);
+
+            const uint32_t tmplIdx = static_cast<uint32_t>(windPool.templates.size());
+            const uint32_t firstSlot = static_cast<uint32_t>(windPool.slots.size());
+            windPool.templates.push_back({staticCrownIdx, firstSlot, static_cast<uint32_t>(slotCount),
+                                          triCount, maxWeight, meshHasCloth[m]});
+
+            for (size_t si = 0; si < slotCount; ++si) {
+                const uint32_t slotIdx = static_cast<uint32_t>(windPool.slots.size());
                 Mesh dyn;
                 dyn.vertices = dynVerts;
                 dyn.indices = dynIndices;
@@ -284,17 +312,30 @@ void World::load(Scene& scene) {
                 dyn.objectCount = srcObjectCount;
                 const size_t dynMeshIdx = scene.meshes.size();
                 scene.meshes.push_back(std::move(dyn));
-                windBindings[dynMeshIdx] = {restBase, pIdx};
-                windDynTriangles += static_cast<uint32_t>(scene.meshes[dynMeshIdx].indices.size() / 3);
-                ++windPlacementCount;
-                scene.objects[act.objIdx].mesh = static_cast<uint32_t>(dynMeshIdx);
+                windPool.placementsCpu.push_back({glm::mat4(1.f), glm::mat4(1.f), glm::vec4(0.f), {}});
+                windPool.slots.push_back({tmplIdx, static_cast<uint32_t>(dynMeshIdx),
+                                          static_cast<uint32_t>(dynVerts.size()), restBase, 0u, 0u, -1, 0.f, 0.f});
+                windBindings[dynMeshIdx] = {restBase, slotIdx, meshHasCloth[m]};
+                windDynTriangles += triCount;
+                ++windSlotTotal;
+            }
+
+            for (const auto& c : candidates) {
+                const uint32_t candIdx = static_cast<uint32_t>(windPool.candidates.size());
+                const auto origObj = scene.objects[c.objIdx];
+                scene.objects[c.objIdx].mesh = staticCrownIdx;
+                scene.objects[c.objIdx].windTag = candIdx;
+                windPool.candidates.push_back({tmplIdx, origObj.transform, c.invLinear, c.worldCenter, -1});
                 if (staticMeshIdx != UINT32_MAX)
                     scene.objects.push_back({staticMeshIdx, origObj.transform, origObj.previous});
             }
         }
-        if (windPlacementCount) {
-            std::cout << "Wind: " << windPlacementCount << " dynamic ranges, "
-                      << windDynTriangles << " dynamic triangles, " << windRestCpu.size()
+        windPool.maxActiveRanges = std::max<uint32_t>(initNearRanges, 96u);
+        windPool.maxActiveTris = std::max<uint32_t>(initNearTris, 280000u);
+        if (windSlotTotal) {
+            std::cout << "Wind: " << windSlotTotal << " dynamic slots (" << windPool.candidates.size()
+                      << " candidates across " << windPool.templates.size() << " templates), "
+                      << windDynTriangles << " pool triangles, " << windRestCpu.size()
                       << " unique rest vertices, " << windStaticSplitTriangles
                       << " static trunk triangles split\n";
         }
@@ -375,7 +416,13 @@ void World::load(Scene& scene) {
                 throw std::logic_error("Wind dynamic slice precedes previous-position base");
             part.staticBefore = part.firstVertex - prevBase;
             const auto& wb = it->second;
-            windPlacementsCpu[wb.placementIndex].layout = {part.vertexCount, wb.restBase, part.firstVertex, prevBase};
+            part.windSlot = static_cast<int32_t>(wb.slotIndex);
+            part.windFade = 0.f;
+            part.windCloth = wb.isCloth;
+            auto& slot = windPool.slots[wb.slotIndex];
+            slot.outputBase = part.firstVertex;
+            slot.prevBase = prevBase;
+            windPool.placementsCpu[wb.slotIndex].layout = {part.vertexCount, wb.restBase, part.firstVertex, prevBase};
             windVertTotal += part.vertexCount;
         }
         ranges.push_back(part);
@@ -390,10 +437,13 @@ void World::load(Scene& scene) {
     }
     if (windVertTotal > 0) {
         windCount = windVertTotal;
-        windDispatchCounts.reserve(windPlacementsCpu.size());
-        for (const auto& p : windPlacementsCpu) windDispatchCounts.push_back(p.layout.x);
+        windDispatchCounts.reserve(windPool.placementsCpu.size());
+        for (const auto& p : windPool.placementsCpu) windDispatchCounts.push_back(p.layout.x);
+        windPool.slotActive.assign(windPool.slots.size(), 0u);
         windRest.upload(gpu_, std::as_bytes(std::span(windRestCpu)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        windPlacements.upload(gpu_, std::as_bytes(std::span(windPlacementsCpu)), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        windPlacements.create(gpu_, windPool.placementsCpu.size() * sizeof(WindPlacement),
+                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Memory::upload);
+        windPlacements.write(windPool.placementsCpu.data(), windPool.placementsCpu.size() * sizeof(WindPlacement));
     }
     if (skinCount + windCount > 0) {
         previousPositions.create(gpu_, static_cast<size_t>(skinCount + windCount) * sizeof(glm::vec4),
@@ -431,15 +481,32 @@ void World::load(Scene& scene) {
     sky.upload(gpu_, scene.sky, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 }
 
+void World::updateWind(const Scene& scene, glm::vec3 focus, float dt) {
+    if (windPool.slots.empty()) return;
+    const bool anyWrite = windPool.update(scene, focus, dt);
+    for (size_t si = 0; si < windPool.slots.size(); ++si) {
+        const auto& slot = windPool.slots[si];
+        const auto& tmpl = windPool.templates[slot.templateIndex];
+        const bool active = slot.candidate >= 0 && windPool.slotActive[si];
+        ranges[slot.dynMeshIndex].windFade = active ? (slot.lastFade * tmpl.maxWeight) : 0.f;
+        ranges[slot.dynMeshIndex].windFadeStep = active ? (slot.fadeStep * tmpl.maxWeight * 0.17f) : 0.f;
+    }
+    if (anyWrite) {
+        windPlacements.write(windPool.placementsCpu.data(),
+                             windPool.placementsCpu.size() * sizeof(WindPlacement));
+    }
+}
+
 uint32_t World::update(const Scene& scene) {
     if (scene.objects.size() > 0xffffffu) throw std::runtime_error("Too many acceleration structure instances");
     draws.clear();
     objects = triangles = 0;
     for (const auto& object : scene.objects) {
-        const auto& part = ranges.at(object.mesh);
-        const uint32_t taggedMesh = object.mesh | (part.skinned ? 0x80000000u : 0u);
+        const uint32_t meshIdx = windPool.resolvedMesh(object);
+        const auto& part = ranges.at(meshIdx);
+        const uint32_t taggedMesh = meshIdx | (part.skinned ? 0x80000000u : 0u);
         draws.push_back({object.transform, object.previous, part.firstIndex, part.indexCount, taggedMesh, part.staticBefore});
-        objects += scene.meshes[object.mesh].objectCount;
+        objects += scene.meshes[meshIdx].objectCount;
         triangles += part.indexCount / 3;
     }
     uint32_t capacity = 0;
